@@ -1,9 +1,9 @@
 import { createServer, createConnection } from 'node:net';
-import { accessSync, constants, existsSync, realpathSync, unlinkSync } from 'node:fs';
+import { accessSync, constants, existsSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { execFile, spawn } from 'node:child_process';
 import { open, readFile, readdir, mkdir, unlink, chmod, rename, stat, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { Remote, remotePaths } from './remote.mjs';
@@ -57,49 +57,55 @@ export async function codeVersion(dir = root) {
   return JSON.parse(await readFile(join(dir, 'package.json'), 'utf8')).version;
 }
 
-// A Pi session that runs other code than the daemon asks it to retire. The daemon hands over once it is idle and
-// the code on disk is still that code and loads; code that does not load is not tried again.
-export function createRetirement({ initial, current = codeVersion, idle, loads, handover, log = () => {}, intervalMs = 1000 }) {
+// A code update or removed Node hands over only when idle and the replacement loads.
+export function createRetirement({ initial, current = codeVersion, runtimeExists = () => existsSync(process.execPath), idle, loads, handover, log = () => {}, intervalMs = 1000 }) {
   let rejected;
   let target;
-  let timer;
   let checking = false;
   const check = async () => {
     if (checking || !idle()) return;
     checking = true;
     try {
+      if (target === undefined) {
+        if (runtimeExists()) return;
+        const version = await current();
+        target ??= version;
+      }
       if (!await loads()) {
+        if (rejected !== target) log('updated code does not load; keeping the running daemon');
         rejected = target;
         target = undefined;
-        clearInterval(timer);
-        log('updated code does not load; keeping the running daemon');
       } else if (idle()) {
         clearInterval(timer);
         handover();
       }
     } finally { checking = false; }
   };
+  const timer = setInterval(() => { void check().catch(error => log(`update check failed: ${error.message}`)); }, intervalMs);
+  timer.unref();
   return async version => {
     if (target !== undefined || version === initial || version === rejected) return false;
+    if (await current() !== version || target !== undefined) return false;
     target = version;
-    try {
-      if (await current() !== version) {
-        target = undefined;
-        return false;
-      }
-    } catch (error) {
-      target = undefined;
-      throw error;
-    }
     log('code updated; handing over to a new daemon once idle');
-    timer = setInterval(() => { void check().catch(error => log(`update check failed: ${error.message}`)); }, intervalMs);
-    timer.unref();
     return true;
   };
 }
 
+export function nodeCommand(executable = process.execPath, path = process.env.PATH ?? '') {
+  const missing = !existsSync(executable);
+  for (const dir of path.split(delimiter)) {
+    const candidate = resolve(dir, 'node');
+    try {
+      accessSync(candidate, constants.X_OK);
+      if (statSync(candidate).isFile() && (missing || realpathSync(candidate) === realpathSync(executable))) return candidate;
+    } catch {}
+  }
+  return executable;
+}
+
 const loads = () => new Promise(resolve => {
-  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--check'], { stdio: 'ignore' });
+  const child = spawn(nodeCommand(), [fileURLToPath(import.meta.url), '--check'], { stdio: 'ignore' });
   child.on('error', () => resolve(false));
   child.on('exit', code => resolve(code === 0));
 });
@@ -136,7 +142,7 @@ export async function start({ auto = false } = {}) {
     await log.close();
     return;
   }
-  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--daemon', ...(auto ? ['--auto-start'] : [])], {
+  const child = spawn(nodeCommand(), [fileURLToPath(import.meta.url), '--daemon', ...(auto ? ['--auto-start'] : [])], {
     cwd: process.env.HOME, env: process.env, detached: true, stdio: ['ignore', log.fd, log.fd],
   });
   let spawnError;

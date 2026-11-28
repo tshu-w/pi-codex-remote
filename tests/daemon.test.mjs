@@ -3,12 +3,12 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { createServer } from 'node:net';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { codeVersion, createRetirement, paths, setEnabled } from '../src/daemon.mjs';
+import { codeVersion, createRetirement, nodeCommand, paths, setEnabled } from '../src/daemon.mjs';
 
 const temporary = async t => {
   const dir = await mkdtemp(join(tmpdir(), 'codex-remote-daemon-'));
@@ -80,6 +80,64 @@ test('a retiring daemon hands over once idle, only to code on disk that loads, a
   assert.deepEqual([loaded, handovers], [['new', 'fixed'], 1]);
 });
 
+test('a version request cannot hand over before its disk version is validated', async () => {
+  let finish;
+  let handovers = 0;
+  const current = new Promise(resolve => { finish = resolve; });
+  const retire = createRetirement({ initial: 'old', current: () => current,
+    idle: () => true, loads: async () => true, handover: () => { handovers++; }, intervalMs: 5 });
+  const requested = retire('stale');
+  await new Promise(resolve => setTimeout(resolve, 30));
+  const premature = handovers;
+  finish('new');
+  const accepted = await requested;
+  // Let a valid request clear the monitor before asserting.
+  await retire('new');
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(premature, 0);
+  assert.equal(accepted, false);
+  assert.equal(handovers, 1);
+});
+
+test('Node launch resolves a replacement after its executable is removed', async t => {
+  const dir = await temporary(t);
+  const executable = join(dir, 'old-node');
+  const entry = join(dir, 'node');
+  await symlink(process.execPath, executable);
+  await symlink(executable, entry);
+  assert.equal(nodeCommand(executable, dir), entry);
+  assert.equal(nodeCommand(executable, join(dir, 'absent')), executable);
+  await rm(executable);
+  await rm(entry);
+  await symlink(process.execPath, entry);
+  const blocked = join(dir, 'blocked');
+  await mkdir(join(blocked, 'node'), { recursive: true });
+  assert.equal(nodeCommand(executable, `${blocked}:${dir}`), entry);
+});
+
+test('a removed Node retires only when idle and its replacement loads', async t => {
+  const dir = await temporary(t);
+  const executable = join(dir, 'node');
+  await symlink(process.execPath, executable);
+  let idle = false;
+  let loadable = false;
+  let handovers = 0;
+  const retire = createRetirement({ initial: 'same', current: async () => 'same',
+    runtimeExists: () => existsSync(executable), idle: () => idle, loads: async () => loadable,
+    handover: () => { handovers++; }, intervalMs: 5 });
+  const settle = () => new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(await retire('same'), false);
+  await rm(executable);
+  await settle();
+  assert.equal(handovers, 0);
+  idle = true;
+  await settle();
+  assert.equal(handovers, 0, 'a missing replacement must keep the running daemon');
+  loadable = true;
+  await settle();
+  assert.equal(handovers, 1);
+});
+
 test('stop cancels an automatic start awaiting its log, without blocking an explicit start', async t => {
   const dir = await temporary(t);
   const previous = process.env.XDG_STATE_HOME;
@@ -87,6 +145,12 @@ test('stop cancels an automatic start awaiting its log, without blocking an expl
   t.after(() => { if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous; });
   const p = paths();
   await setEnabled(true);
+  const path = process.env.PATH;
+  const bin = join(dir, 'bin');
+  await mkdir(bin);
+  await symlink(process.execPath, join(bin, 'node'));
+  process.env.PATH = `${bin}:${path}`;
+  t.after(() => { process.env.PATH = path; });
   let ready;
   let resume;
   const opened = new Promise(resolve => { ready = resolve; });
@@ -95,7 +159,8 @@ test('stop cancels an automatic start awaiting its log, without blocking an expl
   const server = createServer(socket => socket.once('data', () => socket.end(`${JSON.stringify({ result: { status: 'connected' } })}\n`)));
   t.after(() => new Promise(resolve => server.close(resolve)));
   globalThis.codexRemoteOpen = async log => { ready(); await paused; return log; };
-  globalThis.codexRemoteSpawn = () => {
+  globalThis.codexRemoteSpawn = command => {
+    assert.equal(command, join(bin, 'node'));
     spawned++;
     server.listen(p.socket);
     return Object.assign(new EventEmitter(), { unref() {} });
