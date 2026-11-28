@@ -92,17 +92,27 @@ export function createRetirement({ initial, current = codeVersion, runtimeExists
   };
 }
 
+// Directories pass the X_OK check too, so only a regular file counts.
+const executableFile = path => {
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch { return false; }
+};
+
 export function nodeCommand(executable = process.execPath, path = process.env.PATH ?? '') {
   const missing = !existsSync(executable);
   for (const dir of path.split(delimiter)) {
     const candidate = resolve(dir, 'node');
     try {
-      accessSync(candidate, constants.X_OK);
-      if (statSync(candidate).isFile() && (missing || realpathSync(candidate) === realpathSync(executable))) return candidate;
+      if (executableFile(candidate) && (missing || realpathSync(candidate) === realpathSync(executable))) return candidate;
     } catch {}
   }
   return executable;
 }
+
+// With `pi-agents` on PATH, saved sessions join their hosts instead of running a private Pi.
+export const hasPiAgents = (path = process.env.PATH ?? '') => path.split(delimiter).some(dir => executableFile(resolve(dir, 'pi-agents')));
 
 const loads = () => new Promise(resolve => {
   const child = spawn(nodeCommand(), [fileURLToPath(import.meta.url), '--check'], { stdio: 'ignore' });
@@ -165,8 +175,7 @@ async function serve({ auto = false } = {}) {
   await chmod(p.state, 0o700);
   const releaseLock = await acquireLock(p.state);
   const code = await codeVersion();
-  // With `pi-agents` on PATH, saved sessions join their hosts instead of running a private Pi.
-  const hosted = (process.env.PATH ?? '').split(':').some(dir => { try { accessSync(join(dir, 'pi-agents'), constants.X_OK); return true; } catch { return false; } });
+  const hosted = hasPiAgents();
   console.error(`${new Date().toISOString()} sessions ${hosted ? 'pi-agents hosts' : 'pi'}`);
   const sessions = new Sessions({ hosted: hosted ? { command: 'pi-agents' } : undefined });
   const protocol = new Protocol({ sessions, cwd: process.env.HOME, stateDir: p.state, onResponse: (request, error, result) => {

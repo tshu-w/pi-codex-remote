@@ -3,12 +3,12 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { createServer } from 'node:net';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { codeVersion, createRetirement, nodeCommand, paths, setEnabled } from '../src/daemon.mjs';
+import { codeVersion, createRetirement, hasPiAgents, nodeCommand, paths, setEnabled } from '../src/daemon.mjs';
 
 const temporary = async t => {
   const dir = await mkdtemp(join(tmpdir(), 'codex-remote-daemon-'));
@@ -97,6 +97,17 @@ test('a version request cannot hand over before its disk version is validated', 
   assert.equal(premature, 0);
   assert.equal(accepted, false);
   assert.equal(handovers, 1);
+});
+
+test('only an executable file named pi-agents on PATH means pi-agents is installed', async t => {
+  const dir = await temporary(t);
+  await mkdir(join(dir, 'pi-agents'));
+  assert.equal(hasPiAgents(dir), false);
+  const bin = join(dir, 'bin');
+  await mkdir(bin);
+  await writeFile(join(bin, 'pi-agents'), '#!/bin/sh\n');
+  await chmod(join(bin, 'pi-agents'), 0o755);
+  assert.equal(hasPiAgents(`${dir}:${bin}`), true);
 });
 
 test('Node launch resolves a replacement after its executable is removed', async t => {
