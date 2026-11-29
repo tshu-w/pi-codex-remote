@@ -120,24 +120,36 @@ const loads = () => new Promise(resolve => {
   child.on('exit', code => resolve(code === 0));
 });
 
+// The first line on a control socket; UTF-8 is decoded across chunks, which may split a character.
+export function readLine(socket, onLine, limit = Infinity) {
+  let buffer = '';
+  socket.setEncoding('utf8');
+  socket.on('data', text => {
+    buffer += text;
+    if (buffer.length > limit) { socket.destroy(); return; }
+    const end = buffer.indexOf('\n');
+    if (end < 0) return;
+    socket.removeAllListeners('data');
+    onLine(buffer.slice(0, end));
+  });
+}
+
 export function control(action, statePaths = paths(), params = {}) {
   return new Promise((resolve, reject) => {
     const socket = createConnection(statePaths.socket);
     const timer = setTimeout(() => { socket.destroy(); reject(new Error('Codex Remote control request timed out')); }, 35000);
-    let buffer = '';
+    let answered = false;
     socket.on('connect', () => socket.write(`${JSON.stringify({ ...params, action })}\n`));
-    socket.on('data', bytes => {
-      buffer += bytes.toString();
-      const end = buffer.indexOf('\n');
-      if (end < 0) return;
+    readLine(socket, line => {
+      answered = true;
       try {
-        const result = JSON.parse(buffer.slice(0, end));
+        const result = JSON.parse(line);
         result.error ? reject(new Error(result.error)) : resolve(result.result);
       } catch (error) { reject(error); }
       socket.end();
     });
     socket.on('error', reject);
-    socket.on('close', () => { clearTimeout(timer); if (!buffer.includes('\n')) reject(new Error('Codex Remote control closed without a response')); });
+    socket.on('close', () => { clearTimeout(timer); if (!answered) reject(new Error('Codex Remote control closed without a response')); });
   });
 }
 
@@ -214,16 +226,10 @@ async function serve({ auto = false } = {}) {
     await remote.enroll();
     try { await unlink(p.socket); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     server = createServer(socket => {
-      let buffer = '';
       socket.on('error', () => {});
-      socket.on('data', bytes => {
-        buffer += bytes.toString();
-        if (buffer.length > 4096) { socket.destroy(); return; }
-        const end = buffer.indexOf('\n');
-        if (end < 0) return;
-        socket.removeAllListeners('data');
+      readLine(socket, line => {
         void (async () => {
-          const { action, ...params } = JSON.parse(buffer.slice(0, end));
+          const { action, ...params } = JSON.parse(line);
           let result;
           if (action === 'status') result = { pid: process.pid, status: remote.status, error: remote.error, log: p.log, version: code };
           else if (action === 'retire') result = { retiring: await retire(params.version) };
@@ -249,7 +255,7 @@ async function serve({ auto = false } = {}) {
           socket.end(`${JSON.stringify({ result })}\n`);
           if (action === 'stop') socket.once('close', () => { void stop().catch(error => { console.error(error.message); process.exitCode = 1; }); });
         })().catch(error => socket.end(`${JSON.stringify({ error: error.message })}\n`));
-      });
+      }, 4096);
     });
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(p.socket, resolve); });
     await chmod(p.socket, 0o600);

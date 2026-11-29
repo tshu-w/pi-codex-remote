@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { createServer } from 'node:net';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
@@ -8,7 +9,7 @@ import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { codeVersion, createRetirement, hasPiAgents, nodeCommand, paths, setEnabled } from '../src/daemon.mjs';
+import { codeVersion, createRetirement, hasPiAgents, nodeCommand, paths, readLine, setEnabled } from '../src/daemon.mjs';
 
 const temporary = async t => {
   const dir = await mkdtemp(join(tmpdir(), 'codex-remote-daemon-'));
@@ -330,4 +331,18 @@ test('the pair screen closes when the code is used, when it expires, and on Esc 
   assert.deepEqual((await pair(() => { globalThis.codexRemotePairing.claimed = true; })).notices, [['info', 'Codex Remote paired']]);
   globalThis.codexRemotePairing = { claimed: false, expiresAt: new Date(Date.now() + 50).toISOString() };
   assert.deepEqual((await pair(() => {})).notices, [['warning', 'Pairing code expired. Run /codex-remote pair for a new one.']]);
+});
+
+test('control lines keep a UTF-8 character split across chunks', () => {
+  // Client and server read control lines through readLine; each write is one data event here.
+  const line = JSON.stringify({ action: 'status', text: '会话 ✓' });
+  const bytes = Buffer.from(`${line}\n`);
+  const split = bytes.indexOf(Buffer.from('✓')) + 1;
+  const stream = new PassThrough();
+  const lines = [];
+  readLine(stream, value => lines.push(value), 4096);
+  stream.write(bytes.subarray(0, split));
+  assert.deepEqual(lines, []);
+  stream.write(bytes.subarray(split));
+  assert.deepEqual(lines, [line]);
 });
