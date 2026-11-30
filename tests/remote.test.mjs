@@ -4,13 +4,13 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { Remote } from '../src/remote.mjs';
+import { Remote, STREAM_IDLE_MS } from '../src/remote.mjs';
 
 function remote(t, options = {}) {
   const instance = new Remote({ handle() {}, ...options });
   instance.state = { installationId: 'test' };
   instance.persist = () => Promise.resolve();
-  t.after(() => instance.dispatcher.destroy());
+  t.after(() => { clearInterval(instance.sweep); return instance.dispatcher.destroy(); });
   return instance;
 }
 
@@ -94,6 +94,78 @@ test('a send costs the same however many frames await acknowledgement', async t 
   }
   assert.equal(sizes[0], sizes[1]);
   assert.equal(instance.pendingBytes, backlogBytes(instance));
+});
+
+test('a stream silent for the idle period drops its unacknowledged frames but stays open', async t => {
+  let clock = 0;
+  const handled = [];
+  const instance = remote(t, { now: () => clock, handle(message) { handled.push(message); } });
+  const request = (stream, seq) => instance.receive({ type: 'client_message', client_id: 'client', stream_id: stream, seq_id: seq, message: { id: seq, method: 'test' } });
+  for (const stream of ['quiet', 'acking', 'pinging', 'other']) {
+    await request(stream, 1);
+    await instance.emit('client', stream, { id: 1 });
+    await instance.emit('client', stream, { id: 2 });
+  }
+  const pending = stream => [...instance.pending.keys()].filter(id => id.startsWith(`client\0${stream}\0`)).length;
+  clock = STREAM_IDLE_MS - 1;
+  // Any message from a stream counts: an ACK of part of its backlog, or a ping on it.
+  await instance.receive({ type: 'ack', client_id: 'client', stream_id: 'acking', seq_id: 1 });
+  await instance.receive({ type: 'ping', client_id: 'client', stream_id: 'pinging' });
+  instance.expirePending();
+  assert.deepEqual(['quiet', 'acking', 'pinging', 'other'].map(pending), [2, 1, 3, 2]);
+  clock = STREAM_IDLE_MS;
+  instance.expirePending();
+  assert.deepEqual(['quiet', 'acking', 'pinging', 'other'].map(pending), [0, 1, 3, 0]);
+  assert.equal(instance.pendingBytes, backlogBytes(instance));
+  // The stream is not closed: it may still send, and its replies continue its sequence.
+  assert.equal(instance.closedStreams.has('client\0quiet'), false);
+  await request('quiet', 2);
+  assert.equal(handled.filter(message => message.id === 2).length, 1);
+  await instance.emit('client', 'quiet', { id: 3 });
+  assert.deepEqual([...instance.pending.keys()].filter(id => id.startsWith('client\0quiet\0')), [`client\0quiet\0${3}`]);
+  // An ACK for a dropped frame changes nothing.
+  await instance.receive({ type: 'ack', client_id: 'client', stream_id: 'quiet', seq_id: 2 });
+  assert.equal(pending('quiet'), 1);
+});
+
+test('frames sent to a stream with a backlog do not extend its idle period', async t => {
+  let clock = 0;
+  const instance = remote(t, { now: () => clock });
+  await instance.receive({ type: 'client_message', client_id: 'client', stream_id: 'used', seq_id: 1, message: { id: 1, method: 'test' } });
+  await instance.emit('client', 'used', { id: 1 });
+  clock = STREAM_IDLE_MS - 1;
+  await instance.receive({ type: 'ping', client_id: 'client' });
+  clock = STREAM_IDLE_MS;
+  instance.expirePending();
+  assert.equal(instance.pendingByStream.has('client\0used'), true);
+  clock = 2 * STREAM_IDLE_MS - 2;
+  await instance.emit('client', 'used', { id: 2 });
+  clock = 2 * STREAM_IDLE_MS - 1;
+  instance.expirePending();
+  assert.equal(instance.pendingByStream.has('client\0used'), false);
+});
+
+test('a client ping keeps the streams it uses, not a pong stream it never used', async t => {
+  let clock = 0;
+  const instance = remote(t, { now: () => clock });
+  await instance.receive({ type: 'client_message', client_id: 'client', stream_id: 'used', seq_id: 1, message: { id: 1, method: 'test' } });
+  await instance.emit('client', 'used', { id: 1 });
+  await instance.receive({ type: 'ping', client_id: 'client' });
+  clock = STREAM_IDLE_MS - 1;
+  await instance.receive({ type: 'ping', client_id: 'client' });
+  clock = STREAM_IDLE_MS;
+  instance.expirePending();
+  const streams = [...instance.pendingByStream.keys()];
+  assert.ok(streams.includes('client\0used'));
+  assert.equal(streams.length, 2, 'only the newest pong is younger than the idle period');
+  // Times of acknowledged pong streams and of a client that went away are forgotten too.
+  await instance.receive({ type: 'ack', client_id: 'client', stream_id: streams.find(key => key !== 'client\0used').split('\0')[1], seq_id: 1 });
+  await instance.receive({ type: 'ping', client_id: 'gone' });
+  clock = 3 * STREAM_IDLE_MS;
+  instance.expirePending();
+  assert.equal(instance.pendingByStream.size, 0);
+  assert.equal(instance.streamHeard.size, 0);
+  assert.equal(instance.clientHeard.size, 0);
 });
 
 test('outbound backlog enforces encoded byte cap and releases capacity on ACK and client closure', async t => {

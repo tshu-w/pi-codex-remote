@@ -12,6 +12,10 @@ const BASE = 'https://chatgpt.com/backend-api/wham/remote/control/';
 const MAX_MESSAGE = 100 * 1024 * 1024;
 const CHUNK_SIZE = 100 * 1024;
 const MAX_CLOSED_STREAMS = 256;
+// As Codex closes a remote client after 10 minutes without a message from it, a stream that long silent
+// drops its unacknowledged frames; it stays open, so it may still send and be answered.
+export const STREAM_IDLE_MS = 10 * 60 * 1000;
+const STREAM_SWEEP_MS = 30 * 1000;
 
 export function remotePaths(env = process.env) {
   const config = env.XDG_CONFIG_HOME || join(homedir(), '.config');
@@ -34,9 +38,15 @@ async function store(path, value) {
 }
 
 export class Remote {
-  constructor({ stateDir = remotePaths().state, authPath = remotePaths().auth, handle, fetchImpl = fetch, socketFactory = (url, options) => new WebSocket(url, options), onStatus = () => {}, disconnect = () => {} }) {
-    Object.assign(this, { stateDir, authPath, handle, fetchImpl, socketFactory, onStatus, disconnect });
+  constructor({ stateDir = remotePaths().state, authPath = remotePaths().auth, handle, fetchImpl = fetch, socketFactory = (url, options) => new WebSocket(url, options), onStatus = () => {}, disconnect = () => {}, now = Date.now }) {
+    Object.assign(this, { stateDir, authPath, handle, fetchImpl, socketFactory, onStatus, disconnect, now });
     this.pending = new Map();
+    // Pending message IDs by stream, so an ACK or close looks only at its own stream.
+    this.pendingByStream = new Map();
+    // When each stream, and each client as a whole, last sent anything.
+    this.streamHeard = new Map();
+    this.clientHeard = new Map();
+    this.sweep = setInterval(() => this.expirePending(), STREAM_SWEEP_MS).unref();
     // Bytes of the frames in `pending`, kept as they are added and removed so a send does not sum them all.
     this.pendingBytes = 0;
     this.frameSizes = new WeakMap();
@@ -195,16 +205,49 @@ export class Remote {
     if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(frame));
   }
 
-  // An existing entry keeps its place, so an ACK may trim it while iterating `pending`.
+  // An existing entry keeps its place, so an ACK may trim it while iterating its stream's IDs.
   setPending(id, frames) {
     for (const frame of this.pending.get(id) ?? []) this.pendingBytes -= this.frameSize(frame);
     this.pending.set(id, frames);
     for (const frame of frames) this.pendingBytes += this.frameSize(frame);
+    const key = id.slice(0, id.lastIndexOf('\0'));
+    if (!this.pendingByStream.has(key)) {
+      this.pendingByStream.set(key, new Set());
+      // A stream not heard from lately, such as a pong's, is timed from the frame that starts its backlog; later ones do not extend it.
+      if (!this.streamHeard.has(key)) this.streamHeard.set(key, this.now());
+    }
+    this.pendingByStream.get(key).add(id);
   }
 
   deletePending(id) {
     for (const frame of this.pending.get(id) ?? []) this.pendingBytes -= this.frameSize(frame);
     this.pending.delete(id);
+    const key = id.slice(0, id.lastIndexOf('\0'));
+    const ids = this.pendingByStream.get(key);
+    ids?.delete(id);
+    if (ids?.size === 0) this.pendingByStream.delete(key);
+  }
+
+  deleteStreamPending(key) {
+    for (const id of [...this.pendingByStream.get(key) ?? []]) this.deletePending(id);
+  }
+
+  lastHeard(key) {
+    const clientId = key.slice(0, key.indexOf('\0'));
+    const used = this.clients.has(key) || this.incoming.has(key);
+    return Math.max(this.streamHeard.get(key) ?? 0, used ? this.clientHeard.get(clientId) ?? 0 : 0);
+  }
+
+  expirePending() {
+    const now = this.now();
+    for (const key of [...this.pendingByStream.keys()]) {
+      if (now - this.lastHeard(key) < STREAM_IDLE_MS) continue;
+      this.deleteStreamPending(key);
+    }
+    // A time older than the idle period no longer keeps anything; a stream sending again is timed afresh.
+    for (const heard of [this.streamHeard, this.clientHeard]) {
+      for (const [key, time] of heard) if (now - time >= STREAM_IDLE_MS) heard.delete(key);
+    }
   }
 
   frameSize(frame) {
@@ -241,6 +284,10 @@ export class Remote {
   async receive(envelope) {
     const { client_id: clientId, stream_id: streamId, seq_id: seq } = envelope;
     if (typeof clientId !== 'string' || !clientId || clientId.includes('\0')) throw new Error('Invalid Codex Remote client');
+    // A message on a stream counts for that stream; one without a stream, such as a client ping, for each stream the client uses.
+    const heard = `${clientId}\0${streamId}`;
+    if (!streamId) this.clientHeard.set(clientId, this.now());
+    else if (this.clients.has(heard) || this.incoming.has(heard) || this.pendingByStream.has(heard)) this.streamHeard.set(heard, this.now());
     if (envelope.type === 'ping') {
       const status = this.clients.has(`${clientId}\0${streamId}`) ? 'active' : 'unknown';
       await this.emitEvent(clientId, streamId || randomUUID(), { type: 'pong', status });
@@ -249,7 +296,8 @@ export class Remote {
     if (envelope.type === 'client_closed' && !streamId) {
       const keys = new Set([...this.clients.keys(), ...this.incoming.keys(), ...this.sequences.keys(), ...this.chunks.keys()].map(key => key.split('\0').slice(0, 2).join('\0')));
       for (const key of keys) if (key.startsWith(`${clientId}\0`)) this.closeClient(key);
-      for (const id of this.pending.keys()) if (id.startsWith(`${clientId}\0`)) this.deletePending(id);
+      for (const key of [...this.pendingByStream.keys()]) if (key.startsWith(`${clientId}\0`)) this.deleteStreamPending(key);
+      this.clientHeard.delete(clientId);
       this.saveDeliveryState();
       await this.persist();
       return;
@@ -260,8 +308,9 @@ export class Remote {
     if (envelope.type === 'ack') {
       if (envelope.segment_id !== undefined && (!Number.isInteger(envelope.segment_id) || envelope.segment_id < 0)) throw new Error('Invalid Codex Remote acknowledgement');
       if (seq > (this.sequences.get(key) ?? 0)) return;
-      for (const [id, frames] of this.pending) {
-        if (!id.startsWith(`${key}\0`) || frames[0].seq_id > seq) continue;
+      for (const id of [...this.pendingByStream.get(key) ?? []]) {
+        const frames = this.pending.get(id);
+        if (frames[0].seq_id > seq) continue;
         if (envelope.segment_id === undefined || frames[0].seq_id < seq) this.deletePending(id);
         else {
           const rest = frames.filter(frame => frame.segment_id !== envelope.segment_id);
@@ -273,7 +322,7 @@ export class Remote {
     if (this.closedStreams.has(key)) return;
     if (envelope.type === 'client_closed') {
       this.closeClient(key);
-      for (const id of this.pending.keys()) if (id.startsWith(`${key}\0`)) this.deletePending(id);
+      this.deleteStreamPending(key);
       this.saveDeliveryState();
       await this.persist();
       return;
@@ -368,10 +417,12 @@ export class Remote {
     this.incoming.delete(key);
     this.received.delete(key);
     this.runtimeReceived.delete(key);
+    this.streamHeard.delete(key);
     for (const id of this.chunks.keys()) if (id.startsWith(`${key}\0`)) this.chunks.delete(id);
   }
 
   async close() {
+    clearInterval(this.sweep);
     // Streams closed only because Remote stops stay open in saved state, so they continue after a restart.
     this.saveDeliveryState();
     this.closing = true;
