@@ -79,6 +79,23 @@ test('incoming byte budget spans assemblies and releases on closure and completi
 const backlogBytes = instance => [...instance.pending.values()].flat()
   .reduce((total, frame) => total + Buffer.byteLength(JSON.stringify(frame)), 0);
 
+test('a send costs the same however many frames await acknowledgement', async t => {
+  const instance = remote(t);
+  const sizes = [];
+  for (const backlog of [10, 1000]) {
+    instance.receive({ type: 'client_closed', client_id: 'client' });
+    for (let i = 0; i < backlog; i++) await instance.emit('client', 'stream', { id: i });
+    let lookups = 0;
+    const frameSize = instance.frameSize;
+    instance.frameSize = frame => { lookups++; return frameSize.call(instance, frame); };
+    await instance.emit('client', 'stream', { id: 'next' });
+    instance.frameSize = frameSize;
+    sizes.push(lookups);
+  }
+  assert.equal(sizes[0], sizes[1]);
+  assert.equal(instance.pendingBytes, backlogBytes(instance));
+});
+
 test('outbound backlog enforces encoded byte cap and releases capacity on ACK and client closure', async t => {
   const instance = remote(t);
   const cap = 100 * 1024 * 1024;
@@ -101,14 +118,17 @@ test('outbound backlog enforces encoded byte cap and releases capacity on ACK an
   }
   assert.equal(instance.pending.size, count);
   assert.equal(backlogBytes(instance), sentBytes);
+  assert.equal(instance.pendingBytes, sentBytes);
   await instance.receive({ type: 'ack', client_id: 'client', stream_id: 'stream', seq_id: count - 1 });
   assert.equal(instance.pending.size, 1);
+  assert.equal(instance.pendingBytes, backlogBytes(instance));
   await instance.emit('client', 'stream', chunkedMessage);
   await instance.emit('client', 'other', message);
   await instance.receive({ type: 'client_closed', client_id: 'client', stream_id: 'stream' });
   assert.equal(instance.pending.size, 1);
   await instance.receive({ type: 'client_closed', client_id: 'client' });
   assert.equal(instance.pending.size, 0);
+  assert.equal(instance.pendingBytes, 0);
   await instance.emit('new-client', 'stream', message);
   assert.equal(instance.pending.size, 1);
 });
@@ -133,6 +153,7 @@ test('cached chunk sizes follow partial and duplicate ACKs and reconnect replay'
   const ack = { type: 'ack', client_id: 'client', stream_id: 'stream', seq_id: 1, segment_id: 0 };
   await instance.receive(ack);
   assert.equal(backlogBytes(instance), total - acknowledged);
+  assert.equal(instance.pendingBytes, total - acknowledged);
   await instance.receive(ack);
   await instance.receive({ ...ack, seq_id: 2 });
   assert.equal(backlogBytes(instance), total - acknowledged);
@@ -186,6 +207,24 @@ test('state writes coalesce while preserving callers\' snapshot boundaries', asy
   await Promise.all([...next, completed]);
   assert.deepEqual(snapshots, ['first', 'second', 'third']);
   assert.equal(JSON.parse(await readFile(instance.file, 'utf8')).cursor, 'third');
+});
+
+test('stopping Remote does not save its open streams as closed', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'codex-remote-state-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const instance = new Remote({ stateDir, handle() {} });
+  await instance.initialize();
+  await instance.receive({ type: 'client_message', client_id: 'client', stream_id: 'stream', seq_id: 1, message: { method: 'note' } });
+  let release;
+  const blocked = new Promise(resolve => { release = resolve; });
+  instance.saving = instance.saving.then(() => blocked);
+  const queued = instance.emit('client', 'stream', { id: 1 });
+  const closing = instance.close();
+  release();
+  await Promise.all([queued, closing]);
+  const saved = JSON.parse(await readFile(instance.file, 'utf8'));
+  assert.deepEqual(saved.closedStreams, []);
+  assert.equal(saved.sequences['client\0stream'], 1);
 });
 
 test('a failed state write does not stop later ones', async t => {

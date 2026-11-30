@@ -231,7 +231,7 @@ async function serve({ auto = false } = {}) {
         void (async () => {
           const { action, ...params } = JSON.parse(line);
           let result;
-          if (action === 'status') result = { pid: process.pid, status: remote.status, error: remote.error, log: p.log, version: code };
+          if (action === 'status') result = { pid: process.pid, status: remote.status, error: remote.error, log: p.log, version: code, pendingMessages: remote.pending.size, pendingBytes: remote.pendingBytes };
           else if (action === 'retire') result = { retiring: await retire(params.version) };
           else if (action === 'settingsChanged') {
             await protocol.refreshThreadSettings(params.sessionId);

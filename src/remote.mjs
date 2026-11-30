@@ -37,6 +37,8 @@ export class Remote {
   constructor({ stateDir = remotePaths().state, authPath = remotePaths().auth, handle, fetchImpl = fetch, socketFactory = (url, options) => new WebSocket(url, options), onStatus = () => {}, disconnect = () => {} }) {
     Object.assign(this, { stateDir, authPath, handle, fetchImpl, socketFactory, onStatus, disconnect });
     this.pending = new Map();
+    // Bytes of the frames in `pending`, kept as they are added and removed so a send does not sum them all.
+    this.pendingBytes = 0;
     this.frameSizes = new WeakMap();
     this.incoming = new Map();
     this.received = new Map();
@@ -72,6 +74,8 @@ export class Remote {
     if (this.scheduledSave) return this.scheduledSave;
     this.saving = this.scheduledSave = this.saving.catch(() => {}).then(() => {
       this.scheduledSave = undefined;
+      // Delivery state is built from one snapshot per write rather than on every send; shutdown freezes it.
+      if (!this.closing) this.saveDeliveryState();
       return store(this.file, this.state);
     });
     return this.saving;
@@ -191,6 +195,18 @@ export class Remote {
     if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(frame));
   }
 
+  // An existing entry keeps its place, so an ACK may trim it while iterating `pending`.
+  setPending(id, frames) {
+    for (const frame of this.pending.get(id) ?? []) this.pendingBytes -= this.frameSize(frame);
+    this.pending.set(id, frames);
+    for (const frame of frames) this.pendingBytes += this.frameSize(frame);
+  }
+
+  deletePending(id) {
+    for (const frame of this.pending.get(id) ?? []) this.pendingBytes -= this.frameSize(frame);
+    this.pending.delete(id);
+  }
+
   frameSize(frame) {
     // Pending frames are snapshots; ACK filtering preserves surviving frame identities.
     let size = this.frameSizes.get(frame);
@@ -214,12 +230,9 @@ export class Remote {
     const frames = [];
     if (bytes.length <= CHUNK_SIZE) frames.push({ ...base, ...event });
     else for (let offset = 0; offset < bytes.length; offset += CHUNK_SIZE) frames.push({ ...base, type: 'server_message_chunk', segment_id: frames.length, segment_count: Math.ceil(bytes.length / CHUNK_SIZE), message_size_bytes: bytes.length, message_chunk_base64: bytes.subarray(offset, offset + CHUNK_SIZE).toString('base64') });
-    let size = 0;
-    for (const pendingFrames of this.pending.values()) for (const frame of pendingFrames) size += this.frameSize(frame);
-    if (size + frames.reduce((total, frame) => total + this.frameSize(frame), 0) > MAX_MESSAGE) throw new Error('Codex Remote acknowledgement backlog exceeds 100 MiB; reconnect the phone');
+    if (this.pendingBytes + frames.reduce((total, frame) => total + this.frameSize(frame), 0) > MAX_MESSAGE) throw new Error('Codex Remote acknowledgement backlog exceeds 100 MiB; reconnect the phone');
     this.sequences.set(key, seq);
-    this.pending.set(`${key}\0${seq}`, frames);
-    this.state.sequences = Object.fromEntries(this.sequences);
+    this.setPending(`${key}\0${seq}`, frames);
     return this.persist().then(() => {
       for (const frame of frames) this.sendFrame(frame);
     }).catch(error => { this.setStatus('disconnected', error.message); this.socket?.close(); });
@@ -236,7 +249,7 @@ export class Remote {
     if (envelope.type === 'client_closed' && !streamId) {
       const keys = new Set([...this.clients.keys(), ...this.incoming.keys(), ...this.sequences.keys(), ...this.chunks.keys()].map(key => key.split('\0').slice(0, 2).join('\0')));
       for (const key of keys) if (key.startsWith(`${clientId}\0`)) this.closeClient(key);
-      for (const id of this.pending.keys()) if (id.startsWith(`${clientId}\0`)) this.pending.delete(id);
+      for (const id of this.pending.keys()) if (id.startsWith(`${clientId}\0`)) this.deletePending(id);
       this.saveDeliveryState();
       await this.persist();
       return;
@@ -249,10 +262,10 @@ export class Remote {
       if (seq > (this.sequences.get(key) ?? 0)) return;
       for (const [id, frames] of this.pending) {
         if (!id.startsWith(`${key}\0`) || frames[0].seq_id > seq) continue;
-        if (envelope.segment_id === undefined || frames[0].seq_id < seq) this.pending.delete(id);
+        if (envelope.segment_id === undefined || frames[0].seq_id < seq) this.deletePending(id);
         else {
           const rest = frames.filter(frame => frame.segment_id !== envelope.segment_id);
-          rest.length ? this.pending.set(id, rest) : this.pending.delete(id);
+          rest.length ? this.setPending(id, rest) : this.deletePending(id);
         }
       }
       return;
@@ -260,7 +273,7 @@ export class Remote {
     if (this.closedStreams.has(key)) return;
     if (envelope.type === 'client_closed') {
       this.closeClient(key);
-      for (const id of this.pending.keys()) if (id.startsWith(`${key}\0`)) this.pending.delete(id);
+      for (const id of this.pending.keys()) if (id.startsWith(`${key}\0`)) this.deletePending(id);
       this.saveDeliveryState();
       await this.persist();
       return;
@@ -359,6 +372,9 @@ export class Remote {
   }
 
   async close() {
+    // Streams closed only because Remote stops stay open in saved state, so they continue after a restart.
+    this.saveDeliveryState();
+    this.closing = true;
     for (const key of this.clients.keys()) this.closeClient(key);
     this.stopController.abort();
     this.socket?.close();
