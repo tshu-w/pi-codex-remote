@@ -69,9 +69,19 @@ export function createRetirement({ initial, current = codeVersion, runtimeExists
       if (target === undefined) {
         if (runtimeExists()) return;
         const version = await current();
-        target ??= version;
+        if (target !== undefined) return;
+        target = version;
+      } else if (await current() !== target) {
+        target = undefined;
+        return;
       }
-      if (!await loads()) {
+      if (!idle()) return;
+      const loadable = await loads();
+      if (await current() !== target) {
+        target = undefined;
+        return;
+      }
+      if (!loadable) {
         if (rejected !== target) log('updated code does not load; keeping the running daemon');
         rejected = target;
         target = undefined;

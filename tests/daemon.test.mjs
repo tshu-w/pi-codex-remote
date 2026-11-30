@@ -8,6 +8,7 @@ import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate as drain } from 'node:timers/promises';
 import test from 'node:test';
 import { codeVersion, createRetirement, hasPiAgents, nodeCommand, paths, readLine, setEnabled } from '../src/daemon.mjs';
 
@@ -79,6 +80,44 @@ test('a retiring daemon hands over once idle, only to code on disk that loads, a
   assert.equal(await retire('fixed'), true);
   await settle();
   assert.deepEqual([loaded, handovers], [['new', 'fixed'], 1]);
+});
+
+test('a pending update does not hand over after disk rolls back while busy', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let disk = 'new';
+  let idle = false;
+  let checks = 0;
+  let handovers = 0;
+  const retire = createRetirement({ initial: 'old', current: async () => disk, idle: () => idle,
+    loads: async () => { checks++; return true; }, handover: () => { handovers++; } });
+  assert.equal(await retire('new'), true);
+  disk = 'old';
+  idle = true;
+  t.mock.timers.tick(1000);
+  await drain();
+  assert.equal(handovers, 0);
+  assert.equal(checks, 0);
+});
+
+test('a failed check of a different version does not reject a pending update', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let disk = 'new';
+  let idle = false;
+  const { promise: loading, resolve: finish } = Promise.withResolvers();
+  const loads = t.mock.fn(async () => { await loading; return disk !== 'broken'; });
+  const handover = t.mock.fn();
+  const retire = createRetirement({ initial: 'old', current: async () => disk, idle: () => idle, loads, handover });
+  assert.equal(await retire('new'), true);
+  idle = true;
+  t.mock.timers.tick(1000);
+  await drain();
+  assert.equal(loads.mock.callCount(), 1);
+  disk = 'broken';
+  finish();
+  await drain();
+  assert.equal(handover.mock.callCount(), 0);
+  disk = 'new';
+  assert.equal(await retire('new'), true);
 });
 
 test('a version request cannot hand over before its disk version is validated', async () => {
