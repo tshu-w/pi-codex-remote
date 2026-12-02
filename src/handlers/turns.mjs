@@ -490,7 +490,8 @@ export const turnsMethods = {
         this.completeItem(active, item);
       }
       active.messages.push(new Map(active.blocks));
-      active.error = message.stopReason === 'error' ? message.errorMessage ?? 'Pi model request failed' : undefined;
+      active.error = message.stopReason === 'error' ? message.errorMessage || 'Pi model request failed' : undefined;
+      active.modelError = message.stopReason === 'error';
       active.interrupted ||= message.stopReason === 'aborted';
     } else if (event.parentToolCallId && event.type.startsWith('tool_execution_')) {
       const spawned = event.type === 'tool_execution_end' && event.toolName === 'agent' && !event.isError && event.result?.details;
@@ -572,6 +573,9 @@ export const turnsMethods = {
     if (this.active.get(active.rpc.id) === active) this.active.delete(active.rpc.id);
     const lastMessage = active.turn.items.findLast(item => item.type === 'agentMessage');
     const turn = { ...active.turn, items: lastMessage ? [lastMessage] : [], itemsView: lastMessage ? 'summary' : 'notLoaded' };
+    if (active.turn.status === 'failed' && active.modelError) {
+      this.notify(active.rpc.id, 'error', { threadId: active.rpc.id, turnId: active.turn.id, willRetry: false, error: active.turn.error });
+    }
     this.notify(active.rpc.id, 'turn/completed', { threadId: active.rpc.id, turn });
     this.notify(active.rpc.id, 'thread/status/changed', { threadId: active.rpc.id, status: { type: this.loaded.has(active.rpc.id) ? 'idle' : 'notLoaded' } });
     this.queueFinished(active);

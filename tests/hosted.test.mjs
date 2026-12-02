@@ -409,3 +409,49 @@ test('a turn whose host stopped without events still finishes', async t => {
   rpc.state.isStreaming = false;
   assert.equal((await client.notification('turn/completed', params => params.turn.id === turn.id)).params.turn.id, turn.id);
 });
+
+test('a model error emits an error notification before failing the turn, while aborted stays silent', async t => {
+  const { rpc, client, id } = await setup(t);
+  const seenTurns = new Set();
+  const nextTurn = async () => {
+    const { params: { turn } } = await client.notification('turn/started', params => !seenTurns.has(params.turn.id));
+    seenTurns.add(turn.id);
+    return turn;
+  };
+  for (const [entryId, errorMessage, expected] of [['a1', 'Upstream failed', 'Upstream failed'], ['a2', '', 'Pi model request failed']]) {
+    rpc.emit({ type: 'agent_start' });
+    const turn = await nextTurn();
+    rpc.message(`u-${entryId}`, { role: 'user', content: 'hi', timestamp: Date.now() });
+    rpc.message(entryId, { role: 'assistant', content: [], stopReason: 'error', errorMessage, timestamp: Date.now() });
+    rpc.emit({ type: 'agent_settled' });
+    const err = await client.notification('error', params => params.turnId === turn.id);
+    const done = await client.notification('turn/completed', params => params.turn.id === turn.id);
+    assert.ok(client.records.indexOf(err) < client.records.indexOf(done));
+    assert.deepEqual(err.params, { threadId: id, turnId: turn.id, willRetry: false, error: { message: expected, codexErrorInfo: null, additionalDetails: null } });
+    assert.equal(done.params.turn.status, 'failed');
+    assert.equal(done.params.turn.error.message, expected);
+  }
+  const history = (await client.request('thread/turns/list', { threadId: id, sortDirection: 'asc' })).data;
+  assert.deepEqual(history.map(turn => [turn.status, turn.error?.message]), [['failed', 'Upstream failed'], ['failed', 'Pi model request failed']]);
+
+  rpc.emit({ type: 'agent_start' });
+  const retried = await nextTurn();
+  rpc.message('u-a4', { role: 'user', content: 'retry', timestamp: Date.now() });
+  rpc.message('a4-err', { role: 'assistant', content: [], stopReason: 'error', errorMessage: 'Transient error', timestamp: Date.now() });
+  rpc.message('a4-ok', { role: 'assistant', content: [{ type: 'text', text: 'recovered' }], stopReason: 'stop', timestamp: Date.now() });
+  rpc.emit({ type: 'agent_settled' });
+  const recovered = await client.notification('turn/completed', params => params.turn.id === retried.id);
+  assert.equal(recovered.params.turn.status, 'completed');
+  assert.equal(recovered.params.turn.error, null);
+  assert.equal(client.records.some(record => record.method === 'error' && record.params.turnId === retried.id), false);
+
+  rpc.emit({ type: 'agent_start' });
+  const aborted = await nextTurn();
+  rpc.message('u-a3', { role: 'user', content: 'stop', timestamp: Date.now() });
+  rpc.message('a3', { role: 'assistant', content: [], stopReason: 'aborted', errorMessage: 'Request was aborted', timestamp: Date.now() });
+  rpc.emit({ type: 'agent_settled' });
+  const done = await client.notification('turn/completed', params => params.turn.id === aborted.id);
+  assert.equal(done.params.turn.status, 'interrupted');
+  assert.equal(done.params.turn.error, null);
+  assert.equal(client.records.some(record => record.method === 'error' && record.params.turnId === aborted.id), false);
+});
