@@ -81,7 +81,7 @@ export const threadsHandlers = {
     return { thread: await this.thread(params.threadId, params.includeTurns) };
   },
   async 'thread/resume'(params, emit) {
-    const effort = executionSettings({ ...params, developerInstructions: undefined });
+    const effort = executionSettings(params, { ignoreDeveloperInstructions: true });
     if (params.history != null) throw invalid('History overrides are unsupported; resume by threadId.');
     if (params.path != null && typeof params.path !== 'string') throw invalid('Resume path must be a string.');
     if (!this.catalog.has(params.threadId)) await this.discover();

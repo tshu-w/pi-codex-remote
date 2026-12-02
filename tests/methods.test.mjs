@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { executionSettings } from '../src/codex.mjs';
 import { methodStatus } from '../src/methods.mjs';
 import { Protocol } from '../src/protocol.mjs';
 import { protocolMethods } from '../src/schema.mjs';
@@ -58,4 +59,29 @@ test('exactly the requests in the method table are routed', async t => {
     await protocol.handle({ id: 1, method, params: { threadId: 'missing' } }, message => output.push(message));
     assert.equal(output[0].error?.code === -32601, !methodStatus[method], method);
   }
+});
+
+test('executionSettings accepts vendored schema defaults and config namespaces consistently', async () => {
+  const { definitions: { v2 } } = JSON.parse(await readFile(new URL('../vendor/codex-app-server.schema.json', import.meta.url), 'utf8'));
+  const personalities = v2.Personality.enum;
+  const summaries = v2.ReasoningSummary.oneOf.find(variant => !variant.enum.includes('none')).enum;
+  const defaultParams = name => Object.fromEntries(Object.entries(v2[name].properties).map(([key, prop]) => [key, 'default' in prop ? prop.default : null]));
+  const config = {
+    'features.async_compaction': { enabled: true },
+    'apps.connector_example.tools': { enabled: false },
+    'realtime.version': 'v1',
+  };
+
+  for (const options of [undefined, { ignoreDeveloperInstructions: true }]) {
+    for (const schemaName of ['ThreadStartParams', 'ThreadResumeParams']) {
+      assert.equal(executionSettings({ ...defaultParams(schemaName), config }, options), undefined);
+    }
+    for (const personality of personalities) assert.equal(executionSettings({ personality, config }, options), undefined);
+    for (const summary of summaries) assert.equal(executionSettings({ summary }, options), undefined);
+    assert.throws(() => executionSettings({ personality: 'unknown' }, options), { code: -32602 });
+    assert.throws(() => executionSettings({ summary: 'none' }, options), { code: -32602 });
+    assert.throws(() => executionSettings({ config: { ...config, sandbox_mode: 'read-only' } }, options), { code: -32602 });
+  }
+  assert.throws(() => executionSettings({ developerInstructions: 'override' }), { code: -32602 });
+  assert.equal(executionSettings({ developerInstructions: 'override' }, { ignoreDeveloperInstructions: true }), undefined);
 });

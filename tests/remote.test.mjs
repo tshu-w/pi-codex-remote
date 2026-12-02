@@ -316,3 +316,60 @@ test('a failed state write does not stop later ones', async t => {
   await instance.persist();
   assert.equal(JSON.parse(await readFile(file, 'utf8')).cursor, 'after');
 });
+
+test('silent backlog expiry, closed stream cap, send cost and write coalescing hold under concurrent traffic', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'codex-remote-contract-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  let clock = 1_000;
+  const instance = new Remote({ stateDir, handle() {}, now: () => clock });
+  t.after(() => { clearInterval(instance.sweep); return instance.dispatcher.destroy(); });
+  await instance.initialize();
+
+  let writes = 0;
+  Object.defineProperty(instance.state, 'toJSON', { value() { writes++; return { ...this }; } });
+
+  await Promise.all(Array.from({ length: 280 }, (_, index) =>
+    instance.emit('client', `closed-${index}`, { id: index })
+      .then(() => instance.receive({ type: 'client_closed', client_id: 'client', stream_id: `closed-${index}` }))));
+  assert.equal(instance.closedStreams.size, 256);
+
+  const measureTraffic = async (startSeq, count) => {
+    let lookups = 0;
+    const frameSize = instance.frameSize;
+    instance.frameSize = frame => { lookups++; return frameSize.call(instance, frame); };
+    try {
+      await Promise.all(Array.from({ length: count }, (_, index) =>
+        instance.receive({ type: 'client_message', client_id: 'client', stream_id: 'active', seq_id: startSeq + index, message: { id: startSeq + index, method: 'ping' } })
+          .then(() => instance.emit('client', 'active', { id: startSeq + index, result: 'ok' }))));
+    } finally { instance.frameSize = frameSize; }
+    return lookups;
+  };
+
+  const baselineLookups = await measureTraffic(1, 20);
+
+  let deliverySnapshots = 0;
+  const saveDeliveryState = instance.saveDeliveryState;
+  instance.saveDeliveryState = function () { deliverySnapshots++; return saveDeliveryState.call(this); };
+  await Promise.all(Array.from({ length: 200 }, (_, index) => instance.emit('client', 'silent', { id: index })));
+  instance.saveDeliveryState = saveDeliveryState;
+  assert.ok(deliverySnapshots < 20, `expected coalesced delivery snapshots across 200 emits, saw ${deliverySnapshots}`);
+  assert.equal(instance.pending.size, 220);
+  assert.equal(instance.pendingBytes, backlogBytes(instance));
+
+  const backlogLookups = await measureTraffic(21, 20);
+  assert.equal(backlogLookups, baselineLookups, 'send frame sizing stays constant regardless of silent backlog');
+
+  clock += STREAM_IDLE_MS;
+  await instance.receive({ type: 'client_message', client_id: 'client', stream_id: 'active', seq_id: 41, message: { id: 41, method: 'ping' } });
+  instance.expirePending();
+  assert.equal(instance.pendingByStream.has('client\0silent'), false);
+  assert.equal(instance.pending.size, 40);
+  assert.equal(instance.pendingBytes, backlogBytes(instance));
+  assert.equal(instance.closedStreams.size, 256);
+  assert.ok(writes < 50, `expected coalesced writes, saw ${writes}`);
+
+  await instance.persist();
+  const saved = JSON.parse(await readFile(instance.file, 'utf8'));
+  assert.equal(saved.closedStreams.length, 256);
+  assert.equal(saved.sequences['client\0active'], 40);
+});

@@ -14,7 +14,7 @@ export function workspaceSettings(params, cwd) {
   if (params.cwd && resolve(params.cwd) !== cwd) throw invalid('Changing workspace on an existing Pi session is unsupported.');
   if (params.runtimeWorkspaceRoots != null && (params.runtimeWorkspaceRoots.length !== 1 || resolve(params.runtimeWorkspaceRoots[0]) !== cwd)) throw invalid('Pi supports only the session working directory as its runtime workspace root.');
 }
-export function executionSettings(params) {
+export function executionSettings(params, { ignoreDeveloperInstructions = false } = {}) {
   if (params.disabledPluginIds != null && (!Array.isArray(params.disabledPluginIds) || params.disabledPluginIds.length)) throw invalid('Nonempty or malformed disabledPluginIds are unsupported; Pi plugins cannot be disabled by the desktop client.');
   if (params.permissions != null) {
     if (params.permissions !== ':danger-full-access') throw invalid('Only the :danger-full-access permission profile is supported.');
@@ -26,7 +26,8 @@ export function executionSettings(params) {
   if (params.approvalsReviewer != null && params.approvalsReviewer !== 'user') throw invalid('Delegated Codex approval reviewers are not supported.');
   if (params.dynamicTools != null && (!Array.isArray(params.dynamicTools) || params.dynamicTools.length)) throw invalid('Nonempty or malformed dynamicTools are unsupported; Pi uses its native tools.');
   if (params.personality != null && !['none', 'friendly', 'pragmatic'].includes(params.personality)) throw invalid('personality overrides are not supported by Codex Remote.');
-  for (const key of ['baseInstructions', 'developerInstructions', 'serviceTier', 'outputSchema', 'additionalContext', 'collaborationMode', 'environments', 'selectedCapabilityRoots', 'projectId', 'mockExperimentalField']) if (params[key] != null) throw invalid(`${key} overrides are not supported by Codex Remote.`);
+  if (!ignoreDeveloperInstructions && params.developerInstructions != null) throw invalid('developerInstructions overrides are not supported by Codex Remote.');
+  for (const key of ['baseInstructions', 'serviceTier', 'outputSchema', 'additionalContext', 'collaborationMode', 'environments', 'selectedCapabilityRoots', 'projectId', 'mockExperimentalField']) if (params[key] != null) throw invalid(`${key} overrides are not supported by Codex Remote.`);
   if (params.summary != null && !['auto', 'concise', 'detailed'].includes(params.summary)) throw invalid('Unsupported summary control. Pi accepts auto, concise and detailed as display hints while retaining native reasoning output; disabling summaries is unsupported.');
   for (const [key, value] of Object.entries(params.config ?? {})) {
     if (/^(features|apps|realtime)\./.test(key)) continue;
