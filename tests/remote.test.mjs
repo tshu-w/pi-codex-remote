@@ -373,3 +373,35 @@ test('silent backlog expiry, closed stream cap, send cost and write coalescing h
   assert.equal(saved.closedStreams.length, 256);
   assert.equal(saved.sequences['client\0active'], 40);
 });
+
+test('in-flight receive during shutdown does not overwrite frozen delivery state', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'codex-remote-shutdown-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const handled = [];
+  let socket;
+  const instance = new Remote({
+    stateDir,
+    handle: async message => { handled.push(message.method); },
+    socketFactory: () => {
+      socket = Object.assign(new EventEmitter(), {
+        readyState: 1, send() {}, ping() {},
+        close() { this.emit('close'); }, terminate() { this.emit('close'); },
+      });
+      return socket;
+    },
+  });
+  await instance.initialize();
+  const connected = instance.connect({ remote_control_token: 'tok', server_id: 'srv' });
+  socket.emit('open');
+  socket.emit('message', Buffer.from(JSON.stringify({ type: 'client_message', client_id: 'c1', stream_id: 's1', seq_id: 0, message: { method: 'm1' } })));
+  await Promise.allSettled(instance.tasks);
+
+  socket.emit('message', Buffer.from(JSON.stringify({ type: 'client_message', client_id: 'c2', stream_id: 's1', seq_id: 0, message: { method: 'm2' } })));
+  await instance.close();
+  await connected.catch(() => {});
+
+  const saved = JSON.parse(await readFile(instance.file, 'utf8'));
+  assert.deepEqual(handled, ['m1']);
+  assert.deepEqual(saved.closedStreams, []);
+  assert.equal(saved.incoming['c1\0s1'], 0);
+});

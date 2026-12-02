@@ -185,7 +185,7 @@ export async function start({ auto = false } = {}) {
   throw new Error(`Codex Remote daemon did not start. See ${p.log}`);
 }
 
-async function serve({ auto = false } = {}) {
+export async function serve({ auto = false } = {}) {
   const p = paths();
   await mkdir(p.state, { recursive: true, mode: 0o700 });
   await chmod(p.state, 0o700);
@@ -215,6 +215,7 @@ async function serve({ auto = false } = {}) {
   let stopping;
   let handingOver = false;
   let stopRequested = false;
+  let onSignal;
   let retire = async () => false;
   const stop = () => stopping ||= (async () => {
     await protocol.close();
@@ -277,7 +278,10 @@ async function serve({ auto = false } = {}) {
       },
       log: message => console.error(`${new Date().toISOString()} ${message}`),
     });
-    const onSignal = () => { void stop().catch(error => { console.error(error.message); process.exitCode = 1; }); };
+    onSignal = () => {
+      stopRequested = true;
+      void stop().catch(error => { console.error(error.message); process.exitCode = 1; });
+    };
     process.once('SIGTERM', onSignal);
     process.once('SIGINT', onSignal);
     await new Promise(resolve => server.once('close', resolve));
@@ -289,7 +293,14 @@ async function serve({ auto = false } = {}) {
     await unlink(p.socket).catch(ignoreMissing);
     releaseLock();
   }
-  if (handingOver && !stopRequested && existsSync(p.enabled)) await start({ auto: true }).catch(error => { console.error(`${new Date().toISOString()} ${error.message}`); process.exitCode = 1; });
+  try {
+    if (handingOver && !stopRequested && existsSync(p.enabled)) await start({ auto: true }).catch(error => { console.error(`${new Date().toISOString()} ${error.message}`); process.exitCode = 1; });
+  } finally {
+    if (onSignal) {
+      process.off('SIGTERM', onSignal);
+      process.off('SIGINT', onSignal);
+    }
+  }
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url) && !process.argv.includes('--check')) {

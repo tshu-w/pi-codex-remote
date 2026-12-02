@@ -80,7 +80,7 @@ export class Remote {
     if (this.scheduledSave) return this.scheduledSave;
     this.saving = this.scheduledSave = this.saving.catch(() => {}).then(() => {
       this.scheduledSave = undefined;
-      if (!this.closing) this.saveDeliveryState();
+      this.saveDeliveryState();
       return store(this.file, this.state);
     });
     return this.saving;
@@ -272,6 +272,7 @@ export class Remote {
   }
 
   async receive(envelope) {
+    if (this.closing) return;
     const { client_id: clientId, stream_id: streamId, seq_id: seq } = envelope;
     if (typeof clientId !== 'string' || !clientId || clientId.includes('\0')) throw new Error('Invalid Codex Remote client');
     const heard = `${clientId}\0${streamId}`;
@@ -382,6 +383,7 @@ export class Remote {
   }
 
   saveDeliveryState() {
+    if (this.closing) return;
     this.state.incoming = Object.fromEntries(this.incoming);
     this.state.received = Object.fromEntries([...this.received].map(([key, values]) => [key, [...values]]));
     this.state.sequences = Object.fromEntries(this.sequences);
