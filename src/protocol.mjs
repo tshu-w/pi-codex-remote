@@ -50,6 +50,7 @@ export class Protocol {
     this.mutationQueues = new Map();
     this.active = new Map();
     this.execProcesses = new Map();
+    this.searches = new Map();
     this.meta = { archives: {}, entries: {}, parents: {} };
     this.runningAgents = new Map();
     this.entryReads = new WeakMap();
@@ -102,6 +103,13 @@ export class Protocol {
     }
   }
 
+  emitDirect(emit, method, params) {
+    if (!emit || this.notificationFilters.get(emit)?.has(method)) return;
+    checkSchema({ method, params });
+    try { emit({ method, params: structuredClone(params) }); }
+    catch { this.disconnect(emit); }
+  }
+
   unsubscribe(threadId, emit) {
     const listeners = this.subscribers.get(threadId);
     listeners?.delete(emit);
@@ -116,6 +124,8 @@ export class Protocol {
     this.attachments.disconnect(emit);
     for (const { kill } of this.execProcesses.get(emit)?.values() ?? []) kill();
     this.execProcesses.delete(emit);
+    for (const { controller } of this.searches.get(emit)?.values() ?? []) controller.abort();
+    this.searches.delete(emit);
     this.notificationFilters.delete(emit);
     for (const threadId of new Set([...this.subscribers.keys(), ...this.notificationBarriers.keys()])) this.unsubscribe(threadId, emit);
   }
@@ -415,7 +425,7 @@ export class Protocol {
         barrier = { threadId, pending: [] };
         this.notificationBarriers.set(threadId, barrier);
       }
-      const result = await this.dispatch(message.method, message.params ?? {}, emit);
+      const result = await this.dispatch(message.method, message.params ?? {}, emit, message.id);
       // As in Codex, viewing a thread starts a queue the user did not interrupt; sending to it resumes one they did.
       if (message.method === 'thread/resume') this.scheduleQueue(threadId);
       if (message.method === 'turn/start') await this.queueResume(threadId);
@@ -547,9 +557,9 @@ export class Protocol {
     }
   }
 
-  async dispatch(method, params, emit) {
+  async dispatch(method, params, emit, requestId) {
     if (!Object.hasOwn(handlers, method)) throw Object.assign(new Error(`Unsupported method: ${method}`), { code: -32601 });
-    return handlers[method].call(this, params, emit);
+    return handlers[method].call(this, params, emit, requestId);
   }
 
   async close() {
@@ -559,6 +569,8 @@ export class Protocol {
     this.attachments.close();
     this.previews.close();
     for (const processes of this.execProcesses.values()) for (const { kill } of processes.values()) kill();
+    for (const searches of this.searches.values()) for (const { controller } of searches.values()) controller.abort();
+    this.searches.clear();
     await this.sessions.close();
     await this.saving;
   }

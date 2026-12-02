@@ -4,7 +4,7 @@ import { isAbsolute, resolve } from 'node:path';
 import { historyPath, sessionSettings } from '../history.mjs';
 import { revertCommand, revertEntryType } from '../revert-command.mjs';
 import { modelKey, invalid, supportedEfforts, applyEffort, workspaceSettings, executionSettings, providerSettings, modelIdentity } from '../codex.mjs';
-import { offsetPage, historyCursor, historyPage, turnView } from '../pages.mjs';
+import { offsetPage, historyCursor, historyPage, pageLimit, turnView } from '../pages.mjs';
 
 // The latest turns the app's scan of a parent reads; an Agent spawned before them still opens by its ID.
 const ASC_SCAN_WINDOW = 300;
@@ -175,6 +175,19 @@ export const threadsHandlers = {
     if (params.sortDirection === 'desc') items.reverse();
     return historyPage(items, params, entry => entry.item.id, context, entry => !params.turnId || entry.turnId === params.turnId);
   },
+  async 'thread/items/read'(params) {
+    if (typeof params.threadId !== 'string' || !params.threadId) throw invalid('threadId must be a non-empty string.');
+    if (typeof params.turnId !== 'string' || !params.turnId) throw invalid('turnId must be a non-empty string.');
+    if (!Array.isArray(params.itemIds) || params.itemIds.length < 1 || params.itemIds.length > 100 || params.itemIds.some(id => typeof id !== 'string')) {
+      throw invalid('itemIds must contain 1 to 100 strings.');
+    }
+    await this.thread(params.threadId);
+    const turns = await this.turns(params.threadId);
+    const turn = turns.find(entry => entry.id === params.turnId);
+    if (!turn) throw invalid('Turn not found.');
+    const wanted = new Set(params.itemIds);
+    return { data: turn.items.filter(item => wanted.has(item.id)).map(item => ({ turnId: turn.id, item })) };
+  },
   async 'thread/name/set'(params) {
     if (!this.meta.owned?.[params.threadId]) throw invalid('Externally created Pi sessions are read-only in Codex Remote. Fork before renaming.');
     const rpc = await this.rpc(params.threadId);
@@ -201,26 +214,10 @@ export const threadsHandlers = {
     this.notify(null, 'thread/deleted', { threadId });
     return {};
   },
-  async 'thread/search'(params) {
-    const { searchTerm } = params;
-    if (typeof searchTerm !== 'string' || !searchTerm.trim()) throw invalid('searchTerm must be a non-empty string.');
-    if (params.sortKey != null && !['created_at', 'updated_at', 'recency_at'].includes(params.sortKey)) throw invalid('sortKey must be created_at, updated_at, or recency_at.');
-    if (params.sortDirection != null && !['asc', 'desc'].includes(params.sortDirection)) throw invalid('sortDirection must be asc or desc.');
-    await this.discover();
-    const term = searchTerm.toLowerCase();
-    const hits = [];
-    for (const record of this.catalog.values()) {
-      if (record.isSubAgent || !record.path || Boolean(this.meta.archives[record.id]) !== Boolean(params.archived)) continue;
-      const text = await this.history.readSearchText(record.path);
-      const index = text.toLowerCase().indexOf(term);
-      if (index >= 0) hits.push({ record, snippet: text.slice(Math.max(0, index - 60), index + term.length + 60).replace(/\s+/g, ' ').trim() });
-    }
-    const key = params.sortKey === 'created_at' ? 'created' : 'modified';
-    hits.sort((a, b) => new Date(b.record[key]) - new Date(a.record[key]) || a.record.id.localeCompare(b.record.id));
-    if (params.sortDirection === 'asc') hits.reverse();
-    const page = offsetPage(hits, params);
-    return { ...page, data: await Promise.all(page.data.map(async ({ record, snippet }) => ({ thread: await this.thread(record.id), snippet }))), backwardsCursor: null };
-  },
+  async 'thread/search'(params, emit, requestId) { return this.searchThreads(params, emit, requestId, false); },
+  async 'thread/search/stream'(params, emit, requestId) { return this.searchThreads(params, emit, requestId, true); },
+  async 'thread/search/cancel'(params, emit) { return this.cancelSearch(params, emit, 'search'); },
+  async 'thread/search/stream/cancel'(params, emit) { return this.cancelSearch(params, emit, 'stream'); },
   async 'thread/backgroundTerminals/list'() { return { data: [], nextCursor: null }; },
   async 'thread/unsubscribe'(params, emit) {
     this.unsubscribe(params.threadId, emit);
@@ -245,6 +242,79 @@ export const threadsHandlers = {
 };
 
 export const threadsMethods = {
+  async searchThreads(params, emit, requestId, stream) {
+    const { searchTerm } = params;
+    const trimmed = typeof searchTerm === 'string' ? searchTerm.trim() : '';
+    if (!trimmed) throw invalid('searchTerm must be a non-empty string.');
+    if (stream && Buffer.byteLength(trimmed, 'utf8') > 65_536) throw invalid('searchTerm exceeds 65,536 UTF-8 bytes.');
+    if (params.sortKey != null && !['created_at', 'updated_at', 'recency_at'].includes(params.sortKey)) throw invalid('sortKey must be created_at, updated_at, or recency_at.');
+    if (params.sortDirection != null && !['asc', 'desc'].includes(params.sortDirection)) throw invalid('sortDirection must be asc or desc.');
+    const partialCap = stream ? pageLimit(params.limit) : 0;
+    const controller = new AbortController();
+    const entry = { kind: stream ? 'stream' : 'search', controller };
+    if (emit && requestId != null) {
+      let active = this.searches.get(emit);
+      if (!active) this.searches.set(emit, active = new Map());
+      if (active.has(requestId)) throw invalid('A search with this requestId is already in progress.');
+      active.set(requestId, entry);
+    }
+    const checkAborted = () => { if (controller.signal.aborted) throw new Error('Search cancelled.'); };
+    try {
+      checkAborted();
+      await this.discover();
+      checkAborted();
+      const term = trimmed.toLowerCase();
+      const hits = [];
+      let batch = [];
+      let emittedPartials = 0;
+      const flush = () => {
+        checkAborted();
+        if (!stream || !emit || requestId == null || !batch.length) return;
+        this.emitDirect(emit, 'thread/search/partial', { requestId, data: batch });
+        batch = [];
+      };
+      for (const record of this.catalog.values()) {
+        checkAborted();
+        if (record.isSubAgent || !record.path || Boolean(this.meta.archives[record.id]) !== Boolean(params.archived)) continue;
+        const text = await this.history.readSearchText(record.path);
+        checkAborted();
+        const index = text.toLowerCase().indexOf(term);
+        if (index < 0) continue;
+        const snippet = text.slice(Math.max(0, index - 60), index + term.length + 60).replace(/\s+/g, ' ').trim();
+        hits.push({ record, snippet });
+        if (stream && emit && requestId != null && emittedPartials < partialCap) {
+          const thread = await this.thread(record.id);
+          checkAborted();
+          batch.push({ thread, snippet });
+          emittedPartials++;
+          if (batch.length >= 8 || emittedPartials >= partialCap) flush();
+        }
+      }
+      flush();
+      const sortKey = params.sortKey === 'created_at' ? 'created' : 'modified';
+      hits.sort((a, b) => new Date(b.record[sortKey]) - new Date(a.record[sortKey]) || a.record.id.localeCompare(b.record.id));
+      if (params.sortDirection === 'asc') hits.reverse();
+      const page = offsetPage(hits, params);
+      const data = await Promise.all(page.data.map(async ({ record, snippet }) => ({ thread: await this.thread(record.id), snippet })));
+      checkAborted();
+      return { ...page, data, backwardsCursor: null };
+    } finally {
+      if (emit && requestId != null) {
+        const active = this.searches.get(emit);
+        if (active?.get(requestId) === entry) active.delete(requestId);
+        if (active && !active.size) this.searches.delete(emit);
+      }
+    }
+  },
+
+  cancelSearch(params, emit, kind) {
+    const { requestId } = params;
+    if (typeof requestId !== 'string' && !Number.isSafeInteger(requestId)) throw invalid('requestId must be a string or integer.');
+    const entry = this.searches.get(emit)?.get(requestId);
+    if (entry?.kind === kind) entry.controller.abort();
+    return {};
+  },
+
   async archive(threadId) {
     await this.discover();
     await this.thread(threadId);

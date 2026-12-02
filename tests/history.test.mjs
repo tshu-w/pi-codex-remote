@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { model, setup } from './harness.mjs';
 import { historyCursor, historyPage } from '../src/pages.mjs';
+import { Protocol } from '../src/protocol.mjs';
 
 test('filtered history pages preserve anchors and stop after finding the next page', () => {
   const values = Array.from({ length: 100 }, (_, id) => ({ id: String(id), visible: id % 3 === 0 }));
@@ -97,4 +101,128 @@ test('real Pi search occurrences and timeline preserve Unicode ranges, paginatio
   assert.deepEqual(await second.client.request('thread/searchOccurrences', { threadId, searchTerm: 'needle' }), savedSearch);
   const restored = await second.client.request('thread/timeline/list', { threadId });
   assert.deepEqual(restored.data.filter(entry => entry.type === 'item').map(entry => entry.item.id), savedTimeline.data.filter(entry => entry.type === 'item').map(entry => entry.item.id));
+});
+
+test('thread/items/read returns canonical stored items, deduplicates, omits missing IDs and validates bounds', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'remote-items-read-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const threadId = 'thread-1';
+  const turn = {
+    id: 'turn-1', status: 'completed', error: null, startedAt: 1, completedAt: 2, durationMs: 1000, itemsView: 'full',
+    items: [
+      { type: 'userMessage', id: 'i1', content: [{ type: 'text', text: 'hi', text_elements: [] }] },
+      { type: 'agentMessage', id: 'i2', text: 'first', phase: 'commentary', delivery: null, memoryCitation: null },
+      { type: 'agentMessage', id: 'i3', text: 'done', phase: 'final_answer', delivery: null, memoryCitation: null },
+    ],
+  };
+  const session = { id: threadId, path: '/tmp/t1.jsonl', cwd: stateDir, created: new Date(1000), modified: new Date(2000), name: 't1', firstMessage: 'hi' };
+  const protocol = new Protocol({
+    stateDir, cwd: stateDir,
+    sessions: { open: async () => { throw new Error('unused'); }, close: async () => {} },
+    history: {
+      listSessions: async () => [session],
+      loadSession: async () => ({ header: { version: 3, id: threadId }, entries: [], leafId: null }),
+      projectTurns: () => [turn],
+      projectHistory: () => ({ turns: [turn] }),
+      watchSessions: () => null,
+    },
+  });
+  t.after(() => protocol.close());
+  const call = async (method, params) => {
+    const out = [];
+    await protocol.handle({ id: 1, method, params }, message => out.push(message));
+    return out.at(-1);
+  };
+
+  const res = await call('thread/items/read', { threadId, turnId: 'turn-1', itemIds: ['i3', 'missing', '', 'i1', 'i3'] });
+  assert.equal(res.error, undefined);
+  assert.deepEqual(res.result.data.map(entry => [entry.turnId, entry.item.id]), [['turn-1', 'i1'], ['turn-1', 'i3']]);
+
+  for (const params of [
+    { threadId, turnId: 'turn-1', itemIds: [] },
+    { threadId, turnId: 'turn-1', itemIds: Array.from({ length: 101 }, (_, i) => `i${i}`) },
+    { threadId, turnId: 'turn-1', itemIds: [123] },
+    { threadId, turnId: 'missing-turn', itemIds: ['i1'] },
+    { threadId: 'missing-thread', turnId: 'turn-1', itemIds: ['i1'] },
+  ]) {
+    const err = await call('thread/items/read', params);
+    assert.equal(err.error?.code, -32602, JSON.stringify(params));
+  }
+});
+
+test('thread/search/stream emits per-connection partials and honors cross-kind isolated cancellation', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'remote-search-stream-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const sessions = Array.from({ length: 10 }, (_, i) => ({
+    id: `t-${i}`, path: `/tmp/t-${i}.jsonl`, cwd: stateDir,
+    created: new Date(1000 + i * 1000), modified: new Date(1000 + i * 1000), name: `thread ${i}`, firstMessage: `needle ${i}`,
+  }));
+  let gate;
+  let gateEntered;
+  const protocol = new Protocol({
+    stateDir, cwd: stateDir,
+    sessions: { open: async () => { throw new Error('unused'); }, close: async () => {} },
+    history: {
+      listSessions: async () => sessions,
+      readSearchText: async path => {
+        if (gate && path.endsWith('t-1.jsonl')) { gateEntered?.(); await gate; }
+        return `matched needle in ${path}`;
+      },
+      watchSessions: () => null,
+    },
+  });
+  t.after(() => protocol.close());
+
+  const clientA = [];
+  const clientB = [];
+  const emitA = message => clientA.push(message);
+  const emitB = message => clientB.push(message);
+  await protocol.handle({ id: 0, method: 'initialize', params: { clientInfo: { name: 'a', version: '1' } } }, emitA);
+  await protocol.handle({ id: 0, method: 'initialize', params: { clientInfo: { name: 'b', version: '1' } } }, emitB);
+
+  await protocol.handle({ id: 's-1', method: 'thread/search/stream', params: { searchTerm: ' needle ', limit: 3 } }, emitA);
+  const partials = clientA.filter(m => m.method === 'thread/search/partial');
+  const finalIndex = clientA.findIndex(m => m.id === 's-1');
+  assert.equal(partials.reduce((sum, m) => sum + m.params.data.length, 0), 3, 'provisional rows are capped at page limit');
+  assert.ok(partials.every(m => m.params.requestId === 's-1' && clientA.indexOf(m) < finalIndex));
+  assert.equal(clientA[finalIndex].result.data.length, 3);
+  assert.equal(clientB.filter(m => m.method === 'thread/search/partial').length, 0, 'partials stay on requesting connection');
+
+  const oversized = [];
+  await protocol.handle({ id: 2, method: 'thread/search/stream', params: { searchTerm: 'a'.repeat(65_537) } }, m => oversized.push(m));
+  assert.equal(oversized.at(-1).error?.code, -32602);
+
+  // In-flight stream search: duplicate ID rejected; wrong cancel kind & wrong connection do not cancel; matching cancel aborts cleanly.
+  let release;
+  gate = new Promise(resolve => { release = resolve; });
+  const entered = new Promise(resolve => { gateEntered = resolve; });
+  clientA.length = 0;
+  const inflight = protocol.handle({ id: 42, method: 'thread/search/stream', params: { searchTerm: 'needle' } }, emitA);
+  await entered;
+  await protocol.handle({ id: 42, method: 'thread/search', params: { searchTerm: 'needle' } }, emitA);
+  assert.equal(clientA.find(m => m.id === 42)?.error?.code, -32602, 'duplicate in-flight requestId rejected');
+  clientA.length = 0;
+  await protocol.handle({ id: 43, method: 'thread/search/cancel', params: { requestId: 42 } }, emitA);
+  await protocol.handle({ id: 44, method: 'thread/search/stream/cancel', params: { requestId: 42 } }, emitB);
+  assert.equal(clientA.find(m => m.id === 43).error, undefined);
+  assert.equal(protocol.searches.get(emitA)?.get(42)?.controller.signal.aborted, false, 'wrong kind and wrong connection must not cancel');
+  await protocol.handle({ id: 45, method: 'thread/search/stream/cancel', params: { requestId: 42 } }, emitA);
+  await protocol.handle({ id: 46, method: 'thread/search/stream/cancel', params: { requestId: 42 } }, emitA);
+  release();
+  await inflight;
+  const aborted = clientA.find(m => m.id === 42);
+  assert.equal(aborted.error?.code, -32000);
+  assert.equal(aborted.error?.message, 'Search cancelled.');
+  assert.equal(clientA.filter(m => m.method === 'thread/search/partial').length, 0);
+
+  // In-flight non-stream search cancelled by thread/search/cancel.
+  gate = new Promise(resolve => { release = resolve; });
+  const enteredPlain = new Promise(resolve => { gateEntered = resolve; });
+  clientA.length = 0;
+  const plain = protocol.handle({ id: 7, method: 'thread/search', params: { searchTerm: 'needle' } }, emitA);
+  await enteredPlain;
+  await protocol.handle({ id: 8, method: 'thread/search/cancel', params: { requestId: 7 } }, emitA);
+  release();
+  await plain;
+  assert.equal(clientA.find(m => m.id === 7).error?.message, 'Search cancelled.');
 });

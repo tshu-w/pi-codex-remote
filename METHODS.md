@@ -1,6 +1,6 @@
 # Codex app-server methods
 
-Generated from the Codex 0.172.0 schema and `src/methods.mjs`. 48 implemented, 10 empty, 132 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
+Generated from the Codex 0.172.0 schema and `src/methods.mjs`. 52 implemented, 10 empty, 128 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
 Empty methods return no resources; unimplemented requests return -32601. Wildcards cover methods not already listed above them.
 
 ## Sessions and history
@@ -12,10 +12,8 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | `thread/fork` | implemented | Whole thread, through a turn, or before a turn |
 | `thread/archive`, `thread/unarchive`, `thread/delete` | implemented | Moves the session file to the macOS Trash; Restores the session file from the Trash; Moves the session file to the macOS Trash and removes the thread from Codex Remote |
 | `thread/name/set` | implemented |  |
-| `thread/list`, `thread/loaded/list`, `thread/read`, `thread/turns/list`, `thread/items/list` | implemented |  |
-| `thread/items/read` | unimplemented |  |
-| `thread/search` | implemented | Session names and message text on the active branch |
-| `thread/search/*` | unimplemented |  |
+| `thread/list`, `thread/loaded/list`, `thread/read`, `thread/turns/list`, `thread/items/list`, `thread/items/read` | implemented |  |
+| `thread/search`, `thread/search/*` | implemented | Session names and message text on the active branch |
 | `thread/searchOccurrences` | implemented | Visible user messages and final assistant messages, with UTF-16 match ranges and turn cursors |
 | `thread/timeline/list` | implemented | Ordinary history only; newest page first, chronological order within each page |
 | `thread/metadata/update`, `thread/readState/update`, `fuzzyFileSearch`, `fuzzyFileSearch/*` | unimplemented |  |
