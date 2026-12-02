@@ -60,10 +60,9 @@ export const execHandlers = {
     });
     const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
     const entry = { child, kill, streamStdin };
-    if (processId != null) {
-      processes.set(processId, entry);
-      this.execProcesses.set(emit, processes);
-    }
+    const key = processId ?? Symbol();
+    processes.set(key, entry);
+    this.execProcesses.set(emit, processes);
     const collect = stream => {
       const chunks = [];
       let size = 0;
@@ -89,7 +88,8 @@ export const execHandlers = {
       return { exitCode, stdout: stdout(), stderr: stderr() };
     } finally {
       clearTimeout(timer);
-      if (processes.get(processId) === entry) processes.delete(processId);
+      if (processes.get(key) === entry) processes.delete(key);
+      if (!processes.size && this.execProcesses.get(emit) === processes) this.execProcesses.delete(emit);
     }
   },
   async 'command/exec/write'({ processId, deltaBase64, closeStdin }, emit) {

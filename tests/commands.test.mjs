@@ -10,7 +10,7 @@ test('command/exec runs the phone git checks inside the official Codex sandbox',
   const f = await setup(t);
   execFileSync('git', ['init', '-q'], { cwd: f.cwd });
   await writeFile(join(f.cwd, 'tracked.txt'), 'x\n');
-  const { client } = f.start();
+  const { protocol, client } = f.start();
   const run = (command, extra = {}) => client.raw('command/exec', { command, cwd: f.cwd, ...extra });
 
   const status = await run(['bash', '-lc', 'git status --porcelain'], { sandboxPolicy: { type: 'workspaceWrite' } });
@@ -31,6 +31,29 @@ test('command/exec runs the phone git checks inside the official Codex sandbox',
   assert.equal(Buffer.from(delta.params.deltaBase64, 'base64').toString(), 'ping');
   await client.request('command/exec/terminate', { processId: 'cat' });
   assert.notEqual((await pending).result.exitCode, 0);
+
+  // Anonymous command/exec without timeout is tracked and killed on disconnect and protocol.close().
+  const waitPid = async () => {
+    for (let i = 0; i < 50; i++) {
+      const entry = [...protocol.execProcesses.values()].flatMap(map => [...map.values()])[0];
+      if (entry?.child.pid) return entry.child.pid;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    throw new Error('anonymous command/exec was not registered');
+  };
+  const onDisconnect = run(['sleep', '30'], { disableTimeout: true });
+  const disconnectPid = await waitPid();
+  client.disconnect();
+  assert.notEqual((await onDisconnect).result.exitCode, 0);
+  assert.equal(protocol.execProcesses.size, 0);
+  assert.throws(() => process.kill(-disconnectPid, 0), { code: 'ESRCH' });
+
+  const onClose = run(['sleep', '30'], { disableTimeout: true });
+  const closePid = await waitPid();
+  await protocol.close();
+  assert.notEqual((await onClose).result.exitCode, 0);
+  assert.equal(protocol.execProcesses.size, 0);
+  assert.throws(() => process.kill(-closePid, 0), { code: 'ESRCH' });
 });
 
 test('a ! command runs through Pi, streams output and enters the model context', { timeout: 60000 }, async t => {
