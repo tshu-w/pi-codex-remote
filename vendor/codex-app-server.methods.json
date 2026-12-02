@@ -1,5 +1,5 @@
 {
-  "version": "0.169.0-alpha.11.1",
+  "version": "0.172.0",
   "requests": {
     "initialize": {
       "response": "#/definitions/InitializeResponse",
@@ -245,6 +245,18 @@
       "response": "#/definitions/v2/ThreadSearchResponse",
       "experimental": true
     },
+    "thread/search/stream": {
+      "response": "#/definitions/v2/ThreadSearchResponse",
+      "experimental": true
+    },
+    "thread/search/cancel": {
+      "response": "#/definitions/v2/ThreadSearchCancelResponse",
+      "experimental": true
+    },
+    "thread/search/stream/cancel": {
+      "response": "#/definitions/v2/ThreadSearchCancelResponse",
+      "experimental": true
+    },
     "thread/searchOccurrences": {
       "response": "#/definitions/v2/ThreadSearchOccurrencesResponse",
       "experimental": true
@@ -453,6 +465,10 @@
       "response": "#/definitions/v2/ThreadTimelineListResponse",
       "experimental": true
     },
+    "thread/realtime/list": {
+      "response": "#/definitions/v2/ThreadRealtimeListResponse",
+      "experimental": true
+    },
     "thread/realtime/listVoices": {
       "response": "#/definitions/v2/ThreadRealtimeListVoicesResponse",
       "experimental": true
@@ -483,6 +499,10 @@
     },
     "modelProvider/config/write": {
       "response": "#/definitions/v2/ModelProviderConfigWriteResponse",
+      "experimental": false
+    },
+    "modelProvider/default/set": {
+      "response": "#/definitions/v2/ConfigWriteResponse",
       "experimental": false
     },
     "modelProvider/capabilities/read": {
@@ -777,6 +797,7 @@
     "item/plan/delta": "#/definitions/v2/PlanDeltaNotification",
     "command/exec/outputDelta": "#/definitions/v2/CommandExecOutputDeltaNotification",
     "process/outputDelta": "#/definitions/v2/ProcessOutputDeltaNotification",
+    "thread/search/partial": "#/definitions/v2/ThreadSearchPartialNotification",
     "process/exited": "#/definitions/v2/ProcessExitedNotification",
     "item/commandExecution/outputDelta": "#/definitions/v2/CommandExecutionOutputDeltaNotification",
     "item/commandExecution/terminalInteraction": "#/definitions/v2/TerminalInteractionNotification",

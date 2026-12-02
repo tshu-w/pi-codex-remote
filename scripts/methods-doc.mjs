@@ -10,7 +10,7 @@ const features = [
     ['thread/archive', 'thread/unarchive', 'thread/delete'],
     ['thread/name/set'],
     ['thread/list', 'thread/loaded/list', 'thread/read', 'thread/turns/list', 'thread/items/list', 'thread/items/read'],
-    ['thread/search'],
+    ['thread/search', 'thread/search/*'],
     ['thread/searchOccurrences'],
     ['thread/timeline/list'],
     ['thread/metadata/update', 'thread/readState/update', 'fuzzyFileSearch', 'fuzzyFileSearch/*'],
