@@ -1,4 +1,3 @@
-// Wire format references: openai/codex remote_control and Lqm1/pi-codex-app-server.
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile, rename, mkdir } from 'node:fs/promises';
 import { hostname, homedir } from 'node:os';
@@ -41,13 +40,10 @@ export class Remote {
   constructor({ stateDir = remotePaths().state, authPath = remotePaths().auth, handle, fetchImpl = fetch, socketFactory = (url, options) => new WebSocket(url, options), onStatus = () => {}, disconnect = () => {}, now = Date.now }) {
     Object.assign(this, { stateDir, authPath, handle, fetchImpl, socketFactory, onStatus, disconnect, now });
     this.pending = new Map();
-    // Pending message IDs by stream, so an ACK or close looks only at its own stream.
     this.pendingByStream = new Map();
-    // When each stream, and each client as a whole, last sent anything.
     this.streamHeard = new Map();
     this.clientHeard = new Map();
     this.sweep = setInterval(() => this.expirePending(), STREAM_SWEEP_MS).unref();
-    // Bytes of the frames in `pending`, kept as they are added and removed so a send does not sum them all.
     this.pendingBytes = 0;
     this.frameSizes = new WeakMap();
     this.incoming = new Map();
@@ -84,7 +80,6 @@ export class Remote {
     if (this.scheduledSave) return this.scheduledSave;
     this.saving = this.scheduledSave = this.saving.catch(() => {}).then(() => {
       this.scheduledSave = undefined;
-      // Delivery state is built from one snapshot per write rather than on every send; shutdown freezes it.
       if (!this.closing) this.saveDeliveryState();
       return store(this.file, this.state);
     });
@@ -134,7 +129,6 @@ export class Remote {
     return { url: url.toString(), pairingCode: result.pairing_code, manualCode: result.manual_pairing_code, expiresAt: result.expires_at };
   }
 
-  // Whether the phone has used a pairing code yet.
   async pairingStatus(pairingCode) {
     const enrollment = await this.enroll();
     const { claimed } = await this.post('server/pair/status', enrollment.remote_control_token, { pairing_code: pairingCode });
@@ -205,7 +199,6 @@ export class Remote {
     if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(frame));
   }
 
-  // An existing entry keeps its place, so an ACK may trim it while iterating its stream's IDs.
   setPending(id, frames) {
     for (const frame of this.pending.get(id) ?? []) this.pendingBytes -= this.frameSize(frame);
     this.pending.set(id, frames);
@@ -213,7 +206,6 @@ export class Remote {
     const key = id.slice(0, id.lastIndexOf('\0'));
     if (!this.pendingByStream.has(key)) {
       this.pendingByStream.set(key, new Set());
-      // A stream not heard from lately, such as a pong's, is timed from the frame that starts its backlog; later ones do not extend it.
       if (!this.streamHeard.has(key)) this.streamHeard.set(key, this.now());
     }
     this.pendingByStream.get(key).add(id);
@@ -244,14 +236,12 @@ export class Remote {
       if (now - this.lastHeard(key) < STREAM_IDLE_MS) continue;
       this.deleteStreamPending(key);
     }
-    // A time older than the idle period no longer keeps anything; a stream sending again is timed afresh.
     for (const heard of [this.streamHeard, this.clientHeard]) {
       for (const [key, time] of heard) if (now - time >= STREAM_IDLE_MS) heard.delete(key);
     }
   }
 
   frameSize(frame) {
-    // Pending frames are snapshots; ACK filtering preserves surviving frame identities.
     let size = this.frameSizes.get(frame);
     if (size === undefined) {
       size = Buffer.byteLength(JSON.stringify(frame));
@@ -284,7 +274,6 @@ export class Remote {
   async receive(envelope) {
     const { client_id: clientId, stream_id: streamId, seq_id: seq } = envelope;
     if (typeof clientId !== 'string' || !clientId || clientId.includes('\0')) throw new Error('Invalid Codex Remote client');
-    // A message on a stream counts for that stream; one without a stream, such as a client ping, for each stream the client uses.
     const heard = `${clientId}\0${streamId}`;
     if (!streamId) this.clientHeard.set(clientId, this.now());
     else if (this.clients.has(heard) || this.incoming.has(heard) || this.pendingByStream.has(heard)) this.streamHeard.set(heard, this.now());
@@ -399,7 +388,6 @@ export class Remote {
     this.state.closedStreams = [...this.closedStreams];
   }
 
-  // Closed streams keep their sequence so late pings and replays stay ordered; forget the oldest beyond the cap.
   pruneClosedStreams() {
     for (const key of this.closedStreams) {
       if (this.closedStreams.size <= MAX_CLOSED_STREAMS) break;
@@ -423,7 +411,6 @@ export class Remote {
 
   async close() {
     clearInterval(this.sweep);
-    // Streams closed only because Remote stops stay open in saved state, so they continue after a restart.
     this.saveDeliveryState();
     this.closing = true;
     for (const key of this.clients.keys()) this.closeClient(key);

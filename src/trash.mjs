@@ -30,7 +30,6 @@ export async function trashSession(path) {
   return stdout.slice(0, -1);
 }
 
-// Caller supplies the recorded Trash path and original path, not arbitrary input.
 export async function restoreSession(trashPath, originalPath) {
   const source = resolve(trashPath);
   const destination = resolve(originalPath);
@@ -66,14 +65,11 @@ async function canonicalPath(path) {
   }
 }
 
-// A snapshot guard, not a lease: a Pi can start or switch sessions after it returns.
-// Only matching live registrations establish occupancy; unregistered writers are not detectable.
 export async function assertSessionNotOpen(path, options) {
   const [pid] = await sessionPids(path, options);
   if (pid) throw new Error(`Session is open in Pi (PID ${pid}). Close that session before archiving or restoring`);
 }
 
-// PIDs of the live Pi processes registered with this session open.
 export async function sessionPids(path, { ignorePids = [] } = {}) {
   const target = await canonicalPath(path);
   const ignored = new Set(ignorePids);
@@ -106,7 +102,6 @@ export async function sessionPids(path, { ignorePids = [] } = {}) {
     let record;
     try { record = JSON.parse(await readFile(join(directory, file), 'utf8')); }
     catch (error) {
-      // A shutdown may remove its registry between readdir and readFile.
       if (error.code === 'ENOENT') continue;
       throw new Error('Live-session registry is invalid or unreadable. Restart Pi before archiving');
     }
@@ -115,7 +110,6 @@ export async function sessionPids(path, { ignorePids = [] } = {}) {
     }
     const pid = record.pid;
     const running = processes.get(pid);
-    // Old rows cannot authenticate a reused PID or describe its new session.
     if (!running || record.processStart !== running.processStart) continue;
     if (record.sessionFile !== null && await canonicalPath(record.sessionFile) === target) pids.push(pid);
   }

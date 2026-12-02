@@ -102,7 +102,6 @@ export const turnsMethods = {
     const effort = executionSettings(params);
     const prompt = inputPrompt(params.input, this.attachments, emit);
     if (params.model) modelIdentity(params.model);
-    // Subscribed first, so the client sees a turn started elsewhere that takeover joins.
     if (emit) this.subscribe(params.threadId, emit);
     if (this.active.has(params.threadId)) throw invalid('Thread is already running. Use turn/steer.');
     const external = !this.meta.owned?.[params.threadId];
@@ -114,7 +113,6 @@ export const turnsMethods = {
       await applyEffort(rpc, effort);
     }
     if (prompt.images?.length && !rpc.state.model?.input?.includes('image')) throw invalid('The selected Pi model does not support image input.');
-    // A run another client or an extension started while this one was being set up holds the thread.
     if (this.active.has(params.threadId)) throw invalid('Thread is already running. Use turn/steer.');
     const active = { rpc, turn: { id: turnId, items: [], status: 'inProgress', error: null, startedAt: seconds(Date.now()), completedAt: null, durationMs: null, itemsView: 'full' }, messageIndex: -1, blocks: new Map(), tools: new Map(), messages: [], users: [{ clientId: params.clientUserMessageId ?? null }], completed: new Set(), startedAt: Date.now() };
     active.acceptance = new Promise(resolve => { active.accept = resolve; });
@@ -176,7 +174,6 @@ export const turnsMethods = {
     this.setRunningAgents(rpc.id, runningAgents(entries));
   },
 
-  // An owned Agent's thread is active while an input to it is queued or running and its owner's Pi is connected.
   setRunningAgents(ownerId, running) {
     const previous = this.runningAgents.get(ownerId) ?? new Set();
     this.runningAgents.set(ownerId, running);
@@ -206,7 +203,6 @@ export const turnsMethods = {
       if (active.priorEntries.has(entry.id)) continue;
       if (entry.type === 'custom_message' && entry.display) {
         const notice = active.notices?.[noticeIndex++];
-        // A notice that opens a turn in history belongs to the turn that showed it.
         if (notice) map(entry.id, { itemId: notice.id, turnId: active.turn.id });
         for (const id of notice?.ids ?? []) if (id !== notice.id) map(entry.id + id.slice(notice.id.length), { itemId: id });
       }
@@ -221,7 +217,6 @@ export const turnsMethods = {
         for (const [index, item] of active.messages[messageIndex++] ?? []) map(`${entry.id}:${index}`, { itemId: item.id });
       } else if (entry.message.role === 'bashExecution') {
         const shell = active.shells?.[shellIndex++];
-        // A shell command run while idle owns its turn; one run during a turn joins it.
         if (shell) map(entry.id, active.kind === 'shell' ? { itemId: shell.id, turnId: active.turn.id } : { itemId: shell.id });
       }
     }
@@ -266,12 +261,10 @@ export const turnsMethods = {
     return active;
   },
 
-  // A turn another client of the host started, as from its terminal.
   startExternalTurn(rpc) {
     const active = this.startOperationTurn(rpc);
     Object.assign(active, { external: true, messageIndex: -1 });
     const started = rpc.messageEnds;
-    // Messages this turn ended before the snapshot are already in it; they are the last ones written.
     active.inputs = this.rpcEntries(rpc).then(snapshot => {
       this.rememberAgents(rpc, snapshot.entries);
       const written = rpc.messageEndsAt.get(snapshot) - started;
@@ -282,12 +275,10 @@ export const turnsMethods = {
     return active;
   },
 
-  // Joining a host mid-turn continues the turn its history already shows.
   async joinExternalTurn(rpc) {
     if (!this.sessions.hosted || !rpc.state.isStreaming || this.active.has(rpc.id)) return;
     const { entries, leafId } = await this.rpcEntries(rpc);
     this.rememberAgents(rpc, entries);
-    // Events before the snapshot had no turn to join; history shows them.
     if (!rpc.state.isStreaming || this.active.has(rpc.id)) return;
     const native = this.history.projectTurns(entries, { leafId }).at(-1);
     const first = native ? entries.findIndex(entry => entry.id === native.id) : entries.length;
@@ -300,7 +291,6 @@ export const turnsMethods = {
         active.users.push(user);
         active.completed.add(user.itemId);
       }
-      // Assistant messages already written keep their history item IDs.
       if (entry.message?.role === 'assistant') active.messages.push(new Map());
       if (entry.type === 'custom_message' && entry.display) (active.notices ??= []).push({ id: mapping?.itemId ?? entry.id });
     }
@@ -310,7 +300,6 @@ export const turnsMethods = {
 
   // A host that stops is reopened by pi-agents: its turn ends without events, and only pending requests fail.
   reconcileTurn(active) {
-    // Work in flight, such as a prompt, steer or `!` command, settles the turn itself.
     if (!this.sessions.hosted || active.kind || active.finishing || active.finished || active.rpc.pending.size) return;
     void this.finish(active).catch(error => {
       active.error = error.message;
@@ -380,7 +369,6 @@ export const turnsMethods = {
       void rpc.send({ type: 'extension_ui_response', id: event.id, cancelled: true }).catch(error => {
         if (active) { active.error = error.message; this.finishNotification(active); }
       });
-      // The turn goes on without an answer, so this is a warning, not the turn's error.
       if (active) this.notify(rpc.id, 'warning', { threadId: rpc.id, message: `Pi dialog cancelled: ${event.title ?? event.method}. Codex Remote dialog approvals are not supported.` });
       return;
     }
@@ -388,7 +376,6 @@ export const turnsMethods = {
       this.loaded.delete(rpc.id);
       this.setRunningAgents(rpc.id, new Set());
     }
-    // Inputs to owned Agents start with their spawn or send and end with their result.
     if ((event.type === 'tool_execution_end' && event.toolName === 'agent') || (event.type === 'message_end' && event.message.customType === 'pi-agents')) {
       void this.rpcEntries(rpc).then(({ entries }) => { if (this.loaded.get(rpc.id) === rpc) this.rememberAgents(rpc, entries); }, () => {});
     }
@@ -396,7 +383,6 @@ export const turnsMethods = {
       if (active) this.reconcileTurn(active);
       return;
     }
-    // Another client of a host, or an extension such as a notification, started this run.
     if (event.type === 'agent_start' && !active) {
       this.startExternalTurn(rpc);
       return;
@@ -421,7 +407,6 @@ export const turnsMethods = {
         (active.compactionMappings ??= []).push({ item, result: event.result });
         this.completeItem(active, item);
         active.inputs = (active.inputs ?? Promise.resolve()).then(() => this.persistCompaction(active, item, event.result));
-        // Keep persistence failure observable without leaving a rejected background promise.
         active.inputs = active.inputs.catch(error => {
           active.error = error.message;
           this.notify(rpc.id, 'error', { threadId: rpc.id, turnId: active.turn.id, willRetry: false, error: { message: error.message, codexErrorInfo: null, additionalDetails: null } });
@@ -442,7 +427,6 @@ export const turnsMethods = {
       });
       return;
     }
-    // An assistant message begins at its message_start, or at its first event when Remote joined after it.
     const assistant = event.type === 'message_update' || (['message_start', 'message_end'].includes(event.type) && event.message.role === 'assistant');
     if (assistant && (event.type === 'message_start' || !active.inMessage)) {
       active.messageIndex++;
@@ -459,8 +443,6 @@ export const turnsMethods = {
       item.clientId = user.clientId;
       this.completeItem(active, this.startItem(active, item));
     } else if (event.type === 'message_end' && event.message.role === 'custom' && event.message.display) {
-      // Entries record each Agent a session starts; Remote knows those it has read or seen start.
-      // IDs are fixed on arrival, so history read before the items are shown maps to them: a notice has an item per result.
       const id = randomUUID();
       const notice = { id, ids: [id, ...Array.from({ length: (event.message.details?.results?.length ?? 0) - 1 }, (_, index) => `${id}:${index + 1}`)] };
       (active.notices ??= []).push(notice);
@@ -468,7 +450,6 @@ export const turnsMethods = {
         const items = noticeItems(id, event.message, { cwd: rpc.cwd, agents: rpc.agents });
         for (const item of items) this.completeItem(active, this.startItem(active, item));
       };
-      // An Agent Remote does not know yet is in the entries, so live shows what history will.
       if (noticeItems('', event.message, { agents: rpc.agents })[0]?.type !== 'agentMessage' || !event.message.details?.results?.length) show();
       else active.inputs = active.inputs.then(() => this.rpcEntries(rpc)).then(({ entries }) => this.rememberAgents(rpc, entries), () => {}).then(show);
     } else if (event.type === 'message_update') {
@@ -512,12 +493,10 @@ export const turnsMethods = {
       active.error = message.stopReason === 'error' ? message.errorMessage ?? 'Pi model request failed' : undefined;
       active.interrupted ||= message.stopReason === 'aborted';
     } else if (event.parentToolCallId && event.type.startsWith('tool_execution_')) {
-      // Like history, nested calls have no items: their parent's arguments and output cover them.
       const spawned = event.type === 'tool_execution_end' && event.toolName === 'agent' && !event.isError && event.result?.details;
       if (typeof spawned?.id === 'string' && typeof spawned.name === 'string') (rpc.agents ??= []).push({ id: spawned.id, name: spawned.name });
     } else if (event.type === 'tool_execution_start') {
       const item = toolItem(event.toolCallId, event.toolName, event.args, { cwd: rpc.cwd, senderThreadId: rpc.id });
-      // These cards need the result to distinguish images, patches and real tool identities.
       const collab = event.toolName === 'agent' && ['spawn', 'send', 'abort', 'wait', 'list'].includes(event.args?.action);
       if (!collab && !['read', 'edit', 'write'].includes(event.toolName) && !event.toolName.startsWith('mcp__')) this.startItem(active, item);
       active.tools.set(event.toolCallId, item);

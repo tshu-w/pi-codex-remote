@@ -5,7 +5,6 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { noticeItems, toolItem, updateToolItem } from './items.mjs';
 import { agentItem, textPhase } from './codex.mjs';
 
-// Budgets account for retained payloads; entry limits also bound Map/object overhead.
 function boundedCache(maxEntries, maxBytes) {
   const entries = new Map();
   let bytes = 0;
@@ -14,7 +13,6 @@ function boundedCache(maxEntries, maxBytes) {
     if (entry) { bytes -= entry.bytes; entries.delete(key); }
   }
   return {
-    // The value whatever its version, to extend.
     peek(key) { return entries.get(key)?.value; },
     get(key, version) {
       const entry = entries.get(key);
@@ -54,7 +52,6 @@ export async function historyPath(file) {
   catch (error) { if (error.code === 'ENOENT') return absolute; throw error; }
 }
 
-// The cached history, shared: callers must not change it.
 export async function loadSession(sessionFile) {
   const path = resolve(sessionFile);
   return (await loadHistory(path, await stat(path))).history;
@@ -63,7 +60,6 @@ export async function loadSession(sessionFile) {
 export async function readHistory(sessionFile) {
   const path = resolve(sessionFile);
   const { history } = await loadHistory(path, await stat(path));
-  // Each caller gets its own copy, nested message content included, and may change it.
   return structuredClone(history);
 }
 
@@ -104,7 +100,6 @@ async function loadHistory(sessionFile, metadata) {
   let lines;
   let appended;
   if (previous && previous.dev === metadata.dev && previous.ino === metadata.ino && metadata.size > previous.size) {
-    // The bytes it ended with, read again, tell an append from a rewrite of the same file.
     const start = Math.max(0, previous.size - previous.ending.length);
     const file = await open(sessionFile, 'r');
     try {
@@ -160,7 +155,6 @@ export function sessionSettings(entries) {
   };
 }
 
-// As Pi: the environment, then the global `sessionDir` setting, then the agent directory. The daemon runs in HOME, so relative settings resolve from there, as for a Pi started there.
 function sessionRoot() {
   let setting;
   try { setting = JSON.parse(readFileSync(join(agentDir(), 'settings.json'), 'utf8')).sessionDir; }
@@ -169,8 +163,6 @@ function sessionRoot() {
   return configured ? resolve(expandHome(configured)) : join(agentDir(), 'sessions');
 }
 
-// Calls `onChange` when a session file is added, written, moved or removed, or a directory of them is moved;
-// `onClose` when that can no longer be told. Other files there, such as logs, do not count.
 export function watchSessions(onChange, onClose) {
   try {
     const watcher = watch(realpathSync(sessionRoot()), { recursive: true, persistent: false }, (type, file) => {
@@ -236,7 +228,6 @@ export async function listSessions({ cwd } = {}) {
   return sessions.sort((a, b) => b.modified - a.modified);
 }
 
-// Session name and message text on the active branch, for thread/search.
 export function searchableText(entries) {
   return activeBranch(entries).flatMap(entry => {
     if (entry.type === 'session_info') return entry.name ? [entry.name] : [];
@@ -256,7 +247,6 @@ function imageAttachmentText(text) {
   if (boundary === -1) return text;
   const uuid = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
   const attachment = new RegExp(`^## [^\\r\\n]+: /tmp/codex-remote-attachments/${uuid}/${uuid}/[^/\\r\\n]+\\.(?:[jJ][pP][eE]?[gG]|[pP][nN][gG]|[gG][iI][fF]|[wW][eE][bB][pP])$`, 'gm');
-  // Remove duplicate file cards only in the upload header, never in the request body.
   const original = text.slice(0, boundary);
   const entry = new RegExp(`${attachment.source}(?:\\n(?:[ \\t]*\\n)*[ \\t]*Image attachment: true(?=\\n|$))?(?:\\n|$)`, 'gm');
   const header = original.replace(entry, '');
@@ -291,13 +281,10 @@ export function runningAgents(entries) {
 
 export const projectTurns = (entries, options) => projectHistory(entries, options).turns;
 
-// `previous`, a projection of the same session with the same options, is extended: while its branch only grows,
-// the turns before its last are final and only the last is projected again, from the entry that began it.
 export function projectHistory(entries, options = {}) {
   const { leafId, clientIds = {}, entryMappings = {}, cwd = '', senderThreadId, imageMapper = block => ({ type: 'image', url: `data:${block.mimeType};base64,${block.data}` }), previous } = options;
   const branch = activeBranch(entries, leafId);
   const agents = sessionAgents(branch);
-  // The same entry objects tell an extended history from one reread or rewritten; a new Agent record can name the Agent of an earlier notice.
   const resume = previous?.branch?.length > 0 && previous.agents === agents.length && previous.branch.length <= branch.length
     && branch[previous.branch.length - 1] === previous.branch.at(-1);
   if (resume && previous.branch.length === branch.length) return previous;
@@ -307,11 +294,8 @@ export function projectHistory(entries, options = {}) {
   const tools = new Map();
   const inputs = resume ? previous.inputs : new Map();
   let unphased = [];
-  // A turn has ended once Pi's run stops; until then steered input joins it.
   let ended = false;
-  // Notices that open a turn stay together until Pi replies; a prompt after them starts its own turn.
   let notices = false;
-  // Unsigned assistant text is commentary unless it is the turn's last reply.
   const settle = () => {
     unphased.forEach(({ item, toolUse }, index) => { item.phase = toolUse || index < unphased.length - 1 ? 'commentary' : 'final_answer'; });
     unphased = [];
@@ -326,9 +310,7 @@ export function projectHistory(entries, options = {}) {
     if (!message && !visibleCustom && entry.type !== 'compaction' && entry.type !== 'branch_summary') continue;
     const compactionMapping = entry.type === 'compaction' ? entryMappings[entry.id] : undefined;
     const separateCompaction = compactionMapping?.turnId && (compactionMapping.compactionTurn || compactionMapping.turnId !== (entryMappings[turn?.id]?.turnId ?? turn?.id));
-    // Unmapped or idle shell commands start a turn; one run during a turn is mapped without a turnId.
     const shellTurn = role === 'bashExecution' && !(entryMappings[entry.id] && !entryMappings[entry.id].turnId);
-    // Input Remote saw start another turn opens it even after a run Pi never finished.
     const mappedTurn = (role === 'user' || notice) && entryMappings[entry.id]?.turnId;
     const otherTurn = mappedTurn && mappedTurn !== (entryMappings[turn?.id]?.turnId ?? turn?.id);
     if ((role === 'user' && (ended || notices)) || (notice && ended) || otherTurn || shellTurn || !turn || separateCompaction) {

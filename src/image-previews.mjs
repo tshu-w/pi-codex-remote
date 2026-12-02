@@ -6,7 +6,6 @@ const extensions = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif'
 const uuid = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
 const imageKey = new RegExp(`^(${uuid})/[a-f0-9]{64}\\.(?:png|jpg|gif|webp)$`);
 
-// Virtual files backed by session image blocks; no image bytes are written to disk.
 export class ImagePreviews {
   constructor({ stateDir, loadEntries, maxBytes = 64 * 1024 * 1024 }) {
     this.root = `${join(resolve(stateDir), 'session-images')}/`;

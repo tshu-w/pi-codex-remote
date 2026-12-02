@@ -7,10 +7,8 @@ import { invalid } from '../codex.mjs';
 const defaultTimeoutMs = 10_000;
 const defaultOutputCap = 1024 * 1024;
 const timeoutExitCode = 124;
-// Codex's default shell environment policy drops these from inherited variables.
 const secretName = /KEY|SECRET|TOKEN/i;
 
-// Commands run under the official Codex Seatbelt profiles through `codex sandbox`.
 function sandboxProfile({ sandboxPolicy, permissionProfile }) {
   if (sandboxPolicy != null && permissionProfile != null) throw invalid('`permissionProfile` cannot be combined with `sandboxPolicy`');
   if (permissionProfile != null) {

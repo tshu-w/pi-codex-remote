@@ -22,7 +22,6 @@ function validator(ref) {
   return validate;
 }
 
-// Returns a description of how an outgoing message violates the official schema, or null.
 export function schemaViolation(message, requestMethod) {
   let ref;
   if (message.method) {

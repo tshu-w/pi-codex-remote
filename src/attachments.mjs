@@ -13,7 +13,6 @@ function imageMime(bytes) {
   throw invalid('Attachments must contain PNG, JPEG, GIF or WebP image data.');
 }
 
-// Client paths are opaque cache keys, never host filesystem destinations.
 export class Attachments {
   constructor({ stateDir, now = Date.now, maxBytes = 100 * 1024 * 1024, maxDirectories = 64, maxFiles = 128 }) {
     this.roots = [...new Set(['/tmp', '/private/tmp', tmpdir(), join(stateDir, 'attachments')].map(normalize))];

@@ -5,7 +5,6 @@ export const toolPath = (path, cwd) => resolve(cwd, path === '~' ? homedir() : p
 
 export function toolItem(id, name, args, { cwd = '', namespace = null } = {}) {
   const fileQuery = ['read', 'grep', 'find', 'ls'].includes(name) && args && (name !== 'read' || typeof args.path === 'string');
-  // A Program run shows its code like a command; its output covers the calls it makes.
   const program = name === 'program' && args?.action === 'run' && typeof args.code === 'string';
   if ((['bash', 'powershell'].includes(name) && typeof args?.command === 'string') || fileQuery || program) {
     const positional = ['grep', 'find'].includes(name) ? ['pattern', 'path'] : ['path'];
@@ -34,7 +33,6 @@ export function toolOutput(result) {
   return (result?.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n');
 }
 
-// Cards use native, lossy presentation; the action and pi-agents' details decide them, and identities come from details.
 function collabToolItem(id, name, args, result, senderThreadId) {
   if (name !== 'agent' || typeof senderThreadId !== 'string' || !senderThreadId) return null;
   const details = result?.details;
@@ -70,7 +68,6 @@ function collabToolItem(id, name, args, result, senderThreadId) {
       typeof details.queued === 'boolean' && knownKeys(['id', 'name', 'queued'])) {
     receiverThreadIds = [details.id];
     tool = 'spawnAgent';
-    // A started Agent runs until its result arrives; a queued one waits for a slot.
     agentsStates = { [details.id]: { status: details.queued ? 'pendingInit' : 'running', message: null } };
   } else if (args?.action === 'send' && args.deliverAs === 'write' && knownKeys(['ids']) &&
       Array.isArray(details.ids) && details.ids.length && details.ids.every(validId)) {
@@ -101,7 +98,6 @@ export function updateToolItem(item, result, { complete = false, isError = false
     Object.assign(item, { type: 'dynamicToolCall', id, tool: 'read', arguments: args ?? null, namespace: null,
       contentItems: null, durationMs: null, status: 'inProgress', success: null });
   }
-  // A write shows its new content; older Remote histories saved a diff in codexRemoteChange.
   const change = details?.codexRemoteChange ?? (name === 'edit' && typeof details?.patch === 'string' && typeof args?.path === 'string'
     ? { path: toolPath(args.path, cwd), kind: { type: 'update' }, diff: details.patch }
     : name === 'write' && typeof args?.path === 'string' && typeof args?.content === 'string'
@@ -175,8 +171,6 @@ export function noticeText({ customType, content, details }) {
   });
 }
 
-// Notices shown as the steps they report: pi-exec's finished background command as a command, and each
-// pi-agents result as the Agent's completion with its result beside it. `agents` lists known { id, name }.
 export function noticeItems(id, message, { cwd = '', agents = [] } = {}) {
   const { customType, details } = message;
   if (customType === 'bash-result' && typeof details?.command === 'string') {

@@ -15,7 +15,6 @@ import { queueHandlers, queueMethods } from './handlers/queue.mjs';
 import { turnsHandlers, turnsMethods } from './handlers/turns.mjs';
 import { threadsHandlers, threadsMethods } from './handlers/threads.mjs';
 
-// Production logs violations; `npm test` turns this warning into a failure.
 function checkSchema(message, requestMethod) {
   const problem = schemaViolation(message, requestMethod);
   if (problem) process.emitWarning(problem, 'CodexSchemaWarning');
@@ -127,7 +126,6 @@ export class Protocol {
     listeners.add(emit);
   }
 
-  // A `cached` read reuses the catalog until a watcher on the session directory sees a change; Remote's own changes refresh it.
   async discover({ cached = false } = {}) {
     if (this.discovery) return this.discovery;
     if (cached && this.catalogReady && this.catalogWatcher && !this.catalogStale) return;
@@ -169,7 +167,6 @@ export class Protocol {
       const existing = this.catalog.get(id);
       this.catalog.set(id, { ...existing, id, path: rpc.sessionFile, cwd: rpc.cwd, name: rpc.state.sessionName ?? existing?.name, created: existing?.created ?? new Date(), modified: existing?.modified ?? new Date(), firstMessage: existing?.firstMessage ?? '' });
     }
-    // Each path is resolved once per refresh, concurrently: hundreds of sessions share few parents.
     const resolved = new Map();
     const real = path => resolved.get(path) ?? resolved.set(path, historyPath(path)).get(path);
     const paths = new Map(await Promise.all([...this.catalog.values()].filter(record => record.path).map(async record => [await real(this.meta.trashed?.[record.id]?.originalPath ?? record.path), record.id])));
@@ -217,7 +214,6 @@ export class Protocol {
     finally { this.opening.delete(threadId); }
   }
 
-  // pi-agents cannot join a session that a Pi outside its hosts has open: it fails, or may start a second Pi on the file.
   async openSaved(record) {
     const conflict = () => invalid('Session is open in a Pi outside pi-agents, so Codex Remote cannot join it. Quit that Pi first, then retry.');
     let rpc;
@@ -256,7 +252,6 @@ export class Protocol {
       if (!record) throw invalid(`Thread not found: ${threadId}`);
       return this.history.loadSession(record.path);
     };
-    // A session moved since the catalog was read is found again.
     const history = await read().catch(async error => {
       if (error.code !== 'ENOENT') throw error;
       await this.discover();
@@ -270,7 +265,6 @@ export class Protocol {
   async turns(threadId) {
     const rpc = this.loaded.get(threadId);
     const { entries, leafId } = await this.entries(threadId);
-    // Live notices name the Agents the history shows.
     if (rpc) this.rememberAgents(rpc, entries);
     const running = this.active.get(threadId);
     if (running && this.reconcileEntries(running, entries)) await this.saveMetadata();
@@ -278,13 +272,11 @@ export class Protocol {
       if (this.mapCompaction(running, compaction.item, compaction.result, entries)) await this.saveMetadata();
     }
     const active = this.active.get(threadId);
-    // A long history is projected again from its last turn as it grows; mappings can change any turn.
     const previous = this.projections.get(threadId);
     const current = previous?.metaRevision === this.metaRevision ? previous : undefined;
     const projection = this.history.projectHistory(entries, { leafId, entryMappings: this.meta.entries, cwd: rpc?.cwd ?? this.catalog.get(threadId)?.cwd, senderThreadId: threadId, previous: current?.projection });
     let merged = current?.projection === projection && current.activeId === active?.turn.id ? current.merged : undefined;
     if (!merged) {
-      // Projected turns stay shared with later projections, and these with later reads: Remote's IDs are applied to copies.
       merged = [];
       for (const projected of projection.turns) {
         const items = projected.items.map(item => {
@@ -525,7 +517,6 @@ export class Protocol {
     }
   }
 
-  // Pi's settings, models and extensions differ by directory only through its `.pi` there: without one in either, the default probe answers.
   async settingsProbe(cwd = this.cwd) {
     const own = path => stat(join(resolve(path), '.pi')).then(() => true, () => false);
     return this.probeRpc((await own(cwd)) || (await own(this.cwd)) ? cwd : this.cwd);
@@ -541,7 +532,6 @@ export class Protocol {
     this.probeUsed.set(cwd, Date.now());
     try {
       const rpc = await opening;
-      // A probe that took a while to start is as recently used as its caller, who has yet to send to it.
       this.probeUsed.set(cwd, Date.now());
       if (rpc.failure) {
         if (this.probes.get(cwd) === opening) this.probes.set(cwd, (async () => {

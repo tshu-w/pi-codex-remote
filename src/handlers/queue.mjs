@@ -122,11 +122,9 @@ export const queueMethods = {
   },
 
   queueFinished(active) {
-    // An interrupt from Remote pauses the queue itself; a turn started elsewhere does not.
     this.scheduleQueue(active.rpc.id, !active.external && (active.interrupted || Boolean(active.error)));
   },
 
-  // Automatic dispatch shares handle()'s per-thread mutation chain.
   scheduleQueue(threadId, pause = false) {
     if (this.queueClosing || !this.meta.queues?.[threadId]) return;
     void (async () => {
@@ -165,7 +163,6 @@ export const queueMethods = {
     await this.saveQueue(threadId, { ...queue, paused: false, intent });
     try {
       if (this.queueClosing) throw invalid('Codex Remote is shutting down.');
-      // No client-specific attachment cache is involved: every input is self-contained.
       const turn = await this.startTurn({ threadId, input: item.input, clientUserMessageId: item.clientUserMessageId }, emit, { turnId: intent.turnId });
       await this.saveQueue(threadId, { items: queue.items.filter(value => value.id !== item.id), paused: false });
       this.queueChanged(threadId);

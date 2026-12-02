@@ -21,15 +21,12 @@ export function paths() {
 
 const ignoreMissing = error => { if (error.code !== 'ENOENT') throw error; };
 
-// `pair` and `start` enable the daemon and `stop` disables it; Pi sessions start an enabled daemon that is down.
 export async function setEnabled(enabled, statePaths = paths()) {
   if (!enabled) return unlink(statePaths.enabled).catch(ignoreMissing);
   await mkdir(statePaths.state, { recursive: true, mode: 0o700 });
   await writeFile(statePaths.enabled, '', { mode: 0o600 });
 }
 
-// Each contender writes its own pid file; one that sees another live daemon's file backs off, so a stale
-// lock is taken over by one of several daemons starting at once. `daemon.lock` is the earlier format.
 export async function acquireLock(dir, pid = process.pid) {
   const own = join(dir, `daemon.${pid}.lock`);
   const alive = other => { try { process.kill(other, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
@@ -51,13 +48,11 @@ export async function acquireLock(dir, pid = process.pid) {
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
-// The checked-out commit of a git install, else the package version: edits in progress do not change it.
 export async function codeVersion(dir = root) {
   if (existsSync(join(dir, '.git'))) return (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: dir })).stdout.trim();
   return JSON.parse(await readFile(join(dir, 'package.json'), 'utf8')).version;
 }
 
-// A code update or removed Node hands over only when idle and the replacement loads.
 export function createRetirement({ initial, current = codeVersion, runtimeExists = () => existsSync(process.execPath), idle, loads, handover, log = () => {}, intervalMs = 1000 }) {
   let rejected;
   let target;
@@ -121,7 +116,6 @@ export function nodeCommand(executable = process.execPath, path = process.env.PA
   return executable;
 }
 
-// With `pi-agents` on PATH, saved sessions join their hosts instead of running a private Pi.
 export const hasPiAgents = (path = process.env.PATH ?? '') => path.split(delimiter).some(dir => executableFile(resolve(dir, 'pi-agents')));
 
 const loads = () => new Promise(resolve => {
@@ -207,7 +201,6 @@ async function serve({ auto = false } = {}) {
     console.error(`${new Date().toISOString()} ${request.method} ${error ? `error:${error.code ?? -32000}${validation}` : 'ok'}${threadContext}`);
   } });
   let requests = 0;
-  // Pairing codes not yet used, until they expire; the daemon is not replaced while one is valid.
   const pairings = new Map();
   const remote = new Remote({ stateDir: p.state, handle: async (message, emit) => {
     if (message.id !== undefined) console.error(`${new Date().toISOString()} ${message.method}`);
@@ -296,11 +289,9 @@ async function serve({ auto = false } = {}) {
     await unlink(p.socket).catch(ignoreMissing);
     releaseLock();
   }
-  // A stop during the handover, by request or by `/codex-remote stop` clearing the flag, ends it.
   if (handingOver && !stopRequested && existsSync(p.enabled)) await start({ auto: true }).catch(error => { console.error(`${new Date().toISOString()} ${error.message}`); process.exitCode = 1; });
 }
 
-// `--check` only loads the modules, to tell whether updated code can start.
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url) && !process.argv.includes('--check')) {
   serve({ auto: process.argv.includes('--auto-start') }).catch(error => { console.error(`${new Date().toISOString()} ${error.message}`); process.exitCode = 1; });
 }

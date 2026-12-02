@@ -21,7 +21,6 @@ export class RpcSession {
     this.pending = new Map();
     this.listeners = new Set();
     this.nextId = 0;
-    // Counts persisted messages, so a snapshot shows which of them a turn had already written.
     this.messageEnds = 0;
     this.messageEndsAt = new WeakMap();
     this.requestTimeoutMs = requestTimeoutMs;
@@ -103,7 +102,6 @@ export class RpcSession {
     for (const listener of this.listeners) listener(record);
   }
 
-  // A failed session takes no more requests, so its Pi is stopped and the session released.
   fail(error) {
     this.failure ||= error;
     for (const request of this.pending.values()) {
@@ -149,7 +147,6 @@ export class RpcSession {
   refresh() { return this.request('get_state'); }
 
   close() {
-    // Stopping fails the session, which closes it: `closing` is set first.
     this.closing ||= Promise.resolve().then(() => this.stop());
     return this.closing;
   }
@@ -166,7 +163,6 @@ export class RpcSession {
 }
 
 export class Sessions {
-  // `hosted` ({ command, args }) runs saved sessions in pi-agents hosts; probes always run Pi directly.
   constructor({ command = 'pi', args = [], hosted, requestTimeoutMs = 120000, shutdownTimeoutMs = 5000 } = {}) {
     this.command = command;
     this.args = args;

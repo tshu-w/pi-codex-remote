@@ -66,7 +66,6 @@ export const threadsHandlers = {
     });
     // A thread's Agents list only their active ones; the app reads each it lists, and others open by ID.
     if (params.parentThreadId || params.ancestorThreadId) {
-      // A page's anchor stays listed, so its cursor still continues the list.
       const anchor = typeof params.cursor === 'string' ? params.cursor.replace(/^(after|at):/, '') : null;
       filtered = filtered.filter(record => this.threadStatus(record.id).type === 'active' || record.id === anchor);
     }
@@ -93,7 +92,6 @@ export const threadsHandlers = {
         throw invalid('Resume path must match the existing Pi session selected by threadId.');
       }
     }
-    // Viewing a hosted thread joins its running host, so turns started elsewhere stream to the viewer; it never starts a host.
     const viewed = this.catalog.get(params.threadId);
     if (this.sessions.hosted && viewed && !viewed.isSubAgent && !this.loaded.has(params.threadId) && (await this.trash.sessionPids(viewed.path)).length) {
       // A Pi outside pi-agents holding the session cannot be joined; its history is read as before.
@@ -107,7 +105,6 @@ export const threadsHandlers = {
         catch { readOnly = true; }
       }
     }
-    // Viewing an unloaded thread reads its history without opening the session; sending opens it.
     if (readOnly || !this.loaded.has(params.threadId)) {
       const record = this.catalog.get(params.threadId);
       if (!record) throw invalid('Thread not found.');
@@ -116,13 +113,12 @@ export const threadsHandlers = {
       if (header.version !== 3) throw invalid('Legacy Pi history requires a local migration before Codex Remote can resume it.');
       if (header.id !== params.threadId) throw invalid('Session history identity changed. Refresh the list before resuming.');
       this.inputEligibility.set(params.threadId, false);
-      // pi-agents joins hosted sessions; one open in a Pi outside a host fails on send.
       if (!record.isSubAgent && !this.meta.trashed?.[params.threadId] && this.sessions.hosted) this.inputEligibility.set(params.threadId, true);
       else if (!record.isSubAgent && !this.meta.trashed?.[params.threadId]) {
         try {
           await this.trash.assertSessionNotOpen(record.path);
           this.inputEligibility.set(params.threadId, true);
-        } catch { /* Read-only history remains available when acquisition is unsafe. */ }
+        } catch {}
       }
       const saved = sessionSettings(entries);
       const probe = await this.settingsProbe(record.cwd);
@@ -346,7 +342,7 @@ export const threadsMethods = {
             this.meta.trashPending[threadId] = pending;
             throw error;
           }
-        } catch { /* Still open or unavailable; retried on the next tick. */ }
+        } catch {}
         finally { releaseMutation?.(); }
       }
     } finally { this.draining = false; }
@@ -581,7 +577,6 @@ export const threadsMethods = {
     providerSettings(params, { state: { model: selected } });
     if (effort != null && !supportedEfforts(selected).includes(effort)) throw invalid('Requested reasoning effort is unavailable for the selected Pi model.');
     if (prompt.images?.length && !selected.input?.includes('image')) throw invalid('The selected Pi model does not support image input.');
-    // Recheck after the probe; acquisition uses the original path, never a fork.
     if (!hosted) await this.trash.assertSessionNotOpen(record.path);
     const latest = await this.history.readHistory(record.path);
     if (latest.header.version !== 3 || latest.header.id !== id) throw invalid('Session history identity changed. Refresh the list before sending tasks.');
