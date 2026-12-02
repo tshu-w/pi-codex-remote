@@ -157,28 +157,28 @@ export function control(action, statePaths = paths(), params = {}) {
   });
 }
 
-export async function start({ auto = false } = {}) {
+export async function start({ auto = false, shouldStart = () => true } = {}) {
   const p = paths();
   try { return await control('status', p); }
   catch (error) { if (!['ENOENT', 'ECONNREFUSED'].includes(error.code)) throw error; }
   await mkdir(p.state, { recursive: true, mode: 0o700 });
   if ((await stat(p.log).catch(() => undefined))?.size > MAX_LOG) await rename(p.log, `${p.log}.1`).catch(error => { if (error.code !== 'ENOENT') throw error; });
   const log = await open(p.log, 'a', 0o600);
-  if (auto && !existsSync(p.enabled)) {
-    await log.close();
-    return;
-  }
-  const child = spawn(nodeCommand(), [fileURLToPath(import.meta.url), '--daemon', ...(auto ? ['--auto-start'] : [])], {
-    cwd: process.env.HOME, env: process.env, detached: true, stdio: ['ignore', log.fd, log.fd],
-  });
   let spawnError;
-  child.on('error', error => { spawnError = error; });
-  child.unref();
-  await log.close();
+  try {
+    if ((auto && !existsSync(p.enabled)) || !shouldStart()) return;
+    const child = spawn(nodeCommand(), [fileURLToPath(import.meta.url), '--daemon', ...(auto ? ['--auto-start'] : [])], {
+      cwd: process.env.HOME, env: process.env, detached: true, stdio: ['ignore', log.fd, log.fd],
+    });
+    child.on('error', error => { spawnError = error; });
+    child.unref();
+  } finally {
+    await log.close();
+  }
   for (let i = 0; i < 350; i++) {
     if (spawnError) throw spawnError;
     await new Promise(resolve => setTimeout(resolve, 100));
-    if (auto && !existsSync(p.enabled)) return;
+    if ((auto && !existsSync(p.enabled)) || !shouldStart()) return;
     try { return await control('status', p); }
     catch (error) { if (!['ENOENT', 'ECONNREFUSED'].includes(error.code)) throw error; }
   }
@@ -294,7 +294,7 @@ export async function serve({ auto = false } = {}) {
     releaseLock();
   }
   try {
-    if (handingOver && !stopRequested && existsSync(p.enabled)) await start({ auto: true }).catch(error => { console.error(`${new Date().toISOString()} ${error.message}`); process.exitCode = 1; });
+    if (handingOver && !stopRequested && existsSync(p.enabled)) await start({ auto: true, shouldStart: () => !stopRequested }).catch(error => { console.error(`${new Date().toISOString()} ${error.message}`); process.exitCode = 1; });
   } finally {
     if (onSignal) {
       process.off('SIGTERM', onSignal);

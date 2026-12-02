@@ -396,66 +396,75 @@ test('SIGTERM during handover stops the daemon without spawning a replacement', 
   const sigintBefore = new Set(process.listeners('SIGINT'));
   const sigtermBefore = new Set(process.listeners('SIGTERM'));
 
-  let enteredClose;
-  let resumeClose;
-  const closing = new Promise(resolve => { enteredClose = resolve; });
-  const closed = new Promise(resolve => { resumeClose = resolve; });
-  let spawned = 0;
-  let version = 'v1';
-  globalThis.codexRemoteHandoverTest = {
-    onClose: async () => { enteredClose(); await closed; },
-    onSpawn: (_cmd, args = []) => {
-      const child = Object.assign(new EventEmitter(), { unref() {} });
-      if (args.includes('--check')) queueMicrotask(() => child.emit('exit', 0));
-      else { spawned++; queueMicrotask(() => child.emit('error', new Error('unexpected respawn'))); }
-      return child;
-    },
-    onExec: async (_cmd, args) => ({ stdout: args.includes('HEAD') ? `${version}\n` : '' }),
-  };
-  t.after(() => { resumeClose(); delete globalThis.codexRemoteHandoverTest; });
+  for (const stage of ['close', 'openLog']) {
+    let entered;
+    let resume;
+    const paused = new Promise(resolve => { entered = resolve; });
+    const released = new Promise(resolve => { resume = resolve; });
+    let spawned = 0;
+    let version = 'v1';
+    globalThis.codexRemoteHandoverTest = {
+      onClose: async () => { if (stage === 'close') { entered(); await released; } },
+      onOpen: async (path, handle) => {
+        if (stage === 'openLog' && path === p.log) { entered(); await released; }
+        return handle;
+      },
+      onSpawn: (_cmd, args = []) => {
+        const child = Object.assign(new EventEmitter(), { unref() {} });
+        if (args.includes('--check')) queueMicrotask(() => child.emit('exit', 0));
+        else { spawned++; queueMicrotask(() => child.emit('error', new Error('unexpected respawn'))); }
+        return child;
+      },
+      onExec: async (_cmd, args) => ({ stdout: args.includes('HEAD') ? `${version}\n` : '' }),
+    };
 
-  const url = new URL(`../src/daemon.mjs?${encodeURIComponent(t.name)}`, import.meta.url).href;
-  const hooks = registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (context.parentURL !== url) return nextResolve(specifier, context);
-      const stubs = {
-        './remote.mjs': `export const remotePaths = () => ({ state: ${JSON.stringify(p.state)} });
-          export class Remote { status = 'connected'; pending = new Map(); pendingBytes = 0;
-            async initialize() {} async enroll() {} run() { return Promise.resolve(); } async close() {} }`,
-        './protocol.mjs': `export class Protocol { ready = Promise.resolve(); active = new Map();
-          async close() { await globalThis.codexRemoteHandoverTest.onClose(); } }`,
-        './sessions.mjs': `export class Sessions { async close() {} }`,
-        'node:child_process': `export const execFile = Object.assign(() => {}, { [Symbol.for('nodejs.util.promisify.custom')]: (...args) => globalThis.codexRemoteHandoverTest.onExec(...args) });
-          export const spawn = (...args) => globalThis.codexRemoteHandoverTest.onSpawn(...args);`,
-      };
-      return stubs[specifier] ? { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true } : nextResolve(specifier, context);
-    },
-  });
-  let serveDaemon;
-  let controlDaemon;
-  try { ({ serve: serveDaemon, control: controlDaemon } = await import(url)); }
-  finally { hooks.deregister(); }
+    const url = new URL(`../src/daemon.mjs?${encodeURIComponent(`${t.name}-${stage}`)}`, import.meta.url).href;
+    const hooks = registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (context.parentURL !== url) return nextResolve(specifier, context);
+        const stubs = {
+          './remote.mjs': `export const remotePaths = () => ({ state: ${JSON.stringify(p.state)} });
+            export class Remote { status = 'connected'; pending = new Map(); pendingBytes = 0;
+              async initialize() {} async enroll() {} run() { return Promise.resolve(); } async close() {} }`,
+          './protocol.mjs': `export class Protocol { ready = Promise.resolve(); active = new Map();
+            async close() { await globalThis.codexRemoteHandoverTest.onClose(); } }`,
+          './sessions.mjs': `export class Sessions { async close() {} }`,
+          'node:fs/promises': `export * from 'node:fs/promises'; import { open as realOpen } from 'node:fs/promises';
+            export const open = async (path, ...rest) => globalThis.codexRemoteHandoverTest.onOpen(path, await realOpen(path, ...rest));`,
+          'node:child_process': `export const execFile = Object.assign(() => {}, { [Symbol.for('nodejs.util.promisify.custom')]: (...args) => globalThis.codexRemoteHandoverTest.onExec(...args) });
+            export const spawn = (...args) => globalThis.codexRemoteHandoverTest.onSpawn(...args);`,
+        };
+        return stubs[specifier] ? { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true } : nextResolve(specifier, context);
+      },
+    });
+    let serveDaemon;
+    let controlDaemon;
+    try { ({ serve: serveDaemon, control: controlDaemon } = await import(url)); }
+    finally { hooks.deregister(); }
 
-  const serving = serveDaemon();
-  t.after(async () => {
-    resumeClose();
-    await controlDaemon('stop', p).catch(() => {});
-    await serving.catch(() => {});
-  });
-  for (let i = 0; i < 100; i++) {
-    try { await controlDaemon('status', p); break; }
-    catch { await new Promise(resolve => setTimeout(resolve, 10)); }
+    const serving = serveDaemon();
+    try {
+      for (let i = 0; i < 100; i++) {
+        try { await controlDaemon('status', p); break; }
+        catch { await new Promise(resolve => setTimeout(resolve, 10)); }
+      }
+      version = 'v2';
+      const retired = await controlDaemon('retire', p, { version: 'v2' });
+      assert.equal(retired.retiring, true);
+      await paused;
+      const sigterm = process.listeners('SIGTERM').find(fn => !sigtermBefore.has(fn));
+      assert.ok(sigterm, `serve registered a SIGTERM handler (${stage})`);
+      sigterm();
+      resume();
+      await serving;
+      assert.equal(spawned, 0, `SIGTERM during handover (${stage}) must prevent respawning`);
+      assert.deepEqual(process.listeners('SIGINT').filter(fn => !sigintBefore.has(fn)), []);
+      assert.deepEqual(process.listeners('SIGTERM').filter(fn => !sigtermBefore.has(fn)), []);
+    } finally {
+      resume();
+      await controlDaemon('stop', p).catch(() => {});
+      await serving.catch(() => {});
+      delete globalThis.codexRemoteHandoverTest;
+    }
   }
-  version = 'v2';
-  const retired = await controlDaemon('retire', p, { version: 'v2' });
-  assert.equal(retired.retiring, true);
-  await closing;
-  const sigterm = process.listeners('SIGTERM').find(fn => !sigtermBefore.has(fn));
-  assert.ok(sigterm, 'serve registered a SIGTERM handler');
-  sigterm();
-  resumeClose();
-  await serving;
-  assert.equal(spawned, 0, 'SIGTERM during handover must prevent respawning');
-  assert.deepEqual(process.listeners('SIGINT').filter(fn => !sigintBefore.has(fn)), []);
-  assert.deepEqual(process.listeners('SIGTERM').filter(fn => !sigtermBefore.has(fn)), []);
 });
