@@ -15,6 +15,11 @@ export const threadsHandlers = {
     await this.thread(params.threadId);
     return { goal: null };
   },
+  async 'thread/attachment/list'(params) {
+    if (typeof params.threadId !== 'string' || !params.threadId) throw invalid('threadId must be a non-empty string.');
+    await this.thread(params.threadId);
+    return { data: [], nextCursor: null };
+  },
   async 'threadSection/list'() { return { data: [], nextCursor: null }; },
   async 'thread/start'(params, emit) {
     const effort = executionSettings(params);

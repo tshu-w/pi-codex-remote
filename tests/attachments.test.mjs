@@ -80,6 +80,10 @@ test('a phone image upload reaches the Pi model, persists as image data and bad 
   const first = f.start();
   const phone = first.client;
   const { thread } = await phone.request('thread/start', { cwd: f.cwd, model });
+  assert.deepEqual(await phone.request('thread/attachment/list', { threadId: thread.id }), { data: [], nextCursor: null });
+  for (const threadId of [randomUUID(), { toString: null }]) {
+    assert.equal((await phone.raw('thread/attachment/list', { threadId })).error.code, -32602);
+  }
   const upload = async (name, bytes) => {
     const path = `/tmp/codex-remote-attachments/${thread.id}/${randomUUID()}/${name}.png`;
     await phone.request('fs/createDirectory', { path: join(path, '..'), recursive: true });

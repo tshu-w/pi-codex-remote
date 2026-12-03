@@ -54,6 +54,7 @@ export const methodStatus = {
   'thread/queue/reorder': ['implemented'],
   'thread/queue/start': ['implemented', 'Loaded Remote-owned threads only; resumes a paused queue. Uncertain dispatches are not retried: inspect history before deleting and resubmitting the entry'],
   'thread/goal/get': ['empty'],
+  'thread/attachment/list': ['empty'],
   'collaborationMode/list': ['empty'],
   'plugin/installed': ['empty'],
   'threadSection/list': ['empty'],

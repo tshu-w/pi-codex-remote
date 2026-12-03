@@ -1,6 +1,6 @@
 # Codex app-server methods
 
-Generated from the Codex 0.172.0 schema and `src/methods.mjs`. 52 implemented, 10 empty, 128 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
+Generated from the Codex 0.172.0 schema and `src/methods.mjs`. 52 implemented, 11 empty, 127 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
 Empty methods return no resources; unimplemented requests return -32601. Wildcards cover methods not already listed above them.
 
 ## Sessions and history
@@ -42,7 +42,8 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | `thread/backgroundTerminals/*`, `command/exec/resize`, `process/*` | unimplemented |  |
 | `fs/watch`, `fs/unwatch` | unimplemented |  |
 | `fs/*` | implemented | Private attachment cache, image previews, and read-only regular files in known thread workspaces; Optional visualization setup returns EACCES |
-| `thread/attachment/*`, `thread/attachmentOwner/list` | unimplemented |  |
+| `thread/attachment/list` | empty |  |
+| `thread/attachment/add`, `thread/attachment/remove`, `thread/attachmentOwner/list` | unimplemented |  |
 
 ## Models, configuration and extensions
 
