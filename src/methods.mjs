@@ -40,7 +40,7 @@ export const methodStatus = {
   'turn/start': ['implemented', 'additionalContext is ignored; include needed context in the message. Default collaborationMode maps model and effort; conflicts, plan mode, custom instructions and nonempty disabledPluginIds are unsupported'],
   'turn/steer': ['implemented'],
   'turn/interrupt': ['implemented'],
-  'fs/readFile': ['implemented', 'Private attachment cache and image previews only'],
+  'fs/readFile': ['implemented', 'Private attachment cache, image previews, and read-only regular files in known thread workspaces'],
   'fs/writeFile': ['implemented'],
   'fs/createDirectory': ['implemented', 'Optional visualization setup returns EACCES'],
   'fs/getMetadata': ['implemented'],

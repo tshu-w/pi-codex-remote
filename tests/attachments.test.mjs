@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFile, readdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { mkdir, readFile, readdir, stat, symlink, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { projectTurns } from '../src/history.mjs';
 import { ImagePreviews } from '../src/image-previews.mjs';
@@ -131,4 +133,83 @@ test('a phone image upload reaches the Pi model, persists as image data and bad 
   for (const denied of [privatePath, `${preview.path}/../../private.txt`, `${preview.path}.other`, preview.path.replace(thread.id, randomUUID()), preview.path.replace(/[^/]+$/, `${'0'.repeat(64)}.png`)]) {
     for (const method of ['fs/readFile', 'fs/getMetadata']) assert.ok((await restarted.client.raw(method, { path: denied })).error, `${method} rejects ${denied}`);
   }
+});
+
+test('fs/readFile and fs/getMetadata expose read-only regular files inside known thread workspaces only', async t => {
+  const f = await setup(t);
+  const { protocol, client } = f.start();
+  await client.request('thread/start', { cwd: f.cwd, model });
+
+  const file = join(f.cwd, 'notes.txt');
+  await writeFile(file, 'hello workspace\n');
+  assert.deepEqual(await client.request('fs/readFile', { path: file }), { dataBase64: Buffer.from('hello workspace\n').toString('base64') });
+  const meta = await client.request('fs/getMetadata', { path: file });
+  assert.equal(meta.isFile, true);
+  assert.equal(meta.isDirectory, false);
+  assert.equal(meta.isSymlink, false);
+
+  const inWorkspaceLink = join(f.cwd, 'notes-link.txt');
+  await symlink(file, inWorkspaceLink);
+  assert.equal((await client.request('fs/getMetadata', { path: inWorkspaceLink })).isSymlink, true);
+  assert.deepEqual(await client.request('fs/readFile', { path: inWorkspaceLink }), { dataBase64: Buffer.from('hello workspace\n').toString('base64') });
+
+  const outside = join(f.root, 'outside.txt');
+  await writeFile(outside, 'secret');
+  const escapingLink = join(f.cwd, 'escape.txt');
+  await symlink(outside, escapingLink);
+
+  const envFile = join(f.cwd, '.env');
+  const envrcFile = join(f.cwd, '.envrc');
+  const keyFile = join(f.cwd, 'cert.key');
+  const sshDir = join(f.cwd, '.ssh');
+  const sshKey = join(sshDir, 'id_ed25519');
+  const rsaBackup = join(f.cwd, 'id_rsa_backup');
+  const envLink = join(f.cwd, 'safe-looking.txt');
+  await mkdir(sshDir);
+  await writeFile(envFile, 'SECRET=1');
+  await writeFile(envrcFile, 'export SECRET=1');
+  await writeFile(keyFile, 'KEY');
+  await writeFile(sshKey, 'SSH');
+  await writeFile(rsaBackup, 'RSA');
+  await symlink(envFile, envLink);
+
+  const subdir = join(f.cwd, 'subdir');
+  await mkdir(subdir);
+  const fifo = join(f.cwd, 'pipe.fifo');
+  execFileSync('mkfifo', [fifo]);
+  const huge = join(f.cwd, 'huge.bin');
+  await writeFile(huge, Buffer.alloc(10 * 1024 * 1024 + 1));
+
+  // Missing file or missing nested directory inside workspace reports -32600.
+  assert.deepEqual((await client.raw('fs/readFile', { path: join(f.cwd, 'missing.txt') })).error, { code: -32600, message: 'File not found.' });
+  assert.deepEqual((await client.raw('fs/readFile', { path: join(f.cwd, 'no-such-dir', 'missing.txt') })).error, { code: -32600, message: 'File not found.' });
+
+  for (const denied of [outside, escapingLink, `${f.cwd}/../outside.txt`, envFile, envrcFile, keyFile, sshKey, rsaBackup, envLink, subdir, fifo]) {
+    for (const method of ['fs/readFile', 'fs/getMetadata']) {
+      const response = await Promise.race([
+        client.raw(method, { path: denied }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`${method} hung on ${denied}`)), 1000)),
+      ]);
+      assert.ok(response.error, `${method} rejects ${denied}`);
+    }
+  }
+  assert.match((await client.raw('fs/readFile', { path: huge })).error?.message, /10 MiB/);
+
+  // Home directory and its ancestors are never accepted as broad workspace roots
+  // (rejected as -32602 attachment path error, not -32600 File not found).
+  for (const broadRoot of [homedir(), dirname(homedir())]) {
+    const id = randomUUID();
+    protocol.catalog.set(id, { id, path: join(f.root, `${id}.jsonl`), cwd: broadRoot, created: new Date(), modified: new Date(), firstMessage: '', isSubAgent: false });
+    const denied = await client.raw('fs/readFile', { path: join(broadRoot, 'nonexistent-probe.txt') });
+    assert.equal(denied.error?.code, -32602);
+    assert.match(denied.error?.message, /Attachment paths/);
+    protocol.catalog.delete(id);
+  }
+
+  // Write/delete operations never mutate workspace files on disk.
+  await client.raw('fs/writeFile', { path: file, dataBase64: png.toString('base64') });
+  await client.raw('fs/remove', { path: file });
+  await client.raw('fs/createDirectory', { path: join(f.cwd, 'new-dir') });
+  assert.equal(await readFile(file, 'utf8'), 'hello workspace\n');
+  await assert.rejects(stat(join(f.cwd, 'new-dir')), { code: 'ENOENT' });
 });

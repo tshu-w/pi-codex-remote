@@ -41,7 +41,7 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | `thread/backgroundTerminals/list` | empty | Pi has no background terminal registry |
 | `thread/backgroundTerminals/*`, `command/exec/resize`, `process/*` | unimplemented |  |
 | `fs/watch`, `fs/unwatch` | unimplemented |  |
-| `fs/*` | implemented | Private attachment cache and image previews only; Optional visualization setup returns EACCES |
+| `fs/*` | implemented | Private attachment cache, image previews, and read-only regular files in known thread workspaces; Optional visualization setup returns EACCES |
 | `thread/attachment/*`, `thread/attachmentOwner/list` | unimplemented |  |
 
 ## Models, configuration and extensions

@@ -36,6 +36,17 @@ export class Attachments {
     if (!this.directories.size) { clearInterval(this.timer); this.timer = undefined; }
   }
 
+  owns(path, owner) {
+    if (typeof path !== 'string') return false;
+    this.prune();
+    const parent = this.directories.get(dirname(path));
+    if (parent?.owner === owner && parent.files.has(path)) return true;
+    const dir = this.directories.get(path);
+    if (dir?.owner === owner) return true;
+    for (const [key, value] of this.directories) if (value.owner === owner && key.startsWith(`${path}/`)) return true;
+    return false;
+  }
+
   directory(path, owner) {
     this.prune();
     const directory = this.directories.get(path);
