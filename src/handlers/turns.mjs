@@ -59,7 +59,7 @@ export const turnsHandlers = {
     });
     (active.shells ??= []).push(item);
     const running = this.runShell(active, item, timeoutMs, !joined);
-    active.inputs = active.inputs.then(() => running);
+    active.inputs = active.inputs.then(() => running).catch(() => {});
     if (!joined) void running.then(() => this.finish(active)).catch(error => {
       active.error = error.message;
       this.finishNotification(active);

@@ -412,6 +412,7 @@ export class Protocol {
     if (message.id == null) return;
     let releaseMutation;
     let barrier;
+    let responded = false;
     const threadId = message.params?.threadId;
     try {
       await this.ready;
@@ -431,11 +432,11 @@ export class Protocol {
       if (message.method === 'turn/start') await this.queueResume(threadId);
       this.onResponse(message, null, result);
       checkSchema({ id: message.id, result }, message.method);
-      emit({ id: message.id, result });
-      if (((message.method === 'thread/read' && message.params?.includeTurns) || (message.method === 'thread/resume' && !message.params?.excludeTurns)) && !this.notificationFilters.get(emit)?.has('deprecationNotice')) {
-        const notice = { method: 'deprecationNotice', params: { summary: 'Full-history reads of paginated threads are deprecated.', details: 'Use thread/turns/list and thread/items/list; resume with excludeTurns and initialTurnsPage.' } };
-        checkSchema(notice);
-        emit(notice);
+      responded = true;
+      try { emit({ id: message.id, result }); }
+      catch (deliveryError) { this.disconnect(emit); throw deliveryError; }
+      if ((message.method === 'thread/read' && message.params?.includeTurns) || (message.method === 'thread/resume' && !message.params?.excludeTurns)) {
+        this.emitDirect(emit, 'deprecationNotice', { summary: 'Full-history reads of paginated threads are deprecated.', details: 'Use thread/turns/list and thread/items/list; resume with excludeTurns and initialTurnsPage.' });
       }
       if (message.method === 'thread/settings/update') this.notifyThreadSettings(this.loaded.get(threadId));
       if (message.method === 'thread/revert') this.notify(threadId, 'thread/reverted', { threadId });
@@ -444,6 +445,7 @@ export class Protocol {
         this.notify(null, message.method === 'thread/archive' ? 'thread/archived' : 'thread/unarchived', { threadId });
       }
     } catch (error) {
+      if (responded) throw error;
       this.onResponse(message, error);
       try { emit({ id: message.id, error: { code: Number.isInteger(error.code) ? error.code : -32000, message: error.message } }); }
       catch (deliveryError) { this.disconnect(emit); throw deliveryError; }

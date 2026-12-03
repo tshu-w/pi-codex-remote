@@ -58,6 +58,7 @@ export const execHandlers = {
     const child = spawn('codex', ['sandbox', '-P', profile, '-C', cwd, '--', ...command], {
       cwd, env: environment(params.env), detached: true, stdio: [streamStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
+    child.stdin?.on('error', () => {});
     const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
     const entry = { child, kill, streamStdin };
     const key = processId ?? Symbol();
@@ -70,7 +71,7 @@ export const execHandlers = {
         if (size >= cap) return;
         const kept = chunk.subarray(0, cap - size);
         size += kept.length;
-        if (streamStdoutStderr) emit({ method: 'command/exec/outputDelta', params: { processId, stream, deltaBase64: kept.toString('base64'), capReached: size >= cap } });
+        if (streamStdoutStderr) this.emitDirect(emit, 'command/exec/outputDelta', { processId, stream, deltaBase64: kept.toString('base64'), capReached: size >= cap });
         else chunks.push(kept);
       });
       return () => Buffer.concat(chunks).toString('utf8');
@@ -97,7 +98,7 @@ export const execHandlers = {
     const entry = this.execProcesses.get(emit)?.get(processId);
     if (!entry) throw invalid(`command/exec ${JSON.stringify(processId)} is no longer running`);
     if (!entry.streamStdin) throw invalid('stdin streaming is not enabled for this command/exec');
-    if (entry.child.stdin.writableEnded) throw invalid('stdin is already closed');
+    if (entry.child.stdin.destroyed || entry.child.stdin.writableEnded) throw invalid('stdin is already closed');
     if (deltaBase64) await new Promise((done, fail) => entry.child.stdin.write(Buffer.from(deltaBase64, 'base64'), error => error ? fail(error) : done()));
     if (closeStdin) entry.child.stdin.end();
     return {};

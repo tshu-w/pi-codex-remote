@@ -85,3 +85,44 @@ test('executionSettings accepts vendored schema defaults and config namespaces c
   assert.throws(() => executionSettings({ developerInstructions: 'override' }), { code: -32602 });
   assert.equal(executionSettings({ developerInstructions: 'override' }, { ignoreDeveloperInstructions: true }), undefined);
 });
+
+test('Protocol.handle does not send a second error response if a post-response notification throws', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'remote-handle-dup-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const record = { id: 't-1', path: join(stateDir, 't-1.jsonl'), cwd: stateDir, created: new Date(1000), modified: new Date(1000), name: 'one', firstMessage: 'hi' };
+  const protocol = new Protocol({
+    stateDir, cwd: stateDir,
+    sessions: { open: async () => { throw new Error('unused'); }, close: async () => {} },
+    history: {
+      listSessions: async () => [record],
+      loadSession: async () => ({ header: { version: 3, id: 't-1' }, entries: [], leafId: null }),
+      readHistory: async () => ({ header: { version: 3, id: 't-1' }, entries: [] }),
+      projectTurns: () => [],
+      projectHistory: () => ({ turns: [] }),
+      watchSessions: () => null,
+    },
+  });
+  t.after(() => protocol.close());
+
+  const out = [];
+  const emit = message => {
+    out.push(message);
+    if (message.method === 'deprecationNotice') throw new Error('notice emit failed');
+  };
+  await protocol.handle({ id: 1, method: 'thread/read', params: { threadId: 't-1', includeTurns: true } }, emit);
+  const responses = out.filter(m => m.id === 1);
+  assert.equal(responses.length, 1);
+  assert.equal(responses[0].error, undefined);
+
+  const deliveryOut = [];
+  const failingEmit = message => {
+    deliveryOut.push(message);
+    throw new Error('result delivery failed');
+  };
+  await assert.rejects(
+    protocol.handle({ id: 2, method: 'thread/read', params: { threadId: 't-1', includeTurns: false } }, failingEmit),
+    /result delivery failed/,
+  );
+  assert.equal(deliveryOut.filter(m => m.id === 2).length, 1);
+  assert.equal(deliveryOut[0].error, undefined);
+});

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { Protocol } from '../src/protocol.mjs';
 import { model, setup } from './harness.mjs';
 
 test('command/exec runs the phone git checks inside the official Codex sandbox', { timeout: 60000 }, async t => {
@@ -96,4 +97,73 @@ test('search finds message text, and delete moves the session to Trash and remov
     assert.equal(listed.data.some(entry => entry.id === thread.id), false);
   }
   assert.deepEqual((await client.request('thread/search', { searchTerm: 'walrus' })).data, []);
+});
+
+test('command/exec handles closed stdin pipes, notification filters, and throwing emitters', { timeout: 60000 }, async t => {
+  const f = await setup(t);
+  const { protocol, client } = f.start();
+  const run = (command, extra = {}) => client.raw('command/exec', { command, cwd: f.cwd, ...extra });
+
+  // Writing more than the pipe buffer while the child exits triggers a real EPIPE without crashing on an unhandled stdin error.
+  const epipeProc = run(['sh', '-c', 'sleep 1 </dev/null & printf ready; sleep 0.05'], { processId: 'epipe', streamStdin: true, streamStdoutStderr: true });
+  await client.notification('command/exec/outputDelta', params => params.processId === 'epipe');
+  const writeRes = await client.raw('command/exec/write', { processId: 'epipe', deltaBase64: Buffer.alloc(128 * 1024, 'x').toString('base64') });
+  assert.match(writeRes.error?.message ?? '', /EPIPE/, 'first write fails with EPIPE');
+  const afterDestroyed = await client.raw('command/exec/write', { processId: 'epipe', deltaBase64: Buffer.from('y').toString('base64') });
+  assert.equal(afterDestroyed.error?.code, -32602);
+  await client.request('command/exec/terminate', { processId: 'epipe' });
+  await epipeProc;
+
+  // Streaming output respects notificationFilters.
+  const filteredOut = [];
+  const filteredEmit = message => filteredOut.push(message);
+  await protocol.handle({ id: 1, method: 'initialize', params: { clientInfo: { name: 'test', version: '1' }, capabilities: { optOutNotificationMethods: ['command/exec/outputDelta'] } } }, filteredEmit);
+  await protocol.handle({ id: 2, method: 'command/exec', params: { command: ['sh', '-c', 'printf hello'], cwd: f.cwd, processId: 'filtered', streamStdoutStderr: true } }, filteredEmit);
+  assert.equal(filteredOut.find(m => m.id === 2)?.result?.exitCode, 0);
+  assert.equal(filteredOut.filter(m => m.method === 'command/exec/outputDelta').length, 0);
+
+  // A throwing emitter during streaming output disconnects without crashing the process.
+  const brokenOut = [];
+  const brokenEmit = message => {
+    brokenOut.push(message);
+    if (message.method === 'command/exec/outputDelta') throw new Error('broken pipe');
+  };
+  await protocol.handle({ id: 3, method: 'command/exec', params: { command: ['sh', '-c', 'printf hi; sleep 5'], cwd: f.cwd, processId: 'broken', streamStdoutStderr: true } }, brokenEmit);
+  assert.equal(brokenOut.find(m => m.id === 3)?.error, undefined);
+  assert.equal(protocol.execProcesses.has(brokenEmit), false);
+});
+
+test('thread/shellCommand does not leave unhandled rejections when runShell fails', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'remote-shell-fail-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+
+  const rpc = {
+    id: 't-shell', cwd: stateDir, sessionFile: null,
+    state: { isStreaming: false, isCompacting: false, pendingMessageCount: 0 },
+    pending: new Map(), messageEndsAt: new WeakMap(),
+    refresh: async () => {},
+    request: async method => { if (method === 'get_entries') throw new Error('entries failed'); return {}; },
+    onEvent: () => () => {},
+    close: async () => {},
+  };
+  const protocol = new Protocol({
+    stateDir, cwd: stateDir,
+    sessions: { open: async () => rpc, close: async () => {}, persistedPaths: new Map() },
+    history: { listSessions: async () => [], watchSessions: () => null },
+  });
+  t.after(() => protocol.close());
+  await protocol.ready;
+  protocol.meta.owned = { 't-shell': true };
+  protocol.loaded.set('t-shell', rpc);
+
+  const out = [];
+  await protocol.handle({ id: 1, method: 'thread/shellCommand', params: { threadId: 't-shell', command: 'echo hi' } }, m => out.push(m));
+  assert.equal(out.find(m => m.id === 1)?.error, undefined);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(out.find(m => m.method === 'turn/completed')?.params?.turn?.status, 'failed');
+  assert.deepEqual(unhandled, []);
 });

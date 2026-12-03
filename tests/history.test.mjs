@@ -267,6 +267,42 @@ test('thread/search/stream snippet maps match offset in partial and final result
   assert.equal(res.result.data[0].snippet, expected);
 });
 
+test('thread/search/stream validates pagination before scanning and skips ENOENT files', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'remote-search-enoent-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  let reads = 0;
+  const sessions = [
+    { id: 't-gone', path: '/tmp/t-gone.jsonl', cwd: stateDir, created: new Date(1000), modified: new Date(1000), name: 'gone', firstMessage: 'needle' },
+    { id: 't-ok', path: '/tmp/t-ok.jsonl', cwd: stateDir, created: new Date(2000), modified: new Date(2000), name: 'ok', firstMessage: 'needle' },
+  ];
+  const protocol = new Protocol({
+    stateDir, cwd: stateDir,
+    sessions: { open: async () => { throw new Error('unused'); }, close: async () => {} },
+    history: {
+      listSessions: async () => sessions,
+      readSearchText: async path => {
+        reads++;
+        if (path.endsWith('t-gone.jsonl')) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        return 'found needle here';
+      },
+      watchSessions: () => null,
+    },
+  });
+  t.after(() => protocol.close());
+
+  const badCursorOut = [];
+  await protocol.handle({ id: 1, method: 'thread/search/stream', params: { searchTerm: 'needle', cursor: 'bad' } }, m => badCursorOut.push(m));
+  assert.equal(badCursorOut.find(m => m.id === 1)?.error?.code, -32602);
+  assert.equal(badCursorOut.filter(m => m.method === 'thread/search/partial').length, 0);
+  assert.equal(reads, 0, 'invalid cursor must reject before scanning files');
+
+  const enoentOut = [];
+  await protocol.handle({ id: 2, method: 'thread/search/stream', params: { searchTerm: 'needle' } }, m => enoentOut.push(m));
+  assert.equal(enoentOut.find(m => m.id === 2)?.error, undefined);
+  assert.deepEqual(enoentOut.find(m => m.id === 2)?.result?.data?.map(hit => hit.thread.id), ['t-ok']);
+  assert.deepEqual(enoentOut.filter(m => m.method === 'thread/search/partial').flatMap(m => m.params.data.map(hit => hit.thread.id)), ['t-ok']);
+});
+
 test('matches first-only fast path preserves Unicode and surrogate boundaries', () => {
   const cases = [
     ['hello Needle world', 'needle', [[6, 12]]],

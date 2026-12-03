@@ -250,6 +250,7 @@ export const threadsMethods = {
     if (stream && Buffer.byteLength(trimmed, 'utf8') > 65_536) throw invalid('searchTerm exceeds 65,536 UTF-8 bytes.');
     if (params.sortKey != null && !['created_at', 'updated_at', 'recency_at'].includes(params.sortKey)) throw invalid('sortKey must be created_at, updated_at, or recency_at.');
     if (params.sortDirection != null && !['asc', 'desc'].includes(params.sortDirection)) throw invalid('sortDirection must be asc or desc.');
+    offsetPage([], params);
     const partialCap = stream ? pageLimit(params.limit) : 0;
     const controller = new AbortController();
     const entry = { kind: stream ? 'stream' : 'search', controller };
@@ -277,7 +278,9 @@ export const threadsMethods = {
       for (const record of this.catalog.values()) {
         checkAborted();
         if (record.isSubAgent || !record.path || Boolean(this.meta.archives[record.id]) !== Boolean(params.archived)) continue;
-        const text = await this.history.readSearchText(record.path);
+        let text;
+        try { text = await this.history.readSearchText(record.path); }
+        catch (error) { if (error?.code === 'ENOENT') continue; throw error; }
         checkAborted();
         const [match] = matches(text, term, { first: true });
         if (!match) continue;
