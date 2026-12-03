@@ -173,8 +173,8 @@ export function noticeText({ customType, content, details }) {
 
 export function noticeItems(id, message, { cwd = '', agents = [] } = {}) {
   const { customType, details } = message;
+  const text = typeof message.content === 'string' ? message.content : toolOutput(message);
   if (customType === 'bash-result' && typeof details?.command === 'string') {
-    const text = typeof message.content === 'string' ? message.content : toolOutput(message);
     const output = /\nOutput:\n\n([\s\S]*)\n<\/bash-result>$/.exec(text)?.[1] ?? text;
     const code = details.status === 'completed' ? 0 : Number(/\n\nCommand exited with code (\d+)\n*$/.exec(output)?.[1]);
     return [{
@@ -185,9 +185,17 @@ export function noticeItems(id, message, { cwd = '', agents = [] } = {}) {
     }];
   }
   // As Codex keeps messages between Agents in the model's context only, one another Agent sent shows nothing.
-  const blocks = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content ?? [];
-  if (customType === 'pi-agents' && /^<agent-message [^>\n]*>\n[\s\S]*\n<\/agent-message>$/.test(blocks.filter(block => block.type === 'text').map(block => block.text).join('\n'))) return [];
+  if (customType === 'pi-agents' && /^<agent-message [^>\n]*>\n[\s\S]*\n<\/agent-message>$/.test(text)) return [];
   const results = customType === 'pi-agents' && Array.isArray(details?.results) ? details.results : [];
+  if (results.length && results.every(result => result && typeof result.id === 'string' && typeof result.body === 'string' && result.name === undefined) && /^<program-result [^>\n]*>\n/.test(text)) {
+    return results.map((result, index) => ({
+      type: 'commandExecution', id: index ? `${id}:${index}` : id, command: `program ${result.id}`, cwd, commandActions: [],
+      aggregatedOutput: result.notice ? [result.body, result.notice].filter(Boolean).join('\n\n') : result.body,
+      durationMs: Number.isFinite(result.seconds) ? Math.round(result.seconds * 1000) : null,
+      exitCode: result.status === 'completed' ? 0 : 1, processId: null, pluginId: null, scriptPath: null,
+      source: 'agent', status: result.status === 'completed' ? 'completed' : 'failed',
+    }));
+  }
   const resolved = results.map(result => agents.findLast(agent => typeof result.id === 'string' && agent.id.startsWith(result.id) && agent.name === result.name));
   if (!results.length || resolved.some(agent => !agent)) return [{ type: 'agentMessage', id, text: noticeText(message), phase: 'commentary', delivery: null, memoryCitation: null }];
   // As Codex shows an Agent's completion: its name and outcome, opening its thread, where the result is.

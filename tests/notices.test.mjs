@@ -20,6 +20,14 @@ const agentResult = (name, status, body) => `<agent-result name="${name}" id="0$
 const spawned = name => ({ type: 'custom', id: `s-${name}`, timestamp, customType: 'pi-agents-agent', data: { id: `0${name}-full`, name } });
 const results = (id, ...values) => notice(id, values.map(([name, status, body]) => agentResult(name, status, body)).join('\n\n'), 'pi-agents',
   { delivery: 'steer', results: values.map(([name, status, body]) => ({ name, id: `0${name}`, status, body })) });
+const programResults = (id, ...values) => notice(id,
+  values.map(([pid, status, body, extra = {}]) => {
+    const seconds = 'seconds' in extra ? extra.seconds : 1.5;
+    const wall = Number.isFinite(seconds) ? `Wall time ${seconds} seconds\n` : '';
+    return `<program-result id="${pid}" status="${status}">\nScript ${status === 'completed' ? 'completed' : 'failed'}\n${wall}Output:\n${body}\n</program-result>${extra.notice ? `\n\n${extra.notice}` : ''}`;
+  }).join('\n\n'),
+  'pi-agents',
+  { delivery: 'followUp', results: values.map(([pid, status, body, extra = {}]) => ({ id: pid, status, ...('seconds' in extra ? {} : { seconds: 1.5 }), body, ...extra })) });
 
 test('input steered into a running turn stays in that turn', () => {
   const turns = projectTurns(chain([
@@ -74,6 +82,7 @@ test('notices show as the steps they report, as a header and their body, or not 
     results('n4', ['c', 'completed', 'third']),
     notice('n5', '<agent-message name="a" id="0a" note="Reply with send">\nhi\n</agent-message>', 'pi-agents', { delivery: 'followUp', sender: { id: '0a', name: 'a' } }),
     notice('n7', '<agent-message name="a" id="0a">\nbye\n</agent-message>'),
+    programResults('n8', ['p1', 'completed', '{"ok":true}'], ['p2', 'failed', 'boom', { seconds: undefined, notice: '[truncated]' }]),
     notice('n6', [text('Ran `/program x`'), { type: 'image', mimeType: 'image/png', data: 'AA==' }], 'pi-agents-program'),
   ]), { cwd: '/work' });
   const items = turns[0].items.slice(2);
@@ -88,8 +97,14 @@ test('notices show as the steps they report, as a header and their body, or not 
     { type: 'subAgentActivity', id: 'n3', kind: 'completed', agentThreadId: '0a-full', agentPath: 'a', model: null, reasoningEffort: null },
     { type: 'subAgentActivity', id: 'n3:1', kind: 'interrupted', agentThreadId: '0b-full', agentPath: 'b', model: null, reasoningEffort: null },
   ]);
-  // Messages from other Agents, n5 and n7, show nothing.
-  assert.deepEqual(items.slice(4).map(item => [item.id, item.type, item.phase, item.text]), [
+  // Messages from other Agents, n5 and n7, show nothing; program-result shows as commandExecution cards.
+  assert.deepEqual(items.slice(5, 7), [
+    { type: 'commandExecution', id: 'n8', command: 'program p1', cwd: '/work', commandActions: [], aggregatedOutput: '{"ok":true}',
+      durationMs: 1500, exitCode: 0, processId: null, pluginId: null, scriptPath: null, source: 'agent', status: 'completed' },
+    { type: 'commandExecution', id: 'n8:1', command: 'program p2', cwd: '/work', commandActions: [], aggregatedOutput: 'boom\n\n[truncated]',
+      durationMs: null, exitCode: 1, processId: null, pluginId: null, scriptPath: null, source: 'agent', status: 'failed' },
+  ]);
+  assert.deepEqual([items[4], items[7]].map(item => [item.id, item.type, item.phase, item.text]), [
     ['n4', 'agentMessage', 'commentary', 'Agent result from **c** (0c): completed\n\nthird'],
     ['n6', 'agentMessage', 'commentary', 'Ran `/program x`'],
   ]);
