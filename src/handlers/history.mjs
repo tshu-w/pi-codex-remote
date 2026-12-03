@@ -13,11 +13,23 @@ function markdownText(markdown) {
   return render(marked.lexer(markdown.trim(), { gfm: false })).replace(/\s+/gu, ' ').trim();
 }
 
+function splitsSurrogatePair(text, index) {
+  if (index <= 0 || index >= text.length) return false;
+  const prev = text.charCodeAt(index - 1);
+  const next = text.charCodeAt(index);
+  return prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff;
+}
+
 export function matches(text, needle, { first = false } = {}) {
   const lower = text.toLowerCase();
   const initial = lower.indexOf(needle);
   if (initial < 0) return [];
   if (first) {
+    // Unicode toLowerCase() never shrinks UTF-16 length, so equal length implies 1:1 code-unit offsets.
+    if (lower.length === text.length && needle.length > 0) {
+      const end = initial + needle.length;
+      if (!splitsSurrogatePair(text, initial) && !splitsSurrogatePair(text, end)) return [[initial, end]];
+    }
     let original = 0;
     let mapped = 0;
     let start = -1;

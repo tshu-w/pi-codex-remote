@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { model, setup } from './harness.mjs';
 import { historyCursor, historyPage } from '../src/pages.mjs';
+import { matches } from '../src/handlers/history.mjs';
 import { Protocol } from '../src/protocol.mjs';
 
 test('filtered history pages preserve anchors and stop after finding the next page', () => {
@@ -264,4 +265,22 @@ test('thread/search/stream snippet maps match offset in partial and final result
   const expected = `${'İ'.repeat(59)} needle ${'x'.repeat(59)}`;
   assert.equal(partial.params.data[0].snippet, expected);
   assert.equal(res.result.data[0].snippet, expected);
+});
+
+test('matches first-only fast path preserves Unicode and surrogate boundaries', () => {
+  const cases = [
+    ['hello Needle world', 'needle', [[6, 12]]],
+    ['中文 😀 Needle 𐐀 ΟΣ ẞ', 'needle', [[6, 12]]],
+    ['😀 𐐀 tail', '𐐨', [[3, 5]]],
+    ['ΟΣ tail', 'ος', [[0, 2]]],
+    ['İ needle', 'needle', [[2, 8]]],
+    ['abc İ suffix', 'i', [[4, 5]]],
+    ['😀', '\ud83d', [[0, 2]]],
+    ['😀', '\ude00', [[0, 2]]],
+  ];
+  for (const [text, needle, expected] of cases) {
+    assert.deepEqual(matches(text, needle, { first: true }), expected);
+    assert.deepEqual(matches(text, needle, { first: true }), matches(text, needle).slice(0, 1));
+  }
+  assert.deepEqual(matches('no hit', 'needle', { first: true }), []);
 });
