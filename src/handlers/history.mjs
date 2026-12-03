@@ -13,9 +13,25 @@ function markdownText(markdown) {
   return render(marked.lexer(markdown.trim(), { gfm: false })).replace(/\s+/gu, ' ').trim();
 }
 
-function matches(text, needle) {
+export function matches(text, needle, { first = false } = {}) {
   const lower = text.toLowerCase();
-  if (!lower.includes(needle)) return [];
+  const initial = lower.indexOf(needle);
+  if (initial < 0) return [];
+  if (first) {
+    let original = 0;
+    let mapped = 0;
+    let start = -1;
+    const targetEnd = initial + needle.length - 1;
+    for (const character of text) {
+      const end = original + character.length;
+      const nextMapped = mapped + character.toLowerCase().length;
+      if (start < 0 && nextMapped > initial) start = original;
+      if (nextMapped > targetEnd) return [[start, end]];
+      original = end;
+      mapped = nextMapped;
+    }
+    return [];
+  }
   const spans = [];
   let original = 0;
   for (const character of text) {
@@ -24,7 +40,7 @@ function matches(text, needle) {
     original = end;
   }
   const ranges = [];
-  for (let index = lower.indexOf(needle); index >= 0; index = lower.indexOf(needle, index + needle.length)) {
+  for (let index = initial; index >= 0; index = lower.indexOf(needle, index + needle.length)) {
     ranges.push([spans[index][0], spans[index + needle.length - 1][1]]);
   }
   return ranges;

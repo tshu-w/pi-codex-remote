@@ -226,3 +226,42 @@ test('thread/search/stream emits per-connection partials and honors cross-kind i
   await plain;
   assert.equal(clientA.find(m => m.id === 7).error?.message, 'Search cancelled.');
 });
+
+async function setupUnicodeSearch(t, text = `${'İ'.repeat(100)} needle ${'x'.repeat(200)}`) {
+  const stateDir = await mkdtemp(join(tmpdir(), 'remote-search-unicode-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const protocol = new Protocol({
+    stateDir, cwd: stateDir,
+    sessions: { open: async () => { throw new Error('unused'); }, close: async () => {} },
+    history: {
+      listSessions: async () => [{ id: 't-u', path: '/tmp/t-u.jsonl', cwd: stateDir, created: new Date(1000), modified: new Date(1000), name: 'unicode', firstMessage: 'hi' }],
+      readSearchText: async () => text,
+      watchSessions: () => null,
+    },
+  });
+  t.after(() => protocol.close());
+  return protocol;
+}
+
+test('thread/search snippet maps match offset after case-expanding characters', async t => {
+  const protocol = await setupUnicodeSearch(t, `${'İ'.repeat(100)} 😀 needle ${'😀'.repeat(80)}`);
+  const out = [];
+  await protocol.handle({ id: 1, method: 'thread/search', params: { searchTerm: 'needle' } }, m => out.push(m));
+  const res = out.find(m => m.id === 1);
+  assert.equal(res.error, undefined);
+  assert.equal(res.result.data.length, 1);
+  assert.equal(res.result.data[0].snippet, `${'İ'.repeat(57)} 😀 needle ${'😀'.repeat(59)}`);
+  assert.equal(res.result.data[0].snippet.isWellFormed(), true);
+});
+
+test('thread/search/stream snippet maps match offset in partial and final results', async t => {
+  const protocol = await setupUnicodeSearch(t, `${'İ'.repeat(100)} needle ${'x'.repeat(200)}`);
+  const out = [];
+  await protocol.handle({ id: 2, method: 'thread/search/stream', params: { searchTerm: 'needle' } }, m => out.push(m));
+  const partial = out.find(m => m.method === 'thread/search/partial');
+  const res = out.find(m => m.id === 2);
+  assert.equal(res.error, undefined);
+  const expected = `${'İ'.repeat(59)} needle ${'x'.repeat(59)}`;
+  assert.equal(partial.params.data[0].snippet, expected);
+  assert.equal(res.result.data[0].snippet, expected);
+});

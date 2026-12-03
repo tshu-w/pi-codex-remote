@@ -5,6 +5,7 @@ import { historyPath, sessionSettings } from '../history.mjs';
 import { revertCommand, revertEntryType } from '../revert-command.mjs';
 import { modelKey, invalid, supportedEfforts, applyEffort, workspaceSettings, executionSettings, providerSettings, modelIdentity } from '../codex.mjs';
 import { offsetPage, historyCursor, historyPage, pageLimit, turnView } from '../pages.mjs';
+import { matches } from './history.mjs';
 
 // The latest turns the app's scan of a parent reads; an Agent spawned before them still opens by its ID.
 const ASC_SCAN_WINDOW = 300;
@@ -278,9 +279,12 @@ export const threadsMethods = {
         if (record.isSubAgent || !record.path || Boolean(this.meta.archives[record.id]) !== Boolean(params.archived)) continue;
         const text = await this.history.readSearchText(record.path);
         checkAborted();
-        const index = text.toLowerCase().indexOf(term);
-        if (index < 0) continue;
-        const snippet = text.slice(Math.max(0, index - 60), index + term.length + 60).replace(/\s+/g, ' ').trim();
+        const [match] = matches(text, term, { first: true });
+        if (!match) continue;
+        const [start, end] = match;
+        const before = [...text.slice(Math.max(0, start - 120), start)].slice(-60).join('');
+        const after = [...text.slice(end, end + 120)].slice(0, 60).join('');
+        const snippet = (before + text.slice(start, end) + after).replace(/\s+/g, ' ').trim();
         hits.push({ record, snippet });
         if (stream && emit && requestId != null && emittedPartials < partialCap) {
           const thread = await this.thread(record.id);
