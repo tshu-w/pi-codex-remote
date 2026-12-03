@@ -48,10 +48,16 @@ export function historyPage(values, params, getId, context, filter = () => true)
   }
   return { data, nextCursor: hasMore ? historyCursor(getId(data.at(-1)), false, context) : null, backwardsCursor: data.length ? historyCursor(getId(data[0]), true, context) : null };
 }
+export function summaryAnswers(items) {
+  const answers = items.filter(item => item.type === 'agentMessage' && item.phase === 'final_answer');
+  if (answers.length) return answers;
+  const lastMessage = items.findLast(item => item.type === 'agentMessage');
+  return lastMessage ? [lastMessage] : [];
+}
+
 export function turnView(turn, itemsView = 'summary') {
   if (!['notLoaded', 'summary', 'full'].includes(itemsView)) throw invalid('Invalid itemsView.');
   const firstUser = turn.items.find(item => item.type === 'userMessage');
-  const lastMessage = turn.items.findLast(item => item.type === 'agentMessage');
-  const summary = [...new Map([firstUser, lastMessage].filter(Boolean).map(item => [item.id, item])).values()];
+  const summary = [...new Map([firstUser, ...summaryAnswers(turn.items)].filter(Boolean).map(item => [item.id, item])).values()];
   return { ...turn, itemsView, items: itemsView === 'full' ? turn.items : itemsView === 'summary' ? summary : [] };
 }

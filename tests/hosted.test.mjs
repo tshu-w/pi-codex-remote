@@ -119,6 +119,30 @@ test('a terminal turn shows hook compaction live once and matches its history', 
   assert.deepEqual(history.items.map(item => item.id), live.map(item => item.id));
 });
 
+test('a turn summary keeps both final answers separated by an Agent message', async t => {
+  const { rpc, client, id } = await setup(t);
+  const table = '| File | Action |\n| --- | --- |\n| tickler.org | Review |';
+  const followUp = 'Review it next week.';
+  const answer = (entryId, ...content) => rpc.message(entryId, { role: 'assistant', content, stopReason: 'stop', timestamp: Date.now() });
+  rpc.emit({ type: 'agent_start' });
+  rpc.message('u1', { role: 'user', content: 'What should I review?', timestamp: Date.now() });
+  await client.notification('turn/started');
+  await tick();
+  answer('a1', { type: 'text', text: table });
+  const notice = { customType: 'pi-agents', content: '<agent-message name="worker">\nReminder sent\n</agent-message>', display: true, timestamp: Date.now() };
+  rpc.emit({ type: 'message_end', message: { role: 'custom', ...notice } });
+  rpc.entries.push({ type: 'custom_message', id: 'n1', parentId: 'a1', timestamp: new Date().toISOString(), ...notice });
+  answer('a2', { type: 'text', text: 'One more detail' },
+    { type: 'text', text: followUp, textSignature: JSON.stringify({ v: 1, id: 'signed', phase: 'final_answer' }) });
+  rpc.emit({ type: 'agent_settled' });
+  const { params: { turn: live } } = await client.notification('turn/completed');
+  const [history] = (await client.request('thread/turns/list', { threadId: id })).data;
+  const answers = turn => turn.items.filter(item => item.type === 'agentMessage').map(({ phase, text }) => [phase, text]);
+  assert.equal(history.id, live.id);
+  assert.deepEqual(answers(live), [['final_answer', table], ['final_answer', followUp]]);
+  assert.deepEqual(answers(history), answers(live));
+});
+
 test('GPT and Claude public thinking appears as reasoning summaries live, on completion and in history', async t => {
   for (const [provider, api] of [['openai', 'openai-responses'], ['openai-codex', 'openai-codex-responses'], ['cli', 'anthropic-messages']]) {
     const { rpc, client, id } = await setup(t);

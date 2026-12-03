@@ -3,7 +3,7 @@ import { readFileSync, realpathSync, watch } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { noticeItems, toolItem, updateToolItem } from './items.mjs';
-import { agentItem, textPhase } from './codex.mjs';
+import { agentItem, completedTextPhase } from './codex.mjs';
 
 function boundedCache(maxEntries, maxBytes) {
   const entries = new Map();
@@ -291,13 +291,8 @@ export function projectHistory(entries, options = {}) {
   let turn;
   const tools = new Map();
   const inputs = resume ? previous.inputs : new Map();
-  let unphased = [];
   let ended = false;
   let notices = false;
-  const settle = () => {
-    unphased.forEach(({ item, toolUse }, index) => { item.phase = toolUse || index < unphased.length - 1 ? 'commentary' : 'final_answer'; });
-    unphased = [];
-  };
   for (let index = start; index < branch.length; index++) {
     const entry = branch[index];
     const message = entry.type === 'message' ? entry.message : undefined;
@@ -312,7 +307,6 @@ export function projectHistory(entries, options = {}) {
     const mappedTurn = (role === 'user' || notice) && entryMappings[entry.id]?.turnId;
     const otherTurn = mappedTurn && mappedTurn !== (entryMappings[turn?.id]?.turnId ?? turn?.id);
     if ((role === 'user' && (ended || notices)) || (notice && ended) || otherTurn || shellTurn || !turn || separateCompaction) {
-      settle();
       ended = role !== 'user' && !notice;
       notices = notice;
       if (turn?.items.length) turns.push(turn);
@@ -326,13 +320,10 @@ export function projectHistory(entries, options = {}) {
     if (role === 'user') {
       turn.items.push({ type: 'userMessage', id: entry.id, clientId: clientIds[entry.id] ?? message.clientId ?? null, content: userContent(message.content, imageMapper) });
     } else if (role === 'assistant') {
-      for (const [index, block] of (message.content || []).entries()) {
+      const lastText = (message.content ?? []).findLastIndex(block => block.type === 'text');
+      for (const [index, block] of (message.content ?? []).entries()) {
         const id = `${entry.id}:${index}`;
-        if (block.type === 'text') {
-          const item = agentItem(id, block.text, textPhase(block));
-          if (!item.phase) unphased.push({ item, toolUse: message.stopReason === 'toolUse' });
-          turn.items.push(item);
-        }
+        if (block.type === 'text') turn.items.push(agentItem(id, block.text, completedTextPhase(message, index, lastText)));
         else if (block.type === 'thinking') turn.items.push({ type: 'reasoning', id, content: [], summary: [block.thinking] });
         else if (block.type === 'toolCall') {
           const item = toolItem(block.id, block.name, block.arguments, { cwd, namespace: block.namespace, senderThreadId });
@@ -370,7 +361,6 @@ export function projectHistory(entries, options = {}) {
     turn.completedAt = Math.floor(Date.parse(entry.timestamp) / 1000);
     turn.durationMs = (turn.completedAt - turn.startedAt) * 1000;
   }
-  settle();
   const frozen = turns.length;
   if (turn?.items.length) turns.push(turn);
   return { turns, branch, start, frozen, inputs, agents: agents.length };

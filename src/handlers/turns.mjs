@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { commandOutputDelta, noticeItems, toolItem, updateToolItem } from '../items.mjs';
-import { seconds, invalid, invalidRequest, applyEffort, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase } from '../codex.mjs';
-import { turnView } from '../pages.mjs';
+import { seconds, invalid, invalidRequest, applyEffort, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase } from '../codex.mjs';
+import { summaryAnswers, turnView } from '../pages.mjs';
 import { runningAgents, sessionAgents } from '../history.mjs';
 
 export const turnsHandlers = {
@@ -502,7 +502,7 @@ export const turnsMethods = {
         }
         if (content.type === 'text') {
           item.text = content.text;
-          item.phase = textPhase(content) ?? (message.stopReason === 'toolUse' || index < lastText ? 'commentary' : 'final_answer');
+          item.phase = completedTextPhase(message, index, lastText);
         }
         else item.summary[0] = content.thinking;
         this.completeItem(active, item);
@@ -589,8 +589,8 @@ export const turnsMethods = {
     const record = this.catalog.get(active.rpc.id);
     if (record) record.modified = new Date();
     if (this.active.get(active.rpc.id) === active) this.active.delete(active.rpc.id);
-    const lastMessage = active.turn.items.findLast(item => item.type === 'agentMessage');
-    const turn = { ...active.turn, items: lastMessage ? [lastMessage] : [], itemsView: lastMessage ? 'summary' : 'notLoaded' };
+    const items = summaryAnswers(active.turn.items);
+    const turn = { ...active.turn, items, itemsView: items.length ? 'summary' : 'notLoaded' };
     if (active.turn.status === 'failed' && active.modelError) {
       this.notify(active.rpc.id, 'error', { threadId: active.rpc.id, turnId: active.turn.id, willRetry: false, error: active.turn.error });
     }

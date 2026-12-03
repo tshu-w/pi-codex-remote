@@ -80,4 +80,7 @@ export function textPhase(block) {
     return null;
   }
 }
+export function completedTextPhase(message, index, lastText) {
+  return textPhase(message.content[index]) ?? (message.stopReason === 'toolUse' || index < lastText ? 'commentary' : 'final_answer');
+}
 export const agentItem = (id, text = '', phase = null) => ({ type: 'agentMessage', id, text, phase, delivery: null, memoryCitation: null });
