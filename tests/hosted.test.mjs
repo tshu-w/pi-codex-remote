@@ -455,3 +455,123 @@ test('a model error emits an error notification before failing the turn, while a
   assert.equal(done.params.turn.error, null);
   assert.equal(client.records.some(record => record.method === 'error' && record.params.turnId === aborted.id), false);
 });
+
+test('turn/steer reports native Codex -32600 race errors when idle, finishing, interrupted or mismatched', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  const steer = expectedTurnId => client.raw('turn/steer', { threadId: id, expectedTurnId, input: [{ type: 'text', text: 'follow-up' }] });
+
+  assert.equal((await client.raw('turn/steer', { threadId: id, input: [{ type: 'text', text: 'follow-up' }] })).error?.code, -32602);
+  assert.deepEqual((await steer('')).error, { code: -32600, message: 'expectedTurnId must not be empty' });
+  assert.deepEqual((await steer('idle-turn')).error, { code: -32600, message: 'no active turn to steer' });
+
+  rpc.emit({ type: 'agent_start' });
+  const { params: { turn } } = await client.notification('turn/started');
+  assert.deepEqual((await steer('wrong-turn')).error, { code: -32600, message: `expected active turn id \`wrong-turn\` but found \`${turn.id}\`` });
+
+  // Pause finish() in rpc.refresh() to exercise the active.finishing window.
+  let enteredRefresh;
+  let releaseRefresh;
+  const refreshing = new Promise(resolve => { enteredRefresh = resolve; });
+  const holdRefresh = new Promise(resolve => { releaseRefresh = resolve; });
+  const originalRefresh = rpc.refresh.bind(rpc);
+  rpc.refresh = async () => { enteredRefresh(); await holdRefresh; return originalRefresh(); };
+  try {
+    rpc.emit({ type: 'agent_settled' });
+    await refreshing;
+    assert.deepEqual((await steer(turn.id)).error, { code: -32600, message: 'no active turn to steer' });
+  } finally {
+    releaseRefresh();
+    rpc.refresh = originalRefresh;
+  }
+  await client.notification('turn/completed', params => params.turn.id === turn.id);
+
+  // Interrupted turn reports no active turn to steer.
+  rpc.emit({ type: 'agent_start' });
+  const { params: { turn: interrupted } } = await client.notification('turn/started', params => params.turn.id !== turn.id);
+  await client.request('turn/interrupt', { threadId: id, turnId: interrupted.id });
+  assert.deepEqual((await steer(interrupted.id)).error, { code: -32600, message: 'no active turn to steer' });
+  rpc.emit({ type: 'agent_settled' });
+  await client.notification('turn/completed', params => params.turn.id === interrupted.id);
+
+  // Queued steer rejects without calling RPC if the turn finishes before it runs.
+  rpc.emit({ type: 'agent_start' });
+  const { params: { turn: second } } = await client.notification('turn/started', params => params.turn.id !== turn.id && params.turn.id !== interrupted.id);
+  let enteredSteer;
+  let releaseSteer;
+  let steerCalls = 0;
+  const steering = new Promise(resolve => { enteredSteer = resolve; });
+  const holdSteer = new Promise(resolve => { releaseSteer = resolve; });
+  const originalRequest = rpc.request.bind(rpc);
+  rpc.request = async (method, payload) => {
+    if (method === 'steer') {
+      steerCalls++;
+      if (steerCalls === 1) {
+        enteredSteer();
+        await holdSteer;
+      }
+      return { disposition: 'queued' };
+    }
+    return originalRequest(method, payload);
+  };
+  let firstPending;
+  let queuedPending;
+  try {
+    firstPending = steer(second.id);
+    await steering;
+    const active = protocol.active.get(id);
+    const beforeQueue = active.inputs;
+    queuedPending = steer(second.id);
+    await waitFor(() => active.inputs !== beforeQueue);
+    rpc.emit({ type: 'process_exit' });
+    await client.notification('turn/completed', params => params.turn.id === second.id);
+  } finally {
+    releaseSteer();
+    rpc.request = originalRequest;
+  }
+  await firstPending;
+  assert.deepEqual((await queuedPending).error, { code: -32600, message: 'no active turn to steer' });
+  assert.equal(steerCalls, 1);
+
+  // Speculative reconcileTurn() after a failed steer must not reject a queued steer while Pi is still streaming.
+  rpc.emit({ type: 'agent_start' });
+  const { params: { turn: third } } = await client.notification('turn/started', params => ![turn.id, interrupted.id, second.id].includes(params.turn.id));
+  let enteredThird;
+  let releaseThird;
+  let thirdSteerCalls = 0;
+  const thirdSteering = new Promise(resolve => { enteredThird = resolve; });
+  const holdThird = new Promise(resolve => { releaseThird = resolve; });
+  rpc.request = async (method, payload) => {
+    if (method === 'steer') {
+      thirdSteerCalls++;
+      if (thirdSteerCalls === 1) {
+        enteredThird();
+        await holdThird;
+        rpc.emit({ type: 'request_failed' });
+        throw new Error('transient steer failure');
+      }
+      return { disposition: 'queued' };
+    }
+    return originalRequest(method, payload);
+  };
+  let failedSteer;
+  let survivorSteer;
+  try {
+    failedSteer = steer(third.id);
+    await thirdSteering;
+    const active = protocol.active.get(id);
+    const beforeQueue = active.inputs;
+    survivorSteer = steer(third.id);
+    await waitFor(() => active.inputs !== beforeQueue);
+  } finally {
+    releaseThird();
+  }
+  try {
+    assert.ok((await failedSteer).error);
+    assert.deepEqual((await survivorSteer).result, { turnId: third.id });
+    assert.equal(thirdSteerCalls, 2);
+  } finally {
+    rpc.request = originalRequest;
+  }
+  rpc.emit({ type: 'agent_settled' });
+  await client.notification('turn/completed', params => params.turn.id === third.id);
+});

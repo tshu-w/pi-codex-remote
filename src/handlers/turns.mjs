@@ -4,18 +4,23 @@ import { seconds, invalid, applyEffort, workspaceSettings, executionSettings, pr
 import { turnView } from '../pages.mjs';
 import { runningAgents, sessionAgents } from '../history.mjs';
 
+const invalidRequest = message => Object.assign(new Error(message), { code: -32600 });
+
 export const turnsHandlers = {
   async 'turn/start'(params, emit) { return { turn: await this.startTurn(params, emit) }; },
   async 'turn/steer'(params, emit) {
+    if (typeof params.expectedTurnId !== 'string') throw invalid('expectedTurnId must be a string.');
+    if (!params.expectedTurnId) throw invalidRequest('expectedTurnId must not be empty');
     const active = this.active.get(params.threadId);
-    if (!active || active.kind || active.interrupted || active.finishing || active.turn.id !== params.expectedTurnId) throw invalid('The requested turn is not active or is being interrupted.');
+    if (!active || active.kind || active.interrupted || active.finishing) throw invalidRequest('no active turn to steer');
+    if (active.turn.id !== params.expectedTurnId) throw invalidRequest(`expected active turn id \`${params.expectedTurnId}\` but found \`${active.turn.id}\``);
     this.subscribe(params.threadId, emit);
     const prompt = inputPrompt(params.input, this.attachments, emit);
     if (prompt.images?.length && !active.rpc.state.model?.input?.includes('image')) throw invalid('The selected Pi model does not support image input.');
     const user = { clientId: params.clientUserMessageId ?? null };
     const steering = active.inputs.then(async () => {
       if (!await active.acceptance) throw invalid('The initial prompt was not accepted.');
-      if (active.interrupted) throw invalid('The turn is being interrupted.');
+      if (active.interrupted || active.finished) throw invalidRequest('no active turn to steer');
       active.users.push(user);
       try {
         const response = await active.rpc.request('steer', prompt);
