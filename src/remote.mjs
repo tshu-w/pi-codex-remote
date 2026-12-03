@@ -135,23 +135,28 @@ export class Remote {
     return { claimed: claimed === true };
   }
 
-  setStatus(status, error) {
+  setStatus(status, error, category) {
     this.status = status;
-    this.error = error;
-    this.onStatus({ status, error });
+    this.error = error?.message;
+    const code = error?.cause?.code ?? error?.code;
+    const safeCode = ['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH',
+      'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'CERT_HAS_EXPIRED', 'ERR_TLS_CERT_ALTNAME_INVALID', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'].includes(code) ? code : undefined;
+    this.onStatus({ status, category, code: safeCode });
   }
 
   async run() {
     let retry = 1000;
     while (!this.stopController.signal.aborted) {
+      let category = 'enrollment';
       try {
         this.setStatus('connecting');
         const enrollment = await this.enroll();
+        category = 'websocket';
         await this.connect(enrollment);
         retry = 1000;
       } catch (error) {
         if (this.stopController.signal.aborted) break;
-        this.setStatus('disconnected', error.message);
+        this.setStatus('disconnected', error, category);
       }
       try { await delay(retry, undefined, { signal: this.stopController.signal }); } catch { break; }
       retry = Math.min(retry * 2, 30000);
@@ -171,25 +176,32 @@ export class Remote {
     await new Promise((resolve, reject) => {
       let open = false;
       let heartbeat;
-      let deadline = setTimeout(() => { socket.terminate(); reject(new Error('Codex Remote connection timed out')); }, 30000);
+      let closeCategory = 'websocket';
+      const heartbeatTimeout = () => { closeCategory = 'heartbeat-timeout'; socket.terminate(); };
+      let deadline = setTimeout(() => {
+        closeCategory = 'connect-timeout';
+        socket.terminate();
+        reject(new Error('Codex Remote connection timed out'));
+      }, 30000);
       socket.on('open', () => {
         open = true;
         clearTimeout(deadline);
         this.setStatus('connected');
         for (const frames of this.pending.values()) for (const frame of frames) this.sendFrame(frame);
         heartbeat = setInterval(() => socket.ping(), 20000);
-        deadline = setTimeout(() => socket.terminate(), 60000);
+        deadline = setTimeout(heartbeatTimeout, 60000);
       });
-      socket.on('pong', () => { clearTimeout(deadline); deadline = setTimeout(() => socket.terminate(), 60000); });
+      socket.on('pong', () => { clearTimeout(deadline); deadline = setTimeout(heartbeatTimeout, 60000); });
       socket.on('message', bytes => {
-        const task = Promise.resolve().then(() => this.receive(JSON.parse(bytes.toString()))).catch(error => { this.setStatus('disconnected', error.message); socket.close(); });
+        const task = Promise.resolve().then(() => this.receive(JSON.parse(bytes.toString()))).catch(error => { this.setStatus('disconnected', error, 'receive'); socket.close(); });
         this.tasks.add(task);
         task.finally(() => this.tasks.delete(task));
       });
       socket.on('error', reject);
-      socket.on('close', () => {
+      socket.on('close', closeCode => {
         clearInterval(heartbeat); clearTimeout(deadline);
         if (this.socket === socket) this.socket = undefined;
+        this.onStatus({ status: 'socket closed', category: this.closing ? 'shutdown' : closeCategory, closeCode });
         open ? resolve() : reject(new Error('Codex Remote closed before connecting'));
       });
     });
@@ -268,7 +280,7 @@ export class Remote {
     this.setPending(`${key}\0${seq}`, frames);
     return this.persist().then(() => {
       for (const frame of frames) this.sendFrame(frame);
-    }).catch(error => { this.setStatus('disconnected', error.message); this.socket?.close(); });
+    }).catch(error => { this.setStatus('disconnected', error, 'delivery'); this.socket?.close(); });
   }
 
   async receive(envelope) {
@@ -353,7 +365,7 @@ export class Remote {
         try { return this.emit(clientId, streamId, message); }
         catch (error) {
           this.runtimeReceived.get(key)?.clear();
-          this.setStatus('disconnected', error.message);
+          this.setStatus('disconnected', error, 'send');
           this.socket?.close();
         }
       };

@@ -207,12 +207,14 @@ test('outbound backlog enforces encoded byte cap and releases capacity on ACK an
 
 test('cached chunk sizes follow partial and duplicate ACKs and reconnect replay', async t => {
   const replayed = [];
+  const statuses = [];
   const instance = remote(t, {
+    onStatus: event => statuses.push(event),
     socketFactory() {
       const socket = Object.assign(new EventEmitter(), {
         readyState: 1, send(text) { replayed.push(JSON.parse(text)); }, ping() {}, terminate() {},
       });
-      queueMicrotask(() => { socket.emit('open'); queueMicrotask(() => socket.emit('close')); });
+      queueMicrotask(() => { socket.emit('open'); queueMicrotask(() => socket.emit('close', 1006, Buffer.from('not for logging'))); });
       return socket;
     },
   });
@@ -231,6 +233,7 @@ test('cached chunk sizes follow partial and duplicate ACKs and reconnect replay'
   assert.equal(backlogBytes(instance), total - acknowledged);
   await instance.connect({ remote_control_token: 'test', server_id: 'test' });
   assert.deepEqual(replayed, frames.slice(1));
+  assert.deepEqual(statuses.at(-1), { status: 'socket closed', category: 'websocket', closeCode: 1006 });
   assert.equal(backlogBytes(instance), total - acknowledged);
   await instance.receive({ type: 'ack', client_id: 'client', stream_id: 'stream', seq_id: 1 });
   assert.equal(instance.pending.size, 0);

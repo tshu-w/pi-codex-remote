@@ -192,7 +192,8 @@ export async function serve({ auto = false } = {}) {
   const releaseLock = await acquireLock(p.state);
   const code = await codeVersion();
   const hosted = hasPiAgents();
-  console.error(`${new Date().toISOString()} sessions ${hosted ? 'pi-agents hosts' : 'pi'}`);
+  const log = message => console.error(`${new Date().toISOString()} daemon pid:${process.pid} version:${code} ${message}`);
+  log(`sessions ${hosted ? 'pi-agents hosts' : 'pi'}`);
   const sessions = new Sessions({ hosted: hosted ? { command: 'pi-agents' } : undefined });
   const protocol = new Protocol({ sessions, cwd: process.env.HOME, stateDir: p.state, onResponse: (request, error, result) => {
     const validation = [-32601, -32602].includes(error?.code) ? ` ${error.message}` : '';
@@ -208,7 +209,7 @@ export async function serve({ auto = false } = {}) {
     try { return await protocol.handle(message, emit); }
     finally { requests--; }
   }, disconnect: emit => protocol.disconnect(emit),
-  onStatus: ({ status, error }) => console.error(`${new Date().toISOString()} remote ${status}${error ? ' error' : ''}`),
+  onStatus: ({ status, category, code, closeCode }) => log(`remote ${status}${category ? ` category:${category}` : ''}${code ? ` code:${code}` : ''}${Number.isInteger(closeCode) ? ` ws:${closeCode}` : ''}`),
   });
   let server;
   let running;
@@ -227,7 +228,11 @@ export async function serve({ auto = false } = {}) {
   try {
     await remote.initialize();
     await protocol.ready;
-    await remote.enroll();
+    try { await remote.enroll(); }
+    catch (error) {
+      remote.setStatus('disconnected', error, 'enrollment');
+      throw new Error('Codex Remote enrollment failed');
+    }
     try { await unlink(p.socket); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     server = createServer(socket => {
       socket.on('error', () => {});
@@ -274,9 +279,10 @@ export async function serve({ auto = false } = {}) {
       loads,
       handover: () => {
         handingOver = true;
+        log('handover started');
         void stop().catch(error => { console.error(error.message); process.exitCode = 1; });
       },
-      log: message => console.error(`${new Date().toISOString()} ${message}`),
+      log,
     });
     onSignal = () => {
       stopRequested = true;
@@ -294,7 +300,15 @@ export async function serve({ auto = false } = {}) {
     releaseLock();
   }
   try {
-    if (handingOver && !stopRequested && existsSync(p.enabled)) await start({ auto: true, shouldStart: () => !stopRequested }).catch(error => { console.error(`${new Date().toISOString()} ${error.message}`); process.exitCode = 1; });
+    if (handingOver) {
+      try {
+        const successor = !stopRequested && existsSync(p.enabled) && await start({ auto: true, shouldStart: () => !stopRequested });
+        log(successor ? `handover completed successor:${successor.pid}` : 'handover cancelled');
+      } catch {
+        log('handover failed');
+        process.exitCode = 1;
+      }
+    }
   } finally {
     if (onSignal) {
       process.off('SIGTERM', onSignal);
