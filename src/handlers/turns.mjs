@@ -1,10 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { commandOutputDelta, noticeItems, toolItem, updateToolItem } from '../items.mjs';
-import { seconds, invalid, applyEffort, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase } from '../codex.mjs';
+import { seconds, invalid, invalidRequest, applyEffort, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase } from '../codex.mjs';
 import { turnView } from '../pages.mjs';
 import { runningAgents, sessionAgents } from '../history.mjs';
-
-const invalidRequest = message => Object.assign(new Error(message), { code: -32600 });
 
 export const turnsHandlers = {
   async 'turn/start'(params, emit) { return { turn: await this.startTurn(params, emit) }; },
@@ -12,8 +10,13 @@ export const turnsHandlers = {
     if (typeof params.expectedTurnId !== 'string') throw invalid('expectedTurnId must be a string.');
     if (!params.expectedTurnId) throw invalidRequest('expectedTurnId must not be empty');
     const active = this.active.get(params.threadId);
-    if (!active || active.kind || active.interrupted || active.finishing) throw invalidRequest('no active turn to steer');
+    if (!active || active.interrupted || active.finishing) throw invalidRequest('no active turn to steer');
     if (active.turn.id !== params.expectedTurnId) throw invalidRequest(`expected active turn id \`${params.expectedTurnId}\` but found \`${active.turn.id}\``);
+    if (active.kind === 'compaction') {
+      const message = 'cannot steer a compact turn';
+      throw invalidRequest(message, { misalignment: null, message, codexErrorInfo: { activeTurnNotSteerable: { turnKind: 'compact' } }, additionalDetails: null });
+    }
+    if (active.kind) throw invalidRequest('no active turn to steer');
     this.subscribe(params.threadId, emit);
     const prompt = inputPrompt(params.input, this.attachments, emit);
     if (prompt.images?.length && !active.rpc.state.model?.input?.includes('image')) throw invalid('The selected Pi model does not support image input.');
@@ -72,8 +75,18 @@ export const turnsHandlers = {
     return {};
   },
   async 'turn/interrupt'(params) {
+    if (typeof params.turnId !== 'string') throw invalid('turnId must be a string.');
     const active = this.active.get(params.threadId);
-    if (!active || active.turn.id !== params.turnId) throw invalid('The requested turn is not active.');
+    if (!params.turnId) {
+      if (!active) {
+        if (!this.loaded.has(params.threadId)) throw invalidRequest('no active turn to interrupt');
+        await this.queuePause(params.threadId);
+        return {};
+      }
+    } else {
+      if (!active) throw invalidRequest('no active turn to interrupt');
+      if (active.turn.id !== params.turnId) throw invalidRequest(`expected active turn id ${params.turnId} but found ${active.turn.id}`);
+    }
     await this.queuePause(params.threadId);
     active.interrupted = true;
     active.stopping ||= (async () => {

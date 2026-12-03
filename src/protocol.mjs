@@ -447,7 +447,7 @@ export class Protocol {
     } catch (error) {
       if (responded) throw error;
       this.onResponse(message, error);
-      try { emit({ id: message.id, error: { code: Number.isInteger(error.code) ? error.code : -32000, message: error.message } }); }
+      try { emit({ id: message.id, error: { code: Number.isInteger(error.code) ? error.code : -32000, message: error.message, ...(error.data !== undefined ? { data: error.data } : {}) } }); }
       catch (deliveryError) { this.disconnect(emit); throw deliveryError; }
     } finally {
       try {

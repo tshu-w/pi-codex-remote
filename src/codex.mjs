@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 export const seconds = value => Math.floor(new Date(value).getTime() / 1000);
 export const modelKey = model => model ? `${encodeURIComponent(model.provider)}/${encodeURIComponent(model.id)}` : null;
 export const invalid = message => Object.assign(new Error(message), { code: -32602 });
+export const invalidRequest = (message, data) => Object.assign(new Error(message), { code: -32600, ...(data !== undefined ? { data } : {}) });
 export const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 export const supportedEfforts = model => model?.reasoning ? thinkingLevels.filter(level => model.thinkingLevelMap?.[level] !== null && (!['xhigh', 'max'].includes(level) || model.thinkingLevelMap?.[level] !== undefined)) : ['off'];
 export async function applyEffort(rpc, effort) {

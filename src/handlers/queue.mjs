@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { invalid, inputPrompt } from '../codex.mjs';
+import { invalid, invalidRequest, inputPrompt } from '../codex.mjs';
 
 const emptyQueue = () => ({ items: [], paused: false });
 const uncertain = () => invalid('This queued message may already have been sent. Check the thread before deleting or resending it.');
+const draining = () => invalidRequest('Server is draining; retry after reconnecting', { reason: 'serverShuttingDown' });
 
 function durableInput(input) {
   if (!Array.isArray(input) || input.some(part => !['text', 'image'].includes(part?.type))) {
@@ -150,10 +151,11 @@ export const queueMethods = {
     const queue = await this.requireQueue(threadId, emit);
     if (queue.intent) throw uncertain();
     if (!this.meta.owned?.[threadId]) throw invalid('Send a task to take over the thread before starting a queued submission.');
+    if (this.queueClosing) throw draining();
     const rpc = await this.rpc(threadId);
-    if (this.queueClosing) throw invalid('Codex Remote is shutting down.');
+    if (this.queueClosing) throw draining();
     await rpc.refresh();
-    if (this.queueClosing) throw invalid('Codex Remote is shutting down.');
+    if (this.queueClosing) throw draining();
     if (this.active.has(threadId) || rpc.state.isStreaming || rpc.state.isCompacting || rpc.state.pendingMessageCount) throw invalid('Thread already has an active or pending turn.');
     const item = queue.items.find(value => queuedSubmissionId == null || value.id === queuedSubmissionId);
     if (!item) throw invalid(queuedSubmissionId == null ? 'Queue is empty.' : `Queued submission not found: ${queuedSubmissionId}`);
@@ -161,8 +163,11 @@ export const queueMethods = {
     if (prompt.images?.length && !rpc.state.model?.input?.includes('image')) throw invalid('The selected Pi model does not support image input.');
     const intent = { queuedSubmissionId: item.id, turnId: randomUUID() };
     await this.saveQueue(threadId, { ...queue, paused: false, intent });
+    if (this.queueClosing) {
+      await this.saveQueue(threadId, queue);
+      throw draining();
+    }
     try {
-      if (this.queueClosing) throw invalid('Codex Remote is shutting down.');
       const turn = await this.startTurn({ threadId, input: item.input, clientUserMessageId: item.clientUserMessageId }, emit, { turnId: intent.turnId });
       await this.saveQueue(threadId, { items: queue.items.filter(value => value.id !== item.id), paused: false });
       this.queueChanged(threadId);

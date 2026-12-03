@@ -575,3 +575,61 @@ test('turn/steer reports native Codex -32600 race errors when idle, finishing, i
   rpc.emit({ type: 'agent_settled' });
   await client.notification('turn/completed', params => params.turn.id === third.id);
 });
+
+test('interrupt, compact steer, and draining errors match native Codex contracts', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  const steer = expectedTurnId => client.raw('turn/steer', { threadId: id, expectedTurnId, input: [{ type: 'text', text: 'follow-up' }] });
+
+  assert.deepEqual((await client.raw('turn/interrupt', { threadId: id, turnId: 'idle-turn' })).error, {
+    code: -32600, message: 'no active turn to interrupt',
+  });
+  assert.deepEqual(await client.request('turn/interrupt', { threadId: id, turnId: '' }), {});
+
+  rpc.emit({ type: 'compaction_start' });
+  const { params: { turn: compact } } = await client.notification('turn/started');
+  assert.deepEqual((await client.raw('turn/interrupt', { threadId: id, turnId: 'wrong-turn' })).error, {
+    code: -32600, message: `expected active turn id wrong-turn but found ${compact.id}`,
+  });
+  assert.deepEqual((await steer('wrong-turn')).error, {
+    code: -32600, message: `expected active turn id \`wrong-turn\` but found \`${compact.id}\``,
+  });
+  assert.deepEqual((await steer(compact.id)).error, {
+    code: -32600,
+    message: 'cannot steer a compact turn',
+    data: {
+      misalignment: null,
+      message: 'cannot steer a compact turn',
+      codexErrorInfo: { activeTurnNotSteerable: { turnKind: 'compact' } },
+      additionalDetails: null,
+    },
+  });
+  rpc.emit({ type: 'compaction_end', aborted: true });
+  await client.notification('turn/completed', params => params.turn.id === compact.id);
+
+  await client.request('thread/queue/add', { threadId: id, clientUserMessageId: 'q1', input: [{ type: 'text', text: 'later' }] });
+  const originalSave = protocol.saveQueue.bind(protocol);
+  let startCalls = 0;
+  const originalStart = protocol.startTurn.bind(protocol);
+  protocol.startTurn = async (...args) => { startCalls++; return originalStart(...args); };
+  let tripped = false;
+  protocol.saveQueue = async (threadId, queue) => {
+    await originalSave(threadId, queue);
+    if (!tripped && queue.intent) {
+      tripped = true;
+      protocol.queueClosing = true;
+    }
+  };
+  try {
+    assert.deepEqual((await client.raw('thread/queue/start', { threadId: id })).error, {
+      code: -32600,
+      message: 'Server is draining; retry after reconnecting',
+      data: { reason: 'serverShuttingDown' },
+    });
+  } finally {
+    protocol.saveQueue = originalSave;
+    protocol.startTurn = originalStart;
+  }
+  assert.equal(startCalls, 0);
+  assert.equal(protocol.meta.queues[id].intent, undefined);
+  assert.equal(protocol.meta.queues[id].items.length, 1);
+});
