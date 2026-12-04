@@ -139,10 +139,7 @@ export class Remote {
   setStatus(status, error, category) {
     this.status = status;
     this.error = error?.message;
-    const code = error?.cause?.code ?? error?.code;
-    const safeCode = ['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH',
-      'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'CERT_HAS_EXPIRED', 'ERR_TLS_CERT_ALTNAME_INVALID', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'].includes(code) ? code : undefined;
-    this.onStatus({ status, category, code: safeCode });
+    this.onStatus({ status, category, code: error?.cause?.code ?? error?.code });
   }
 
   async run() {

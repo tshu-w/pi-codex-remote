@@ -55,7 +55,6 @@ export class Protocol {
     this.runningAgents = new Map();
     this.entryReads = new WeakMap();
     this.projections = new Map();
-    this.reuseProjection = history.loadSession === loadSession && history.projectHistory === projectHistory;
     this.metaRevision = 0;
     this.ready = this.loadMetadata();
     this.saving = Promise.resolve();
@@ -305,7 +304,7 @@ export class Protocol {
       }
     }
     // Avoid keeping off-branch entries alive after the history snapshot is evicted.
-    const source = sameEntries ? current.entries : this.reuseProjection ? new WeakRef(entries) : undefined;
+    const source = sameEntries ? current.entries : new WeakRef(entries);
     this.projections.delete(threadId);
     this.projections.set(threadId, { projection, entries: source, leafId, metaRevision: this.metaRevision, activeId: active?.turn.id, merged });
     if (this.projections.size > 16) this.projections.delete(this.projections.keys().next().value);
