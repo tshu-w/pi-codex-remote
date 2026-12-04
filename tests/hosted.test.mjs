@@ -434,6 +434,23 @@ test('a turn whose host stopped without events still finishes', async t => {
   assert.equal((await client.notification('turn/completed', params => params.turn.id === turn.id)).params.turn.id, turn.id);
 });
 
+test('a turn whose host stopped while compacting still finishes', async t => {
+  const { rpc, client } = await setup(t, { releaseDelayMs: 50 });
+  rpc.emit({ type: 'agent_start' });
+  const { params: { turn } } = await client.notification('turn/started');
+  rpc.state.isCompacting = true;
+  rpc.emit({ type: 'compaction_start', reason: 'manual' });
+  await client.notification('item/started', params => params.item.type === 'contextCompaction');
+  rpc.state.isStreaming = false;
+  // While Pi compacts, the turn waits for it through idle reconciliations.
+  const checks = rpc.requests.filter(type => type === 'get_state').length;
+  await waitFor(() => rpc.requests.filter(type => type === 'get_state').length >= checks + 3, 'idle reconciliations');
+  assert.ok(!client.records.some(record => record.method === 'turn/completed'));
+  // pi-agents reopened the session: Pi is idle, and the compaction never ends.
+  rpc.state.isCompacting = false;
+  assert.equal((await client.notification('turn/completed', params => params.turn.id === turn.id)).params.turn.id, turn.id);
+});
+
 test('a model error emits an error notification before failing the turn, while aborted stays silent', async t => {
   const { rpc, client, id } = await setup(t);
   const seenTurns = new Set();

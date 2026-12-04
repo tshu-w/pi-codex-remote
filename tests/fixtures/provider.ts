@@ -14,6 +14,13 @@ export default function (pi) {
     customType: 'bash-result', display: true, details: { pgid: 1, command, status: 'completed', seconds: 1.5 },
     content: `<bash-result pgid="1" status="completed">\nCommand: ${command}\nWall time 1.5 seconds\nOutput:\n\nok\n\n</bash-result>`,
   }, { triggerTurn: true }) });
+  // Like pi-control's bridge command, a visible result appended without a run.
+  pi.registerCommand('fixture-note', { description: 'Append a visible note', handler: async text => pi.sendMessage({ customType: 'fixture-note', display: true, content: text }) });
+  // Like pi-agents, an Agent's result appended without a run.
+  pi.registerCommand('fixture-agent-note', { description: 'Append an Agent result', handler: async name => pi.sendMessage({
+    customType: 'pi-agents', display: true, content: `<agent-result name="${name}" id="0${name}" status="completed">\ndone\n</agent-result>`,
+    details: { delivery: 'steer', results: [{ name, id: `0${name}`, status: 'completed', body: 'done' }] },
+  }) });
   // Children outlive this Pi process, which Remote releases after each turn.
   const childrenFile = process.env.FIXTURE_CALLS + '.children.json';
   const children = new Map(existsSync(childrenFile) ? JSON.parse(readFileSync(childrenFile, 'utf8')) : []);

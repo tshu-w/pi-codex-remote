@@ -279,10 +279,10 @@ export const turnsMethods = {
     return active;
   },
 
-  startExternalTurn(rpc) {
+  startExternalTurn(rpc, ended = 0) {
     const active = this.startOperationTurn(rpc);
     Object.assign(active, { external: true, messageIndex: -1 });
-    const started = rpc.messageEnds;
+    const started = rpc.messageEnds - ended;
     active.inputs = this.rpcEntries(rpc).then(snapshot => {
       this.rememberAgents(rpc, snapshot.entries);
       const written = rpc.messageEndsAt.get(snapshot) - started;
@@ -374,7 +374,7 @@ export const turnsMethods = {
   },
 
   event(rpc, event) {
-    const active = this.active.get(rpc.id);
+    let active = this.active.get(rpc.id);
     if (event.type === 'thinking_level_changed') {
       void this.refreshThreadSettings(rpc.id).catch(error => process.emitWarning(error));
       return;
@@ -410,6 +410,8 @@ export const turnsMethods = {
       operation.compactionItem = this.startItem(operation, { type: 'contextCompaction', id: randomUUID() });
       return;
     }
+    // An idle Pi appends a visible notice without a run, e.g. an extension command's result after the turn settled.
+    if (event.type === 'message_end' && !active && event.message.role === 'custom' && event.message.display && noticeItems('', event.message).length) active = this.startExternalTurn(rpc, 1);
     if (!active) return;
     if (event.type === 'entry_appended' && event.entry.type === 'compaction') {
       const { entry } = event;
@@ -439,7 +441,7 @@ export const turnsMethods = {
           this.notify(rpc.id, 'error', { threadId: rpc.id, turnId: active.turn.id, willRetry: Boolean(event.willRetry), error: { message: event.errorMessage, codexErrorInfo: null, additionalDetails: null } });
         }
       }
-      if (active.kind === 'compaction') void this.finish(active).catch(error => {
+      if (active.kind === 'compaction' || active.finishAfterCompaction) void this.finish(active).catch(error => {
         active.error = error.message;
         this.finishNotification(active);
       });
@@ -470,6 +472,10 @@ export const turnsMethods = {
       };
       if (noticeItems('', event.message, { agents: rpc.agents })[0]?.type !== 'agentMessage' || !event.message.details?.results?.length) show();
       else active.inputs = active.inputs.then(() => this.rpcEntries(rpc)).then(({ entries }) => this.rememberAgents(rpc, entries), () => {}).then(show);
+      if (active.external && !rpc.state.isStreaming) void this.finish(active).catch(error => {
+        active.error = error.message;
+        this.finishNotification(active);
+      });
     } else if (event.type === 'message_update') {
       const update = event.assistantMessageEvent;
       const thinking = update.type.startsWith('thinking_');
@@ -565,15 +571,24 @@ export const turnsMethods = {
     if (active.finishing) return active.finishing;
     active.finishing = (async () => {
       await active.acceptance;
-      await active.inputs;
-      await active.stopping?.catch(() => {});
-      await active.rpc.refresh();
+      // Messages, their deliveries, or a run or compaction that arrive while entries are recorded still belong to this turn.
+      // A compaction whose host stopped ends without events, and the reopened Pi reports none.
+      const busy = () => active.rpc.state.isStreaming || (active.compactionItem && active.rpc.state.isCompacting);
+      let inputs, ends;
+      do {
+        inputs = active.inputs;
+        await inputs;
+        await active.stopping?.catch(() => {});
+        await active.rpc.refresh();
+        while (active.priorEntries && !busy() && ends !== active.rpc.messageEnds) {
+          ends = active.rpc.messageEnds;
+          const { entries } = await this.rpcEntries(active.rpc);
+          this.recordUsers(active, entries);
+          await this.saveMetadata();
+        }
+      } while (!busy() && inputs !== active.inputs);
       if (active.rpc.state.isStreaming) return;
-      if (active.priorEntries) {
-        const { entries } = await this.rpcEntries(active.rpc);
-        this.recordUsers(active, entries);
-        await this.saveMetadata();
-      }
+      if (busy()) { active.finishAfterCompaction = true; return; }
       this.finishNotification(active);
     })().finally(() => { active.finishing = undefined; });
     return active.finishing;

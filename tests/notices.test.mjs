@@ -139,3 +139,170 @@ test('a notice that starts a turn in an idle Pi is shown live and matches its hi
   assert.ok(shown, JSON.stringify(history.map(value => value.id)));
   assert.deepEqual(shown.items.map(item => item.id), live.map(item => item.id));
 });
+
+test('a notice an idle Pi appends without a run is shown live in its own turn', { timeout: 60000 }, async t => {
+  const f = await setup(t);
+  const { protocol, client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  const rpc = protocol.loaded.get(thread.id);
+  const note = async (text, index) => {
+    await rpc.request('prompt', { message: `/fixture-note ${text}` });
+    const { params: { turn } } = await waitFor(() => client.records.filter(record => record.method === 'turn/started')[index], 'notice turn started');
+    const completed = await client.notification('turn/completed', params => params.turn.id === turn.id);
+    assert.equal(completed.params.turn.status, 'completed');
+    return { id: turn.id, items: client.records.filter(record => record.method === 'item/completed' && record.params.turnId === turn.id).map(record => record.params.item) };
+  };
+  const first = await note('Navigation cancelled', 0);
+  const second = await note('Tree navigation failed', 1);
+  assert.deepEqual([...first.items, ...second.items].map(item => [item.type, item.phase, item.text]), [
+    ['agentMessage', 'commentary', 'Navigation cancelled'], ['agentMessage', 'commentary', 'Tree navigation failed'],
+  ]);
+  assert.equal(client.records.filter(record => record.method === 'item/completed').length, 2);
+  assert.equal(client.records.filter(record => record.method === 'turn/completed').length, 2);
+  const history = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full', sortDirection: 'asc' })).data;
+  const view = turn => [turn.id, turn.items.map(item => item.id)];
+  assert.deepEqual(history.map(view), [first, second].map(view));
+});
+
+test('input that arrives while a notice turn records its entries is shown once with stable IDs', { timeout: 60000 }, async t => {
+  const f = await setup(t);
+  const { protocol, client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  const rpc = protocol.loaded.get(thread.id);
+  const save = protocol.saveMetadata;
+  t.after(() => { protocol.saveMetadata = save; });
+  // Runs `overlap` once the notice turn has found Pi idle and is saving its entry mappings.
+  const note = async overlap => {
+    let overlapped;
+    protocol.saveMetadata = function (...args) {
+      if (overlapped || !this.active.get(thread.id)?.finishing) return save.apply(this, args);
+      overlapped = overlap();
+      return overlapped.then(() => save.apply(this, args));
+    };
+    const started = client.records.filter(record => record.method === 'turn/started').length;
+    await rpc.request('prompt', { message: '/fixture-note Navigation cancelled' });
+    const { params: { turn } } = await waitFor(() => client.records.filter(record => record.method === 'turn/started')[started], 'notice turn started');
+    await waitFor(() => overlapped !== undefined, 'overlap started');
+    await overlapped;
+    return turn.id;
+  };
+  const check = async (turnId, expected) => {
+    const completed = await client.notification('turn/completed', params => params.turn.id === turnId);
+    assert.equal(completed.params.turn.status, 'completed');
+    const live = client.records.filter(record => record.method === 'item/completed' && record.params.turnId === turnId).map(record => record.params.item);
+    assert.deepEqual(live.map(item => item.text ?? item.content[0].text), expected);
+    const history = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full', sortDirection: 'asc' })).data;
+    assert.deepEqual(history.find(turn => turn.id === turnId)?.items.map(item => item.id), live.map(item => item.id));
+  };
+
+  // A second notice is recorded with the turn it was shown in.
+  const notices = await note(async () => {
+    await rpc.request('prompt', { message: '/fixture-note Tree navigation failed' });
+    await client.notification('item/completed', params => params.item.text === 'Tree navigation failed');
+  });
+  await check(notices, ['Navigation cancelled', 'Tree navigation failed']);
+
+  // A notice that starts before a turn completes and ends after it is shown once, in the next turn.
+  const receive = rpc.receive;
+  let gate;
+  rpc.receive = function (record) {
+    if (!gate && record.type === 'message_end' && record.message?.content === 'Late notice') gate = [];
+    if (gate) gate.push(record);
+    else receive.call(this, record);
+  };
+  let sent;
+  const before = await note(async () => {
+    sent = rpc.request('prompt', { message: '/fixture-note Late notice' });
+    await waitFor(() => gate, 'notice end held');
+  });
+  await client.notification('turn/completed', params => params.turn.id === before);
+  const started = client.records.filter(record => record.method === 'turn/started').length;
+  const records = gate;
+  rpc.receive = receive;
+  for (const record of records) rpc.receive(record);
+  await sent;
+  const { params: { turn: late } } = await waitFor(() => client.records.filter(record => record.method === 'turn/started')[started], 'late notice turn started');
+  await check(before, ['Navigation cancelled']);
+  await check(late.id, ['Late notice']);
+  assert.equal(client.records.filter(record => record.method === 'item/completed' && record.params.item.text === 'Late notice').length, 1);
+
+  // A run keeps the turn open until it settles.
+  const held = await note(async () => {
+    await rpc.request('prompt', { message: 'hold' });
+    await client.notification('item/agentMessage/delta', params => params.delta === 'held');
+  });
+  await rpc.refresh();
+  assert.ok(!client.records.some(record => record.method === 'turn/completed' && record.params.turn.id === held));
+  await rpc.request('prompt', { message: '/fixture-release' });
+  await check(held, ['Navigation cancelled', 'hold', 'held:released']);
+});
+
+test('an Agent result delivered while a notice turn records its entries is shown before the turn completes', { timeout: 60000 }, async t => {
+  const f = await setup(t);
+  const { protocol, client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  const rpc = protocol.loaded.get(thread.id);
+  const { saveMetadata: save, rpcEntries: entries } = protocol;
+  t.after(() => Object.assign(protocol, { saveMetadata: save, rpcEntries: entries }));
+  // A second result arrives while the turn saves its entry mappings; its delivery, the read after Remote refreshes its Agents, waits until the turn has saved them again.
+  let overlapped, gate, release, reads = 0;
+  protocol.rpcEntries = function (...args) {
+    if (!overlapped || ++reads !== 2) return entries.apply(this, args);
+    gate = new Promise(resolve => { release = resolve; });
+    return gate.then(() => entries.apply(this, args));
+  };
+  protocol.saveMetadata = function (...args) {
+    if (!this.active.get(thread.id)?.finishing) return save.apply(this, args);
+    if (overlapped) return save.apply(this, args).then(value => { setImmediate(release); return value; });
+    overlapped = (async () => {
+      await rpc.request('prompt', { message: '/fixture-agent-note second' });
+      await waitFor(() => gate !== undefined, 'second delivery held');
+    })();
+    return overlapped.then(() => save.apply(this, args));
+  };
+  await rpc.request('prompt', { message: '/fixture-agent-note first' });
+  const { params: { turn } } = await waitFor(() => client.records.find(record => record.method === 'turn/started'), 'notice turn started');
+  const completed = await client.notification('turn/completed', params => params.turn.id === turn.id);
+  assert.equal(completed.params.turn.status, 'completed');
+  const shown = client.records.slice(0, client.records.indexOf(completed)).filter(record => record.method === 'item/completed' && record.params.turnId === turn.id).map(record => record.params.item);
+  assert.deepEqual(shown.map(item => item.text), ['Agent result from **first** (0first): completed\n\ndone', 'Agent result from **second** (0second): completed\n\ndone']);
+  const history = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full', sortDirection: 'asc' })).data;
+  assert.deepEqual(history.find(value => value.id === turn.id)?.items.map(item => item.id), shown.map(item => item.id));
+});
+
+test('a compaction that starts while a notice turn records its entries completes before the turn', { timeout: 60000 }, async t => {
+  const f = await setup(t);
+  const { protocol, client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  await client.turn(thread.id, 'first');
+  const rpc = await protocol.rpc(thread.id);
+  const { saveMetadata: save } = protocol, { receive } = rpc;
+  t.after(() => { protocol.saveMetadata = save; rpc.receive = receive; });
+  // Pi compacts while the turn saves its entry mappings, and its end is held until the turn has settled.
+  let held, compacted;
+  rpc.receive = function (record) {
+    if (!held && record.type === 'compaction_end') held = [];
+    if (held) held.push(record);
+    else receive.call(this, record);
+  };
+  protocol.saveMetadata = function (...args) {
+    if (compacted || !this.active.get(thread.id)?.finishing) return save.apply(this, args);
+    compacted = rpc.request('compact');
+    return waitFor(() => held !== undefined, 'compaction end held').then(() => save.apply(this, args));
+  };
+  const started = client.records.filter(record => record.method === 'turn/started').length;
+  await rpc.request('prompt', { message: '/fixture-note Navigation cancelled' });
+  const { params: { turn } } = await waitFor(() => client.records.filter(record => record.method === 'turn/started')[started], 'notice turn started');
+  await waitFor(() => held !== undefined, 'compaction end held');
+  await protocol.active.get(thread.id)?.finishing;
+  assert.ok(!client.records.some(record => record.method === 'turn/completed' && record.params.turn.id === turn.id));
+  rpc.receive = receive;
+  for (const record of held) rpc.receive(record);
+  await compacted;
+  const completed = await client.notification('turn/completed', params => params.turn.id === turn.id);
+  assert.equal(completed.params.turn.status, 'completed');
+  const shown = client.records.slice(0, client.records.indexOf(completed)).filter(record => record.method === 'item/completed' && record.params.turnId === turn.id).map(record => record.params.item);
+  assert.deepEqual(shown.map(item => item.type), ['agentMessage', 'contextCompaction']);
+  const history = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full', sortDirection: 'asc' })).data;
+  assert.deepEqual(history.find(value => value.id === turn.id)?.items.map(item => item.id), shown.map(item => item.id));
+});
