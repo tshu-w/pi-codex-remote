@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { listSessions, loadSession, projectHistory, readHistory, readSearchText } from '../src/history.mjs';
+import { Protocol } from '../src/protocol.mjs';
 
 const header = { type: 'session', id: 'session', cwd: '/project', timestamp: '2026-01-01T00:00:00Z' };
 const message = (text, id = 'user', parentId = null) => ({ type: 'message', id, parentId, message: { role: 'user', content: text } });
@@ -128,6 +129,34 @@ test('a grown session is read from where it ended, and a rewritten one in full, 
   const rewritten = await loadSession(file);
   assert.equal(f.reads(), reads + 1);
   assert.equal(projectHistory(rewritten.entries, { previous: extended }).turns[0].items[0].content[0].text, 'first, rewritten');
+});
+
+test('warm RPC projections are reused until the leaf or entry mappings change', async t => {
+  const { root } = await fixture(t);
+  const protocol = new Protocol({ stateDir: root, sessions: { close: async () => {} } });
+  t.after(() => protocol.close());
+  await protocol.ready;
+  protocol.meta.owned = { session: true };
+  const entries = [message('first'), message('other branch', 'other')];
+  let leafId = 'user';
+  protocol.loaded.set('session', {
+    id: 'session', cwd: header.cwd, messageEndsAt: new WeakMap(),
+    request: async (_method, { since } = {}) => ({ entries: since ? [] : entries, leafId }),
+  });
+  const project = t.mock.method(protocol.history, 'projectHistory');
+
+  assert.equal((await protocol.turns('session'))[0].id, 'user');
+  assert.equal((await protocol.turns('session'))[0].id, 'user');
+  assert.equal(project.mock.callCount(), 1);
+
+  leafId = 'other';
+  assert.equal((await protocol.turns('session'))[0].id, 'other');
+  protocol.meta.entries.other = { itemId: 'mapped', turnId: 'mapped-turn' };
+  await protocol.saveMetadata();
+  const [mapped] = await protocol.turns('session');
+  assert.equal(mapped.id, 'mapped-turn');
+  assert.equal(mapped.items[0].id, 'mapped');
+  assert.equal(project.mock.callCount(), 3);
 });
 
 test('sessions follow the global sessionDir setting when the environment sets none', async t => {

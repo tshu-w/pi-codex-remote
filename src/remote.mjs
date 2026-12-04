@@ -41,6 +41,7 @@ export class Remote {
     Object.assign(this, { stateDir, authPath, handle, fetchImpl, socketFactory, onStatus, disconnect, now });
     this.pending = new Map();
     this.pendingByStream = new Map();
+    this.unorderedPending = new WeakSet();
     this.streamHeard = new Map();
     this.clientHeard = new Map();
     this.sweep = setInterval(() => this.expirePending(), STREAM_SWEEP_MS).unref();
@@ -310,9 +311,13 @@ export class Remote {
     if (envelope.type === 'ack') {
       if (envelope.segment_id !== undefined && (!Number.isInteger(envelope.segment_id) || envelope.segment_id < 0)) throw new Error('Invalid Codex Remote acknowledgement');
       if (seq > (this.sequences.get(key) ?? 0)) return;
-      for (const id of [...this.pendingByStream.get(key) ?? []]) {
+      const ids = this.pendingByStream.get(key);
+      for (const id of ids ?? []) {
         const frames = this.pending.get(id);
-        if (frames[0].seq_id > seq) continue;
+        if (frames[0].seq_id > seq) {
+          if (this.unorderedPending.has(ids)) continue;
+          break;
+        }
         if (envelope.segment_id === undefined || frames[0].seq_id < seq) this.deletePending(id);
         else {
           const rest = frames.filter(frame => frame.segment_id !== envelope.segment_id);
@@ -406,6 +411,9 @@ export class Remote {
     for (const key of this.closedStreams) {
       if (this.closedStreams.size <= MAX_CLOSED_STREAMS) break;
       this.closedStreams.delete(key);
+      // Pongs sent after closure can outlive the sequence counter.
+      const ids = this.pendingByStream.get(key);
+      if (ids) this.unorderedPending.add(ids);
       this.sequences.delete(key);
     }
   }

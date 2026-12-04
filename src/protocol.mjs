@@ -55,6 +55,7 @@ export class Protocol {
     this.runningAgents = new Map();
     this.entryReads = new WeakMap();
     this.projections = new Map();
+    this.reuseProjection = history.loadSession === loadSession && history.projectHistory === projectHistory;
     this.metaRevision = 0;
     this.ready = this.loadMetadata();
     this.saving = Promise.resolve();
@@ -284,7 +285,9 @@ export class Protocol {
     const active = this.active.get(threadId);
     const previous = this.projections.get(threadId);
     const current = previous?.metaRevision === this.metaRevision ? previous : undefined;
-    const projection = this.history.projectHistory(entries, { leafId, entryMappings: this.meta.entries, cwd: rpc?.cwd ?? this.catalog.get(threadId)?.cwd, senderThreadId: threadId, previous: current?.projection });
+    const sameEntries = current?.entries?.deref() === entries;
+    const projection = sameEntries && current.leafId === leafId ? current.projection
+      : this.history.projectHistory(entries, { leafId, entryMappings: this.meta.entries, cwd: rpc?.cwd ?? this.catalog.get(threadId)?.cwd, senderThreadId: threadId, previous: current?.projection });
     let merged = current?.projection === projection && current.activeId === active?.turn.id ? current.merged : undefined;
     if (!merged) {
       merged = [];
@@ -301,8 +304,10 @@ export class Protocol {
         else merged.push({ ...projected, id, items, status });
       }
     }
+    // Avoid keeping off-branch entries alive after the history snapshot is evicted.
+    const source = sameEntries ? current.entries : this.reuseProjection ? new WeakRef(entries) : undefined;
     this.projections.delete(threadId);
-    this.projections.set(threadId, { projection, metaRevision: this.metaRevision, activeId: active?.turn.id, merged });
+    this.projections.set(threadId, { projection, entries: source, leafId, metaRevision: this.metaRevision, activeId: active?.turn.id, merged });
     if (this.projections.size > 16) this.projections.delete(this.projections.keys().next().value);
     merged = [...merged];
     if (active) {

@@ -241,6 +241,38 @@ test('cached chunk sizes follow partial and duplicate ACKs and reconnect replay'
   assert.equal(instance.pending.size, 1);
 });
 
+test('a segmented cumulative ACK releases earlier frames only on its stream', async t => {
+  const instance = remote(t);
+  await instance.emit('client', 'stream', { id: 1, result: 'earlier' });
+  await instance.emit('client', 'stream', { id: 2, result: '中🙂'.repeat(40_000) });
+  await instance.emit('client', 'stream', { id: 3, result: 'later' });
+  await instance.emit('client', 'other', { id: 4, result: 'other' });
+  const ids = [...instance.pending.keys()];
+  const frames = instance.pending.get(ids[1]);
+  assert.ok(frames.length > 1);
+  await instance.receive({ type: 'ack', client_id: 'client', stream_id: 'stream', seq_id: 2, segment_id: 0 });
+  assert.deepEqual([...instance.pending.keys()], ids.slice(1));
+  assert.deepEqual(instance.pending.get(ids[1]), frames.slice(1));
+  assert.equal(instance.pendingBytes, backlogBytes(instance));
+});
+
+test('an ACK finds a restarted sequence behind a pending pong from before pruning', async t => {
+  const instance = remote(t);
+  const envelope = { client_id: 'client', stream_id: 'stream' };
+  await instance.receive({ ...envelope, type: 'ping' });
+  await instance.receive({ ...envelope, type: 'client_closed' });
+  await instance.receive({ ...envelope, type: 'ping' });
+  for (let index = 0; index < 256; index++) {
+    await instance.receive({ ...envelope, type: 'client_closed', stream_id: `other-${index}` });
+  }
+  await instance.receive({ ...envelope, type: 'ping' });
+  const sequences = () => [...instance.pending.values()].map(frames => frames[0].seq_id);
+  assert.deepEqual(sequences(), [2, 1]);
+  await instance.receive({ ...envelope, type: 'ack', seq_id: 1 });
+  assert.deepEqual(sequences(), [2]);
+  assert.equal(instance.pendingBytes, backlogBytes(instance));
+});
+
 test('closed stream state keeps only the most recent streams', async t => {
   const instance = remote(t);
   for (let index = 0; index < 300; index++) {

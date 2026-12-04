@@ -79,6 +79,12 @@ test('real Pi search occurrences and timeline preserve Unicode ranges, paginatio
   assert.equal((await client.raw('thread/timeline/list', { threadId: other.id, cursor: page.nextCursor })).error.code, -32602);
 
   await client.turn(threadId, '😀'.repeat(60) + 'MATCH' + '😀'.repeat(110));
+  const full = await timeline({});
+  const tail = await timeline({ limit: 1 });
+  const beforeTail = await timeline({ cursor: tail.nextCursor });
+  assert.deepEqual(tail.data, full.data.slice(-1));
+  assert.deepEqual(beforeTail.data, full.data.slice(0, -1));
+
   const long = (await search({ searchTerm: 'match' })).data[0];
   assert.ok(long.snippet.startsWith('... '));
   assert.ok(long.snippet.endsWith(' ...'));
@@ -92,6 +98,9 @@ test('real Pi search occurrences and timeline preserve Unicode ranges, paginatio
   const live = await timeline({});
   assert.ok(live.data.some(entry => entry.type === 'turnStarted' && entry.turn_id === active.id));
   assert.ok(!live.data.some(entry => entry.type === 'turnCompleted' && entry.turn_id === active.id));
+  const liveTail = await timeline({ limit: 1 });
+  assert.deepEqual(liveTail.data, live.data.slice(-1));
+  assert.deepEqual((await timeline({ cursor: liveTail.nextCursor })).data, live.data.slice(0, -1));
   await client.request('turn/interrupt', { threadId, turnId: active.id });
   await client.notification('turn/completed', params => params.turn.id === active.id);
 
@@ -303,7 +312,7 @@ test('thread/search/stream validates pagination before scanning and skips ENOENT
   assert.deepEqual(enoentOut.filter(m => m.method === 'thread/search/partial').flatMap(m => m.params.data.map(hit => hit.thread.id)), ['t-ok']);
 });
 
-test('matches first-only fast path preserves Unicode and surrogate boundaries', () => {
+test('matches preserves Unicode and surrogate boundaries in both modes', () => {
   const cases = [
     ['hello Needle world', 'needle', [[6, 12]]],
     ['中文 😀 Needle 𐐀 ΟΣ ẞ', 'needle', [[6, 12]]],
@@ -319,4 +328,6 @@ test('matches first-only fast path preserves Unicode and surrogate boundaries', 
     assert.deepEqual(matches(text, needle, { first: true }), matches(text, needle).slice(0, 1));
   }
   assert.deepEqual(matches('no hit', 'needle', { first: true }), []);
+  assert.deepEqual(matches('😀😀 😀😀', '\ude00\ud83d'), [[0, 4], [5, 9]]);
+  assert.deepEqual(matches('İ İ', '\u0307'), [[0, 1], [2, 3]]);
 });

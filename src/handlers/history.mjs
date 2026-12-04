@@ -24,12 +24,17 @@ export function matches(text, needle, { first = false } = {}) {
   const lower = text.toLowerCase();
   const initial = lower.indexOf(needle);
   if (initial < 0) return [];
-  if (first) {
-    // Unicode toLowerCase() never shrinks UTF-16 length, so equal length implies 1:1 code-unit offsets.
-    if (lower.length === text.length && needle.length > 0) {
-      const end = initial + needle.length;
-      if (!splitsSurrogatePair(text, initial) && !splitsSurrogatePair(text, end)) return [[initial, end]];
+  // Unicode toLowerCase() never shrinks UTF-16 length, so equal length implies 1:1 code-unit offsets.
+  if (lower.length === text.length && needle.length > 0) {
+    const ranges = [];
+    for (let index = initial; index >= 0; index = lower.indexOf(needle, index + needle.length)) {
+      const end = index + needle.length;
+      ranges.push([index - Number(splitsSurrogatePair(text, index)), end + Number(splitsSurrogatePair(text, end))]);
+      if (first) break;
     }
+    return ranges;
+  }
+  if (first) {
     let original = 0;
     let mapped = 0;
     let start = -1;
@@ -98,18 +103,32 @@ export const historyHandlers = {
   },
 
   async 'thread/timeline/list'(params) {
-    pageLimit(params.limit);
+    const limit = pageLimit(params.limit);
     await this.thread(params.threadId);
     const turns = await this.turns(params.threadId);
+    // The extra entry lets historyPage detect an older page.
+    const start = params.cursor == null
+      ? Math.max(0, turns.reduce((count, turn) => count + 1 + turn.items.length + Number(turn.status !== 'inProgress'), 0) - limit - 1)
+      : 0;
     const entries = [];
-    const append = (id, value) => entries.push({ id, value: { ...value, position: entries.length } });
+    const append = (id, value, position) => entries.push({ id, value: { ...value, position } });
+    let position = 0;
     for (const turn of turns) {
-      append(JSON.stringify([turn.id, 'start']), { type: 'turnStarted', turn_id: turn.id, started_at: turn.startedAt ?? null });
-      for (const item of turn.items) append(JSON.stringify([turn.id, 'item', item.id]), { type: 'item', turnId: turn.id, item });
-      if (turn.status !== 'inProgress') append(JSON.stringify([turn.id, 'end']), {
+      if (position >= start) append(JSON.stringify([turn.id, 'start']), {
+        type: 'turnStarted', turn_id: turn.id, started_at: turn.startedAt ?? null,
+      }, position);
+      const itemStart = position + 1;
+      const itemEnd = itemStart + turn.items.length;
+      for (let index = Math.max(0, start - itemStart); index < turn.items.length; index++) {
+        const item = turn.items[index];
+        append(JSON.stringify([turn.id, 'item', item.id]), { type: 'item', turnId: turn.id, item }, itemStart + index);
+      }
+      const completed = turn.status !== 'inProgress';
+      if (completed && itemEnd >= start) append(JSON.stringify([turn.id, 'end']), {
         type: 'turnCompleted', turn_id: turn.id, status: turn.status, error: turn.error ?? null,
         started_at: turn.startedAt ?? null, completed_at: turn.completedAt ?? null, duration_ms: turn.durationMs ?? null,
-      });
+      }, itemEnd);
+      position = itemEnd + Number(completed);
     }
     const page = historyPage(entries.reverse(), params, entry => entry.id, this.historyContext(params.threadId, 'timeline'));
     return { data: page.data.reverse().map(entry => entry.value), nextCursor: page.nextCursor, activeRealtimeSessionAtPageStart: null };
