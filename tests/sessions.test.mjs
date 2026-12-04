@@ -34,6 +34,20 @@ test('RPC framing preserves chunked Unicode responses, events and invalid-output
   assert.equal(signal, 'SIGTERM');
 });
 
+test('a state snapshot does not overwrite a run that starts in the same chunk', async t => {
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill() {} });
+  t.after(() => { for (const stream of [child.stdin, child.stdout, child.stderr]) stream.destroy(); });
+  const rpc = new RpcSession(child, { cwd: '/tmp', requestTimeoutMs: 1000, onState() {}, onClose() {} });
+  const refreshed = rpc.refresh();
+  const command = JSON.parse(child.stdin.read().toString());
+  child.stdout.write([
+    JSON.stringify({ type: 'response', id: command.id, success: true, data: { sessionId: 's', isStreaming: false } }),
+    JSON.stringify({ type: 'agent_start' }), '',
+  ].join('\n'));
+  await refreshed;
+  assert.equal(rpc.state.isStreaming, true);
+});
+
 test('a failed session stops its Pi', async t => {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null, kill() {},

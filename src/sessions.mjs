@@ -84,6 +84,8 @@ export class RpcSession {
       this.pending.delete(record.id);
       clearTimeout(pending.timer);
       if (record.success) {
+        // Later events in the same chunk run before the request resumes, so its state must not overwrite them.
+        if (pending.type === 'get_state') this.state = record.data;
         if (record.data && typeof record.data === 'object') this.messageEndsAt.set(record.data, this.messageEnds);
         pending.resolve(record.data);
       } else {
@@ -132,13 +134,11 @@ export class RpcSession {
         this.fail(new Error('Pi did not respond in time. The action may have run; check the thread before retrying.'));
         void this.close();
       }, timeoutMs);
-      this.pending.set(id, { resolve: resolveRequest, reject, timer });
+      this.pending.set(id, { type, resolve: resolveRequest, reject, timer });
       this.send({ ...params, id, type }).catch(error => this.fail(error));
     });
-    if (type === 'get_state') {
-      this.state = data;
-      await this.onState(this);
-    } else if (['fork', 'clone', 'switch_session', 'new_session', 'set_model', 'set_thinking_level', 'set_session_name'].includes(type) && !data?.cancelled) {
+    if (type === 'get_state') await this.onState(this);
+    else if (['fork', 'clone', 'switch_session', 'new_session', 'set_model', 'set_thinking_level', 'set_session_name'].includes(type) && !data?.cancelled) {
       await this.refresh();
     }
     return data;
