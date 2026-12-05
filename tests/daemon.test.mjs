@@ -370,6 +370,13 @@ test('the pair screen closes when the code is used, when it expires, and on Esc 
   assert.deepEqual((await pair(() => { globalThis.codexRemotePairing.claimed = true; })).notices, [['info', 'Codex Remote paired']]);
   globalThis.codexRemotePairing = { claimed: false, expiresAt: new Date(Date.now() + 50).toISOString() };
   assert.deepEqual((await pair(() => {})).notices, [['warning', 'Pairing code expired. Run /codex-remote pair for a new one.']]);
+
+  // Without a terminal, the link and the manual code.
+  const notices = [];
+  await command().handler('pair', { mode: 'rpc', hasUI: true, ui: { notify: (text, type) => notices.push([type, text]) } });
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0][0], 'info');
+  assert.match(notices[0][1], /^Codex Remote · open on the phone to pair:\nhttps:\/\/chatgpt\.com\/codex\/pair\?pairing_code=P\nManual code: M\nExpires: /);
 });
 
 test('control lines keep a UTF-8 character split across chunks', () => {

@@ -69,7 +69,8 @@ export default function codexRemote(pi: ExtensionAPI) {
         ctx.ui.notify("Usage: /codex-remote start|pair|status|stop", "error");
         return;
       }
-      if (ctx.mode !== "tui" && (action === "start" || action === "pair")) {
+      // Print and JSON modes have no UI to show a pairing code.
+      if (ctx.mode !== "tui" && (action === "start" || (action === "pair" && !ctx.hasUI))) {
         ctx.ui.notify("Enable and pair Codex Remote from a Pi terminal.", "error");
         return;
       }
@@ -88,6 +89,17 @@ export default function codexRemote(pi: ExtensionAPI) {
           await start();
           loader?.setMessage("Preparing pairing code…");
           const pairing = await control("pair");
+          // Without a terminal to show the QR code, a link and the manual code.
+          if (ctx.mode !== "tui") {
+            ctx.ui.notify([
+              "Codex Remote · open on the phone to pair:",
+              pairing.url,
+              `Manual code: ${pairing.manualCode || "unavailable"}`,
+              `Expires: ${new Date(pairing.expiresAt).toLocaleString(undefined, { timeZoneName: "short" })}`,
+              "Codex Remote tasks use Pi's local permissions, without Codex sandboxing.",
+            ].join("\n"), "info");
+            return;
+          }
           const qr = await QRCode.toString(pairing.url, { type: "terminal", small: true });
           ctx.ui.setWidget("codex-remote-progress", undefined);
           // The code closes when the phone uses it or it expires, or on Esc or Enter.

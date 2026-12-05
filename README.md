@@ -10,10 +10,10 @@ Install the plugin:
 pi install git:github.com/tshu-w/pi-codex-remote
 ```
 
-Run in a Pi terminal:
+Run in Pi:
 
-- `/codex-remote pair`: start the background daemon and show a pairing code
-- `/codex-remote start`: start the daemon with the existing pairing
+- `/codex-remote pair`: start the background daemon and show a pairing code: in a Pi terminal a QR code, which closes once the phone uses it; over RPC a link and a manual code
+- `/codex-remote start`: start the daemon with the existing pairing, from a Pi terminal
 - `/codex-remote status`: show the daemon and connection state
 - `/codex-remote stop`: stop the daemon
 
