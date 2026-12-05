@@ -290,15 +290,19 @@ export class Protocol {
     let merged = current?.projection === projection && current.activeId === active?.turn.id ? current.merged : undefined;
     if (!merged) {
       merged = [];
+      let lastMapped;
       for (const projected of projection.turns) {
         const items = projected.items.map(item => {
           const mapping = this.meta.entries[item.id];
           const clientId = item.type === 'userMessage' && mapping?.clientId ? mapping.clientId : item.clientId;
           return (mapping?.itemId ?? item.id) === item.id && clientId === item.clientId ? item : { ...item, id: mapping?.itemId ?? item.id, ...(item.type === 'userMessage' ? { clientId } : {}) };
         });
-        const id = this.meta.entries[projected.id]?.turnId ?? projected.id;
-        const status = projected.status === 'inProgress' && id !== active?.turn.id ? 'interrupted' : projected.status;
         const last = merged.at(-1);
+        const mapped = this.meta.entries[projected.id]?.turnId ?? projected.id;
+        // A Remote turn may have recorded input Pi took after an answer, which its history shows as the next turn.
+        const id = mapped !== lastMapped ? mapped : projection.answers.has(projected.id) ? projected.id : last.id;
+        lastMapped = mapped;
+        const status = projected.status === 'inProgress' && id !== active?.turn.id ? 'interrupted' : projected.status;
         if (last?.id === id) Object.assign(last, { items: [...last.items, ...items], status, error: projected.error, completedAt: projected.completedAt });
         else merged.push({ ...projected, id, items, status });
       }

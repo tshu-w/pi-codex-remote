@@ -21,6 +21,8 @@ export const turnsHandlers = {
     const prompt = inputPrompt(params.input, this.attachments, emit);
     if (prompt.images?.length && !active.rpc.state.model?.input?.includes('image')) throw invalid('The selected Pi model does not support image input.');
     const user = { clientId: params.clientUserMessageId ?? null };
+    // Pi may take the steer after an answer, in the next turn.
+    const drop = () => { for (let turn = active; turn; turn = turn.next) if (turn.users.includes(user)) turn.users.splice(turn.users.indexOf(user), 1); };
     const steering = active.inputs.then(async () => {
       if (!await active.acceptance) throw invalid('The initial prompt was not accepted.');
       if (active.interrupted || active.finished) throw invalidRequest('no active turn to steer');
@@ -41,9 +43,9 @@ export const turnsHandlers = {
             throw invalid(message);
           }
         }
-        if (response?.disposition === 'handled') active.users.splice(active.users.indexOf(user), 1);
+        if (response?.disposition === 'handled') drop();
       } catch (error) {
-        active.users.splice(active.users.indexOf(user), 1);
+        drop();
         throw error;
       }
     });
@@ -314,6 +316,25 @@ export const turnsMethods = {
     }
     active.observedUsers = active.users.length;
     active.messageIndex = active.messages.length - 1;
+    const answer = entries.slice(first).findLast(entry => entry.message?.role === 'assistant');
+    active.answered = Boolean(answer) && !['toolUse', 'pending'].includes(answer.message.stopReason);
+  },
+
+  // Ends a turn whose run goes on, and continues the run in a new turn from the input that just arrived.
+  nextTurn(active) {
+    const users = active.users.splice(active.observedUsers ?? 0);
+    this.finishNotification(active);
+    const next = this.startExternalTurn(active.rpc, 1);
+    Object.assign(next, { users, external: active.external });
+    active.next = next;
+    // The entries before the new turn's are the ended turn's; steers still sent may land in the new turn.
+    next.inputs = Promise.all([next.inputs, active.inputs]).then(async () => {
+      if (!active.priorEntries || !next.priorEntries) return;
+      const { entries } = await this.rpcEntries(active.rpc);
+      this.reconcileEntries(active, entries.filter(entry => next.priorEntries.has(entry.id)));
+      await this.saveMetadata();
+    }).catch(error => { next.error = error.message; });
+    return next;
   },
 
   // A host that stops is reopened by pi-agents: its turn ends without events, and only pending requests fail.
@@ -413,6 +434,8 @@ export const turnsMethods = {
     // An idle Pi appends a visible notice without a run, e.g. an extension command's result after the turn settled.
     if (event.type === 'message_end' && !active && event.message.role === 'custom' && event.message.display && noticeItems('', event.message).length) active = this.startExternalTurn(rpc, 1);
     if (!active) return;
+    // Input Pi takes after an answer, e.g. an Agent's result or a queued message, starts a new turn as its history shows.
+    if (active.answered && !active.kind && event.type === 'message_end' && (event.message.role === 'user' || (event.message.role === 'custom' && event.message.display))) active = this.nextTurn(active);
     if (event.type === 'entry_appended' && event.entry.type === 'compaction') {
       const { entry } = event;
       if (active.completed.has(entry.id)) return;
@@ -514,6 +537,7 @@ export const turnsMethods = {
         this.completeItem(active, item);
       }
       active.messages.push(new Map(active.blocks));
+      active.answered = !['toolUse', 'pending'].includes(message.stopReason);
       active.error = message.stopReason === 'error' ? message.errorMessage || 'Pi model request failed' : undefined;
       active.modelError = message.stopReason === 'error';
       active.interrupted ||= message.stopReason === 'aborted';

@@ -291,7 +291,10 @@ export function projectHistory(entries, options = {}) {
   let turn;
   const tools = new Map();
   const inputs = resume ? previous.inputs : new Map();
+  // Turns that start with input Pi took after an answer, which a single Remote turn may have recorded too.
+  const answers = resume ? previous.answers : new Set();
   let ended = false;
+  let answered = false;
   let notices = false;
   for (let index = start; index < branch.length; index++) {
     const entry = branch[index];
@@ -307,7 +310,11 @@ export function projectHistory(entries, options = {}) {
     const mappedTurn = (role === 'user' || notice) && entryMappings[entry.id]?.turnId;
     const otherTurn = mappedTurn && mappedTurn !== (entryMappings[turn?.id]?.turnId ?? turn?.id);
     if ((role === 'user' && (ended || notices)) || (notice && ended) || otherTurn || shellTurn || !turn || separateCompaction) {
+      // A notice that shows nothing leaves no turn, and passes its mark on.
+      const carried = turn && !turn.items.length && answers.delete(turn.id);
+      if (carried || (answered && (role === 'user' || notice))) answers.add(entry.id);
       ended = role !== 'user' && !notice;
+      answered = false;
       notices = notice;
       if (turn?.items.length) turns.push(turn);
       start = index;
@@ -339,6 +346,7 @@ export function projectHistory(entries, options = {}) {
       else if (message.stopReason === 'toolUse' || message.stopReason === 'pending') turn.status = 'inProgress';
       else { turn.status = 'completed'; turn.error = null; }
       ended = !['toolUse', 'pending'].includes(message.stopReason);
+      answered = ended;
       notices = false;
     } else if (role === 'toolResult') {
       let item = tools.get(message.toolCallId);
@@ -363,5 +371,5 @@ export function projectHistory(entries, options = {}) {
   }
   const frozen = turns.length;
   if (turn?.items.length) turns.push(turn);
-  return { turns, branch, start, frozen, inputs, agents: agents.length };
+  return { turns, branch, start, frozen, inputs, answers, agents: agents.length };
 }
