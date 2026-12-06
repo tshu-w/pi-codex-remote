@@ -12,7 +12,7 @@
     "url": "https://github.com/tshu-w/pi-codex-remote.git"
   },
   "scripts": {
-    "test": "node --import ./tests/schema-strict.mjs --test tests/*.test.mjs"
+    "test": "node tests/run.mjs --import ./tests/schema-strict.mjs --test tests/*.test.mjs"
   },
   "pi": {
     "extensions": [
