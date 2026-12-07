@@ -6,6 +6,13 @@ export const invalid = message => Object.assign(new Error(message), { code: -326
 export const invalidRequest = (message, data) => Object.assign(new Error(message), { code: -32600, ...(data !== undefined ? { data } : {}) });
 export const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 export const supportedEfforts = model => model?.reasoning ? thinkingLevels.filter(level => model.thinkingLevelMap?.[level] !== null && (!['xhigh', 'max'].includes(level) || model.thinkingLevelMap?.[level] !== undefined)) : ['off'];
+/** `level` as far as the model supports it: the nearest higher level it supports, else the nearest lower, as Pi clamps one. */
+export function clampEffort(model, level) {
+  const efforts = supportedEfforts(model);
+  if (efforts.includes(level)) return level;
+  const at = thinkingLevels.indexOf(level);
+  return thinkingLevels.slice(at + 1).find(each => efforts.includes(each)) ?? thinkingLevels.slice(0, at).reverse().find(each => efforts.includes(each)) ?? efforts[0];
+}
 export async function applyEffort(rpc, effort) {
   if (effort == null) return;
   if (!supportedEfforts(rpc.state.model).includes(effort)) throw invalid('Requested reasoning effort is unavailable for the selected Pi model.');

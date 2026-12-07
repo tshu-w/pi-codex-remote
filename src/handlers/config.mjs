@@ -1,7 +1,7 @@
 import { platform } from 'node:os';
 import { resolve } from 'node:path';
 import { protocolMethods } from '../schema.mjs';
-import { modelKey, invalid, supportedEfforts } from '../codex.mjs';
+import { clampEffort, modelKey, invalid, supportedEfforts } from '../codex.mjs';
 import { offsetPage } from '../pages.mjs';
 import { sessionSettings } from '../history.mjs';
 
@@ -88,7 +88,8 @@ export const configHandlers = {
           id: key, model: key, displayName: model.name ?? model.id, description: model.provider,
           hidden: !visible(model), isDefault, inputModalities: model.input ?? ['text'],
           supportedReasoningEfforts: efforts.map(reasoningEffort => ({ reasoningEffort, description: reasoningEffort })),
-          defaultReasoningEffort: isDefault ? rpc.state.thinkingLevel ?? 'off' : efforts.includes('medium') ? 'medium' : efforts[0],
+          // As pi-domo: the level Pi's settings give the model, else its default level, else medium, as far as the model goes.
+          defaultReasoningEffort: isDefault ? rpc.state.thinkingLevel ?? 'off' : clampEffort(model, rpc.thinkingSettings?.modelThinkingLevels?.[`${model.provider}/${model.id}`] ?? rpc.thinkingSettings?.defaultThinkingLevel ?? 'medium'),
           additionalSpeedTiers: [], availabilityNux: null, defaultServiceTier: null, modelSpecialty: null,
           multiAgentVersion: null, serviceTiers: [], supportsPersonality: false, upgrade: null, upgradeInfo: null,
         };

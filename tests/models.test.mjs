@@ -68,14 +68,26 @@ test('Pi-side model and effort changes notify the app, whose next turn can retai
   assert.equal((await client.request('thread/resume', { threadId: thread.id, excludeTurns: true })).model, 'fixture/scripted', 'an explicit app selection still changes Pi');
 });
 
-test('the Remote RPC extension publishes Pi-resolved enabledModels scope', async t => {
+test('the Remote RPC extension publishes Pi-resolved enabledModels scope and thinking settings', async t => {
   const f = await setup(t);
   const path = join(f.config, 'settings.json');
   const settings = JSON.parse(await readFile(path, 'utf8'));
-  await writeFile(path, JSON.stringify({ ...settings, enabledModels: ['fixture/scripted'] }));
+  await writeFile(path, JSON.stringify({ ...settings, enabledModels: ['fixture/scripted'], defaultThinkingLevel: 'low', modelThinkingLevels: { 'fixture/scripted': 'high' } }));
   const { protocol, client } = f.start();
   const result = await client.request('model/list', {});
   const rpc = await protocol.probeRpc();
   assert.deepEqual(rpc.modelScope, [{ provider: 'fixture', id: 'scripted' }]);
+  assert.deepEqual(rpc.thinkingSettings, { defaultThinkingLevel: 'low', modelThinkingLevels: { 'fixture/scripted': 'high' } });
   assert.deepEqual(result.data.map(model => model.id), ['fixture/scripted']);
+});
+
+test('model/list gives other models the level Pi settings give them, else medium, as far as each goes', async () => {
+  const fixed = (id, map) => ({ provider: 'fixture', id, input: ['text'], reasoning: true, thinkingLevelMap: map });
+  const models = [fixed('current'), fixed('configured'), fixed('global'), fixed('no-medium', { medium: null }), { provider: 'fixture', id: 'plain', input: ['text'] }];
+  const rpc = { modelScope: [], state: { model: models[0], thinkingLevel: 'low' }, request: async () => ({ models }) };
+  const protocol = { probeRpc: async () => rpc, subscribers: new Map(), loaded: new Map(), entries: async () => ({ entries: [] }) };
+  const efforts = async () => Object.fromEntries((await configHandlers['model/list'].call(protocol, {}, () => {})).data.map(model => [model.id.split('/')[1], model.defaultReasoningEffort]));
+  assert.deepEqual(await efforts(), { current: 'low', configured: 'medium', global: 'medium', 'no-medium': 'high', plain: 'off' });
+  rpc.thinkingSettings = { defaultThinkingLevel: 'minimal', modelThinkingLevels: { 'fixture/configured': 'xhigh' } };
+  assert.deepEqual(await efforts(), { current: 'low', configured: 'high', global: 'minimal', 'no-medium': 'minimal', plain: 'off' });
 });

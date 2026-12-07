@@ -69,6 +69,10 @@ export class RpcSession {
       this.modelScope = JSON.parse(record.statusText);
       return;
     }
+    if (record.type === 'extension_ui_request' && record.method === 'setStatus' && record.statusKey === 'codex-remote-thinking') {
+      this.thinkingSettings = JSON.parse(record.statusText);
+      return;
+    }
     if ((this.initializing || !this.listeners.size) && record.type === 'extension_ui_request' && ['select', 'confirm', 'input', 'editor'].includes(record.method)) {
       this.startupDialog = record;
       const title = String(record.title ?? record.method).replace(/\s+/g, ' ').trim();

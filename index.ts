@@ -24,6 +24,9 @@ export default function codexRemote(pi: ExtensionAPI) {
     });
     if (ctx.mode === "rpc" && process.env.PI_CODEX_REMOTE_RPC === "1") {
       ctx.ui.setStatus("codex-remote-model-scope", JSON.stringify(ctx.scopedModels.map(({ model }) => ({ provider: model.provider, id: model.id }))));
+      // The thinking levels Pi's settings give models, for model/list's default efforts.
+      const { defaultThinkingLevel, modelThinkingLevels } = pi.getSettings() as { defaultThinkingLevel?: string; modelThinkingLevels?: Record<string, string> };
+      ctx.ui.setStatus("codex-remote-thinking", JSON.stringify({ defaultThinkingLevel, modelThinkingLevels }));
     } else if (existsSync(paths().enabled)) {
       // An enabled daemon that is down starts again; when it runs, this is one status request.
       void (async () => {
