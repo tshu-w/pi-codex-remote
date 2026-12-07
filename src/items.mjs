@@ -126,8 +126,8 @@ export function updateToolItem(item, result, { complete = false, isError = false
     item.aggregatedOutput = toolOutput(result);
     if (complete) {
       const code = result?.structuredContent?.exit_code;
-      // File tools and Programs have no process exit code; use their outcome for the client's status footer.
-      item.exitCode = item.commandActions.length || name === 'program' ? (isError ? 1 : 0) : Number.isInteger(code) ? code : null;
+      // Without a process exit code, as for file tools and Programs, the outcome, as pi-domo gives it, for the client's status footer.
+      item.exitCode = !item.commandActions.length && name !== 'program' && Number.isInteger(code) ? code : isError ? 1 : 0;
     }
   } else if (item.type === 'mcpToolCall') {
     // Keep Pi's post-hook (possibly redacted) output, not an unfiltered MCP payload.
