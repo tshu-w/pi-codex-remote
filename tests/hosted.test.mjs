@@ -1,6 +1,6 @@
 // pi-agents hosts, with a fake RPC client standing in for `pi-agents --mode rpc`.
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as tick } from 'node:timers/promises';
@@ -53,7 +53,7 @@ class HostedRpc {
   async close() { this.closed = true; }
 }
 
-async function setup(t, { releaseDelayMs = 60_000, running, children = 0 } = {}) {
+async function setup(t, { releaseDelayMs = 60_000, running, children = 0, meta } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'codex-remote-hosted-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const id = '01a1a514-0000-7000-8000-000000000001';
@@ -65,6 +65,10 @@ async function setup(t, { releaseDelayMs = 60_000, running, children = 0 } = {})
     running(rpc);
   }
   const stateDir = join(root, 'state');
+  if (meta) {
+    await mkdir(stateDir);
+    await writeFile(join(stateDir, 'threads.json'), JSON.stringify(meta));
+  }
   const record = { id, path, cwd: root, created: new Date(), modified: new Date(), firstMessage: '', isSubAgent: false };
   // Agents the session started, the first least recently active.
   const agents = Array.from({ length: children }, (_, index) => ({ id: `01a1a516-0000-7000-8000-${String(index).padStart(12, '0')}`, path: join(root, `child-${index}.jsonl`), cwd: root,
@@ -119,7 +123,7 @@ test('a terminal turn shows hook compaction live once and matches its history', 
   assert.deepEqual(history.items.map(item => item.id), live.map(item => item.id));
 });
 
-test('input Pi takes after an answer, an Agent message or a queued user message, starts a new turn live and in history', async t => {
+test('input Pi takes after an answer, an Agent message or a user message Pi queued, starts a new turn live and in history', async t => {
   for (const input of ['agent', 'user']) {
     const { protocol, rpc, client, id } = await setup(t);
     const table = '| File | Action |\n| --- | --- |\n| tickler.org | Review |';
@@ -138,11 +142,7 @@ test('input Pi takes after an answer, an Agent message or a queued user message,
       const notice = { customType: 'pi-agents', content: '<agent-message name="worker">\nReminder sent\n</agent-message>', display: true, timestamp: Date.now() };
       rpc.emit({ type: 'message_end', message: { role: 'custom', ...notice } });
       rpc.entries.push({ type: 'custom_message', id: 'n1', parentId: 'a1', ...notice, timestamp: new Date().toISOString() });
-    } else {
-      // Steered while Pi answers, Pi takes it after the answer.
-      await client.request('turn/steer', { threadId: id, expectedTurnId: first.id, clientUserMessageId: 'c-late', input: [{ type: 'text', text: 'And next week?' }] });
-      rpc.message('u3', { role: 'user', content: 'And next week?', timestamp: Date.now() });
-    }
+    } else rpc.message('u3', { role: 'user', content: 'And next week?', timestamp: Date.now() });
     const { params: { turn: second } } = await client.notification('turn/started', params => params.turn.id !== first.id);
     answer('a2', { type: 'text', text: 'One more detail' },
       { type: 'text', text: followUp, textSignature: JSON.stringify({ v: 1, id: 'signed', phase: 'final_answer' }) });
@@ -156,8 +156,33 @@ test('input Pi takes after an answer, an Agent message or a queued user message,
     assert.deepEqual(history.map(turn => [turn.id, answers(turn)]), [[first.id, [table]], [second.id, [followUp]]]);
     const users = turn => turn.items.filter(item => item.type === 'userMessage').map(item => item.clientId);
     assert.deepEqual(users(history[0]).slice(1), ['c-steer']);
-    assert.deepEqual(users(history[1]), input === 'user' ? ['c-late'] : []);
+    assert.deepEqual(users(history[1]), input === 'user' ? [null] : []);
   }
+});
+
+test('a Codex steer Pi takes after the final answer stays in the turn turn/steer returned, live and in history', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  const answer = (entryId, text) => rpc.message(entryId, { role: 'assistant', content: [{ type: 'text', text }], stopReason: 'stop', timestamp: Date.now() });
+  const { turn } = await client.request('turn/start', { threadId: id, clientUserMessageId: 'c-start', input: [{ type: 'text', text: 'What should I review?' }] });
+  rpc.emit({ type: 'agent_start' });
+  rpc.message('u1', { role: 'user', content: 'What should I review?', timestamp: Date.now() });
+  answer('a1', 'tickler.org');
+  assert.deepEqual(await client.request('turn/steer', { threadId: id, expectedTurnId: turn.id, clientUserMessageId: 'c-late', input: [{ type: 'text', text: 'And next week?' }] }), { turnId: turn.id });
+  rpc.message('u2', { role: 'user', content: 'And next week?', timestamp: Date.now() });
+  answer('a2', 'Review it next week.');
+  rpc.emit({ type: 'agent_settled' });
+  const done = await client.notification('turn/completed', params => params.turn.id === turn.id);
+  await protocol.active.get(id)?.finishing;
+  const steered = client.records.findIndex(record => record.method === 'item/completed' && record.params.item.clientId === 'c-late');
+  assert.equal(client.records[steered].params.turnId, turn.id);
+  assert.ok(steered < client.records.indexOf(done));
+  assert.deepEqual(client.records.filter(record => record.method === 'turn/started').map(record => record.params.turn.id), [turn.id]);
+  const history = (await client.request('thread/turns/list', { threadId: id, sortDirection: 'asc', itemsView: 'full' })).data;
+  assert.deepEqual(history.map(turn => turn.id), [turn.id]);
+  const view = item => [item.type, item.clientId ?? item.text];
+  assert.deepEqual(history[0].items.map(view), [['userMessage', 'c-start'], ['agentMessage', 'tickler.org'], ['userMessage', 'c-late'], ['agentMessage', 'Review it next week.']]);
+  const live = (await client.request('thread/items/list', { threadId: id, turnId: turn.id })).data.map(entry => entry.item.id);
+  assert.deepEqual(history[0].items.map(item => item.id), live);
 });
 
 test('GPT and Claude public thinking appears as reasoning summaries live, on completion and in history', async t => {
@@ -440,6 +465,22 @@ test('joining a host mid-turn continues the turn its history shows', async t => 
     assert.equal(new Set(live).size, 2);
     assert.deepEqual(history[0].items.map(item => item.id), ['u1', ...written, ...live]);
   }
+});
+
+test('joining a host mid-turn keeps a Codex steer Pi took after the answer in its turn', async t => {
+  const entries = { u1: { turnId: 't1', clientId: 'c-start', itemId: 'u1' }, u2: { turnId: 't1', clientId: 'c-late', itemId: 'u2', steer: true } };
+  const { protocol, rpc, client, id } = await setup(t, { meta: { archives: {}, entries, parents: {} }, running: rpc => {
+    rpc.message('u1', { role: 'user', content: 'What should I review?', timestamp: Date.now() });
+    rpc.message('a1', { role: 'assistant', content: [{ type: 'text', text: 'tickler.org' }], stopReason: 'stop', timestamp: Date.now() });
+    rpc.message('u2', { role: 'user', content: 'And next week?', timestamp: Date.now() });
+  } });
+  rpc.message('a2', { role: 'assistant', content: [{ type: 'text', text: 'Review it next week.' }], stopReason: 'stop', timestamp: Date.now() });
+  rpc.emit({ type: 'agent_settled' });
+  assert.equal((await client.notification('turn/completed')).params.turn.id, 't1');
+  await protocol.active.get(id)?.finishing;
+  assert.equal(protocol.meta.entries.u2.steer, true);
+  const history = (await client.request('thread/turns/list', { threadId: id, itemsView: 'full' })).data;
+  assert.deepEqual(history.map(turn => [turn.id, turn.items.map(item => item.id)]), [['t1', ['u1', 'a1:0', 'u2', 't1:assistant:0:0']]]);
 });
 
 test('a turn whose host stopped without events still finishes', async t => {

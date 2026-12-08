@@ -104,12 +104,10 @@ test('a held turn streams to a reconnecting phone, accepts steering and can be i
   await rpc.request('prompt', { message: '/fixture-release' });
   const done = await client.notification('turn/completed', params => params.turn.id === turn.id);
   assert.equal(done.params.turn.status, 'completed');
-  // Pi takes the steer after the held answer, so it starts the next turn.
-  const next = (await client.notification('turn/completed', params => params.turn.id !== turn.id)).params.turn;
-  const texts = async (id, type) => (await client.request('thread/items/list', { threadId: thread.id, turnId: id })).data.map(entry => entry.item).filter(item => item.type === type)
-    .map(item => item.content?.[0].text ?? item.text);
-  assert.deepEqual([await texts(turn.id, 'userMessage'), await texts(next.id, 'userMessage')], [['hold'], ['also this']]);
-  assert.deepEqual([await texts(turn.id, 'agentMessage'), await texts(next.id, 'agentMessage')], [['held:released'], ['echo:hold|also this']]);
+  // Pi takes the steer after the held answer, still in the turn turn/steer returned.
+  const items = (await client.request('thread/items/list', { threadId: thread.id, turnId: turn.id })).data.map(entry => entry.item);
+  assert.deepEqual(items.filter(item => item.type === 'userMessage').map(item => item.content[0].text), ['hold', 'also this']);
+  assert.deepEqual(items.filter(item => item.type === 'agentMessage').map(item => item.text), ['held:released', 'echo:hold|also this']);
 
   const { turn: stopped } = await client.request('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'hold' }] });
   await client.notification('item/agentMessage/delta', params => params.turnId === stopped.id);

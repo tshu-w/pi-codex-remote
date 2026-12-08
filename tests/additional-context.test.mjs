@@ -33,8 +33,7 @@ test('desktop context is ignored on start and steer; default collaboration maps 
   await client.request('turn/steer', { threadId: thread.id, expectedTurnId: turn.id, additionalContext,
     input: [{ type: 'text', text: 'also this' }] });
   await rpc.request('prompt', { message: '/fixture-release' });
-  // Pi takes the steer after the held answer, so it starts the next turn.
-  const completed = await client.notification('turn/completed', value => value.turn.id !== turn.id);
+  const completed = await client.notification('turn/completed', value => value.turn.id === turn.id);
   assert.equal(completed.params.turn.items.at(-1).text, 'echo:hold|also this');
   assert.deepEqual((await f.calls()).map(call => call.prompt), ['hold', 'also this']);
   assert.deepEqual(params, original);

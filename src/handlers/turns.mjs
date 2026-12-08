@@ -20,8 +20,8 @@ export const turnsHandlers = {
     this.subscribe(params.threadId, emit);
     const prompt = inputPrompt(params.input, this.attachments, emit);
     if (prompt.images?.length && !active.rpc.state.model?.input?.includes('image')) throw invalid('The selected Pi model does not support image input.');
-    const user = { clientId: params.clientUserMessageId ?? null };
-    // Pi may take the steer after an answer, in the next turn.
+    const user = { clientId: params.clientUserMessageId ?? null, steer: true };
+    // Pi may take the steer in the next turn, after an Agent message split the turn.
     const drop = () => { for (let turn = active; turn; turn = turn.next) if (turn.users.includes(user)) turn.users.splice(turn.users.indexOf(user), 1); };
     const steering = active.inputs.then(async () => {
       if (!await active.acceptance) throw invalid('The initial prompt was not accepted.');
@@ -231,7 +231,7 @@ export const turnsMethods = {
         const user = active.users[userIndex] ??= { clientId: null };
         userIndex++;
         user.itemId ??= entry.id;
-        map(entry.id, { turnId: active.turn.id, clientId: user.clientId, itemId: user.itemId });
+        map(entry.id, { turnId: active.turn.id, clientId: user.clientId, itemId: user.itemId, ...(user.steer ? { steer: true } : {}) });
       }
       else if (entry.message.role === 'assistant') {
         for (const [index, item] of active.messages[messageIndex++] ?? []) map(`${entry.id}:${index}`, { itemId: item.id });
@@ -307,7 +307,7 @@ export const turnsMethods = {
     for (const entry of entries.slice(first)) {
       const mapping = this.meta.entries[entry.id];
       if (entry.message?.role === 'user') {
-        const user = { clientId: mapping?.clientId ?? null, itemId: mapping?.itemId ?? entry.id };
+        const user = { clientId: mapping?.clientId ?? null, itemId: mapping?.itemId ?? entry.id, steer: mapping?.steer };
         active.users.push(user);
         active.completed.add(user.itemId);
       }
@@ -435,7 +435,11 @@ export const turnsMethods = {
     if (event.type === 'message_end' && !active && event.message.role === 'custom' && event.message.display && noticeItems('', event.message).length) active = this.startExternalTurn(rpc, 1);
     if (!active) return;
     // Input Pi takes after an answer, e.g. an Agent's result or a queued message, starts a new turn as its history shows.
-    if (active.answered && !active.kind && event.type === 'message_end' && (event.message.role === 'user' || (event.message.role === 'custom' && event.message.display))) active = this.nextTurn(active);
+    // A Codex steer stays in the turn turn/steer returned.
+    if (active.answered && !active.kind && event.type === 'message_end') {
+      if (event.message.role === 'user' && active.users[active.observedUsers ?? 0]?.steer) active.answered = false;
+      else if (event.message.role === 'user' || (event.message.role === 'custom' && event.message.display)) active = this.nextTurn(active);
+    }
     if (event.type === 'entry_appended' && event.entry.type === 'compaction') {
       const { entry } = event;
       if (active.completed.has(entry.id)) return;

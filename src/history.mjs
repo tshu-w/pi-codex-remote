@@ -291,7 +291,7 @@ export function projectHistory(entries, options = {}) {
   let turn;
   const tools = new Map();
   const inputs = resume ? previous.inputs : new Map();
-  // Turns that start with input Pi took after an answer, which a single Remote turn may have recorded too.
+  // Turns that start with input Pi took after an answer, which a single Remote turn may have recorded too; a Codex steer stays in its turn.
   const answers = resume ? previous.answers : new Set();
   let ended = false;
   let answered = false;
@@ -312,7 +312,7 @@ export function projectHistory(entries, options = {}) {
     if ((role === 'user' && (ended || notices)) || (notice && ended) || otherTurn || shellTurn || !turn || separateCompaction) {
       // A notice that shows nothing leaves no turn, and passes its mark on.
       const carried = turn && !turn.items.length && answers.delete(turn.id);
-      if (carried || (answered && (role === 'user' || notice))) answers.add(entry.id);
+      if (carried || (answered && (notice || (role === 'user' && !entryMappings[entry.id]?.steer)))) answers.add(entry.id);
       ended = role !== 'user' && !notice;
       answered = false;
       notices = notice;
