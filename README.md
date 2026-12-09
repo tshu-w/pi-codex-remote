@@ -40,7 +40,10 @@ See [METHODS.md](METHODS.md) for supported interfaces.
 node scripts/update-protocol.mjs
 node scripts/methods-doc.mjs > METHODS.md
 npm test
+npm run test:min-pi
 ```
+
+`npm run test:min-pi` runs the tests and the type check again against the lowest Pi that `peerDependencies` allow, in a temporary copy, leaving `node_modules` and the lock file as they are; a change passes when both runs pass.
 
 ## License
 
