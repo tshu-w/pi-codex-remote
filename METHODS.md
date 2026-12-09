@@ -1,6 +1,6 @@
 # Codex app-server methods
 
-Generated from the Codex 0.172.0 schema and `src/methods.mjs`. 52 implemented, 11 empty, 127 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
+Generated from the Codex 0.172.0 schema and `src/methods.mjs`. 53 implemented, 11 empty, 126 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
 Empty methods return no resources; unimplemented requests return -32601. Wildcards cover methods not already listed above them.
 
 ## Sessions and history
@@ -54,6 +54,7 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | `modelProvider/*` | unimplemented |  |
 | `permissionProfile/list`, `configRequirements/read` | implemented | Only :danger-full-access; Pi permission hooks still apply; Only Pi execution without a Codex sandbox |
 | `config/read` | implemented | Current Pi model and thinking level; no Codex config layers |
+| `config/batchWrite` | implemented | Validates model and model_reasoning_effort only; Pi settings stay unchanged |
 | `skills/list` | implemented | Pi skills, read-only |
 | `experimentalFeature/list`, `hooks/list`, `plugin/list`, `plugin/installed`, `app/list`, `mcpServerStatus/list` | empty |  |
 | `config/*`, `experimentalFeature/*`, `windowsSandbox/*` | unimplemented |  |

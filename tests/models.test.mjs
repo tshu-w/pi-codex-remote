@@ -91,3 +91,31 @@ test('model/list gives other models the level Pi settings give them, else medium
   rpc.thinkingSettings = { defaultThinkingLevel: 'minimal', modelThinkingLevels: { 'fixture/configured': 'xhigh' } };
   assert.deepEqual(await efforts(), { current: 'low', configured: 'high', global: 'minimal', 'no-medium': 'minimal', plain: 'off' });
 });
+
+test('config/batchWrite validates model and effort defaults without changing Pi settings', async () => {
+  const models = [{ provider: 'fixture', id: 'plain' }, { provider: 'fixture', id: 'reasoning', reasoning: true }];
+  const requests = [];
+  const rpc = { state: { model: models[0] }, request: async method => { requests.push(method); return { models }; } };
+  const write = params => configHandlers['config/batchWrite'].call({ stateDir: '/state', probeRpc: async () => rpc }, params);
+  const edit = (keyPath, value) => ({ keyPath, value, mergeStrategy: 'replace' });
+  const ok = { filePath: '/state/config.toml', version: '0', status: 'ok' };
+  assert.deepEqual(await write({ edits: [edit('model', 'fixture/reasoning'), edit('model_reasoning_effort', 'high')] }), ok);
+  assert.deepEqual(await write({ edits: [edit('model_reasoning_effort', 'none')], filePath: '/state/config.toml', expectedVersion: '0', reloadUserConfig: true }), ok);
+  assert.deepEqual(requests, ['get_available_models'], 'only reads the model catalog');
+  let probed = false;
+  assert.deepEqual(await configHandlers['config/batchWrite'].call({ stateDir: '/state', probeRpc: async () => { probed = true; } }, { edits: [edit('model', null), edit('model_reasoning_effort', null)] }), ok);
+  assert.equal(probed, false, 'clearing defaults needs no model catalog');
+  for (const [params, message] of [
+    [{ edits: [edit('approval_policy', 'never')] }, /Unsupported config key/],
+    [{ edits: [edit('model', 'fixture/missing')] }, /unavailable in Pi/],
+    [{ edits: [edit('model_reasoning_effort', 'high')] }, /effort is unavailable/],
+    [{ edits: [edit('model_reasoning_effort', 'extreme')] }, /Unsupported reasoning effort/],
+    [{ edits: [], filePath: '/elsewhere/config.toml' }, /default config file/],
+    [{ edits: [], expectedVersion: '7' }, /expectedVersion/],
+    [{ edits: [], filePath: '' }, /default config file/],
+    [{ edits: [], reloadUserConfig: 'yes' }, /reloadUserConfig/],
+    [{ edits: [{ keyPath: 'model', mergeStrategy: 'replace' }] }, /non-empty string or null/],
+    [{ edits: [{ ...edit('model', null), mergeStrategy: 'merge' }] }, /mergeStrategy/],
+    [{ edits: [edit('model', 'fixture/%E0')] }, /provider-qualified/],
+  ]) await assert.rejects(write(params), error => error.code === -32602 && message.test(error.message));
+});

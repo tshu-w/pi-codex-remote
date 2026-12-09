@@ -46,7 +46,7 @@ export const threadsHandlers = {
     const cwds = params.cwd ? new Set(Array.isArray(params.cwd) ? params.cwd : [params.cwd]) : null;
     const records = [...this.catalog.values()].filter(record => Boolean(this.meta.archives[record.id]) === Boolean(params.archived) && (!cwds || cwds.has(record.cwd)) && (!params.searchTerm || `${record.name ?? ''} ${record.firstMessage ?? ''}`.toLowerCase().includes(params.searchTerm.toLowerCase())));
     if (params.parentThreadId && params.ancestorThreadId) throw invalid('parentThreadId and ancestorThreadId cannot be combined.');
-    if (params.sortKey != null && !['created_at', 'updated_at', 'recency_at'].includes(params.sortKey)) throw invalid(`Unsupported sortKey ${JSON.stringify(typeof params.sortKey === 'string' ? params.sortKey.slice(0, 64) : typeof params.sortKey)}; use created_at, updated_at, or recency_at.`);
+    if (params.sortKey != null && !['created_at', 'updated_at', 'recency_at', 'section_position'].includes(params.sortKey)) throw invalid(`Unsupported sortKey ${JSON.stringify(typeof params.sortKey === 'string' ? params.sortKey.slice(0, 64) : typeof params.sortKey)}; use created_at, updated_at, recency_at, or section_position.`);
     let filtered = records.filter(record => {
       if (params.modelProviders?.length && !params.modelProviders.includes('custom')) return false;
       if (params.sourceKinds?.length) {
@@ -75,7 +75,8 @@ export const threadsHandlers = {
       const anchor = typeof params.cursor === 'string' ? params.cursor.replace(/^(after|at):/, '') : null;
       filtered = filtered.filter(record => this.threadStatus(record.id).type === 'active' || record.id === anchor);
     }
-    const key = ['updated_at', 'recency_at'].includes(params.sortKey) ? 'modified' : 'created';
+    // Pi has no thread sections, so section_position falls back to recency.
+    const key = ['updated_at', 'recency_at', 'section_position'].includes(params.sortKey) ? 'modified' : 'created';
     filtered.sort((a, b) => new Date(b[key]) - new Date(a[key]) || a.id.localeCompare(b.id));
     if (params.sortDirection === 'asc') filtered.reverse();
     else if (params.sortDirection != null && params.sortDirection !== 'desc') throw invalid('sortDirection must be asc or desc.');
@@ -158,6 +159,11 @@ export const threadsHandlers = {
   async 'thread/settings/update'(params, emit) { return this.updateThreadSettings(params, emit); },
   async 'thread/loaded/list'(params) { return offsetPage([...this.loaded.keys()], params, Math.max(this.loaded.size, 1)); },
   async 'thread/turns/list'(params) {
+    if (params.limit != null) {
+      if (!Number.isInteger(params.limit) || params.limit < 0) throw invalid('limit must be a non-negative integer.');
+      // As Codex, clamp to at least one turn so pagination always advances.
+      params = { ...params, limit: Math.min(Math.max(params.limit, 1), 500) };
+    }
     await this.thread(params.threadId);
     let turns = await this.turns(params.threadId);
     // Before opening an Agent the app reads its parent's turns without items, 100 at a time from the first; it starts at the latest ones.

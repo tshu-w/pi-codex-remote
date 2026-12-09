@@ -41,6 +41,7 @@ const features = [
     ['modelProvider/*'],
     ['permissionProfile/list', 'configRequirements/read'],
     ['config/read'],
+    ['config/batchWrite'],
     ['skills/list'],
     ['experimentalFeature/list', 'hooks/list', 'plugin/list', 'plugin/installed', 'app/list', 'mcpServerStatus/list'],
     ['config/*', 'experimentalFeature/*', 'windowsSandbox/*'],

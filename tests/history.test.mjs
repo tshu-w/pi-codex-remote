@@ -6,6 +6,7 @@ import test from 'node:test';
 import { model, setup } from './harness.mjs';
 import { historyCursor, historyPage } from '../src/pages.mjs';
 import { matches } from '../src/handlers/history.mjs';
+import { threadsHandlers } from '../src/handlers/threads.mjs';
 import { Protocol } from '../src/protocol.mjs';
 
 test('filtered history pages preserve anchors and stop after finding the next page', () => {
@@ -330,4 +331,27 @@ test('matches preserves Unicode and surrogate boundaries in both modes', () => {
   assert.deepEqual(matches('no hit', 'needle', { first: true }), []);
   assert.deepEqual(matches('😀😀 😀😀', '\ude00\ud83d'), [[0, 4], [5, 9]]);
   assert.deepEqual(matches('İ İ', '\u0307'), [[0, 1], [2, 3]]);
+});
+
+test('thread/turns/list accepts uint32 limits, clamping them to a nonempty bounded page', async () => {
+  const turns = Array.from({ length: 600 }, (_, index) => ({ id: `turn-${index}`, items: [] }));
+  const protocol = { thread: async () => ({}), turns: async () => [...turns], historyContext: threadId => ({ threadId, scope: 'turns' }) };
+  const list = limit => threadsHandlers['thread/turns/list'].call(protocol, { threadId: 'thread', limit, itemsView: 'notLoaded' });
+  const empty = await list(0);
+  assert.deepEqual(empty.data.map(turn => turn.id), ['turn-599']);
+  assert.ok(empty.nextCursor);
+  assert.equal((await list(501)).data.length, 500);
+  for (const limit of [-1, 1.5, '1']) await assert.rejects(list(limit), error => error.code === -32602);
+});
+
+test('thread/list sorts section_position by recency', async () => {
+  const catalog = new Map([
+    ['old', { id: 'old', created: '2026-01-02T00:00:00Z', modified: '2026-01-03T00:00:00Z' }],
+    ['new', { id: 'new', created: '2026-01-01T00:00:00Z', modified: '2026-01-04T00:00:00Z' }],
+  ]);
+  const protocol = { catalog, meta: { archives: {} }, thread: async id => ({ id }) };
+  const list = sortKey => threadsHandlers['thread/list'].call(protocol, { useStateDbOnly: true, sortKey });
+  assert.deepEqual((await list('section_position')).data.map(thread => thread.id), ['new', 'old']);
+  assert.deepEqual((await list('created_at')).data.map(thread => thread.id), ['old', 'new']);
+  await assert.rejects(list('position'), error => error.code === -32602 && /section_position/.test(error.message));
 });

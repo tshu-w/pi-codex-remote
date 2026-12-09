@@ -57,7 +57,8 @@ export function modelIdentity(key) {
   if (!key) return undefined;
   const slash = key.indexOf('/');
   if (slash < 1) throw invalid('Choose a provider-qualified Pi model from model/list.');
-  return { provider: decodeURIComponent(key.slice(0, slash)), modelId: decodeURIComponent(key.slice(slash + 1)) };
+  try { return { provider: decodeURIComponent(key.slice(0, slash)), modelId: decodeURIComponent(key.slice(slash + 1)) }; }
+  catch { throw invalid('Choose a provider-qualified Pi model from model/list.'); }
 }
 export function inputPrompt(input = [], attachments, owner) {
   if (!Array.isArray(input)) throw invalid('input must be an array.');

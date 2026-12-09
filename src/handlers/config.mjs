@@ -1,7 +1,7 @@
 import { platform } from 'node:os';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { protocolMethods } from '../schema.mjs';
-import { clampEffort, modelKey, invalid, supportedEfforts } from '../codex.mjs';
+import { clampEffort, executionSettings, modelIdentity, modelKey, invalid, supportedEfforts } from '../codex.mjs';
 import { offsetPage } from '../pages.mjs';
 import { sessionSettings } from '../history.mjs';
 
@@ -30,6 +30,34 @@ export const configHandlers = {
       },
       origins: {}, layers: params.includeLayers ? [] : null,
     };
+  },
+  // Validates model and effort defaults as Codex would write them, but keeps Pi's settings unchanged.
+  async 'config/batchWrite'(params) {
+    const filePath = join(this.stateDir, 'config.toml');
+    const version = '0';
+    if (!Array.isArray(params.edits)) throw invalid('edits must be an array.');
+    if (params.filePath != null && (typeof params.filePath !== 'string' || !params.filePath || resolve(params.filePath) !== filePath)) throw invalid('Only the default config file is supported.');
+    if (params.reloadUserConfig != null && typeof params.reloadUserConfig !== 'boolean') throw invalid('reloadUserConfig must be a boolean.');
+    if (params.expectedVersion != null && params.expectedVersion !== version) throw invalid(`expectedVersion must be ${version} or omitted.`);
+    const values = {};
+    for (const edit of params.edits) {
+      if (!['model', 'model_reasoning_effort'].includes(edit?.keyPath)) throw invalid(`Unsupported config key: ${String(edit?.keyPath).slice(0, 64)}`);
+      if (!['replace', 'upsert'].includes(edit.mergeStrategy)) throw invalid('mergeStrategy must be replace or upsert.');
+      if (!Object.hasOwn(edit, 'value') || (edit.value !== null && (typeof edit.value !== 'string' || !edit.value))) throw invalid(`${edit.keyPath} must be a non-empty string or null.`);
+      values[edit.keyPath] = edit.value;
+    }
+    const effort = executionSettings({ effort: values.model_reasoning_effort });
+    const identity = modelIdentity(values.model);
+    if (!identity && effort == null) return { filePath, version, status: 'ok' };
+    const rpc = await this.probeRpc();
+    let model = rpc.state.model;
+    if (identity) {
+      const { models } = await rpc.request('get_available_models');
+      model = models.find(each => each.provider === identity.provider && each.id === identity.modelId);
+      if (!model) throw invalid('Requested model is unavailable in Pi. Choose an available model from model/list.');
+    }
+    if (effort != null && !supportedEfforts(model).includes(effort)) throw invalid('Requested reasoning effort is unavailable for the selected Pi model.');
+    return { filePath, version, status: 'ok' };
   },
   async 'configRequirements/read'() {
     return { requirements: {

@@ -9,6 +9,7 @@ export const methodStatus = {
   'getAuthStatus': ['implemented', 'Legacy handshake; Pi manages authentication, no token is returned'],
   'modelProvider/capabilities/read': ['implemented', 'Codex provider capability flags are false; this does not restrict Pi tools'],
   'config/read': ['implemented', 'Current Pi model and thinking level; no Codex config layers'],
+  'config/batchWrite': ['implemented', 'Validates model and model_reasoning_effort only; Pi settings stay unchanged'],
   'configRequirements/read': ['implemented', 'Only Pi execution without a Codex sandbox'],
   'permissionProfile/list': ['implemented', 'Only :danger-full-access; Pi permission hooks still apply'],
   'model/list': ['implemented', 'Pi scope plus current/subscribed models; includeHidden or no scope returns all available models'],
