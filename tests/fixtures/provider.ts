@@ -61,7 +61,8 @@ export default function (pi) {
         details = { id: child.getSessionId(), name: args.name, queued: args.name === 'reviewer' };
       } else {
         const ids = [args.target].flat().map(target => children.get(target) ?? target);
-        details = args.action === 'abort' ? { id: ids[0], aborted: true }
+        details = args.action === 'interrupt' ? { id: ids[0], interrupted: true }
+          : args.action === 'abort' ? { id: ids[0], aborted: true }
           : args.action === 'send' ? (args.deliverAs === 'write' ? { ids } : { id: ids[0], queued: false })
           : args.action === 'wait' && args.target ? { pending: ids.map(id => ({ id, name: args.target })), timedOut: true }
           : args.action === 'wait' ? { results: ['First result', 'Second result'].map(result => ({ id: children.get('researcher'), name: 'researcher', state: 'completed', history: false, result })), pending: [] }
@@ -69,6 +70,7 @@ export default function (pi) {
       }
       const label = id => [...children].find(([, value]) => value === id)?.[0] + ' (' + id.slice(0, 8) + ')';
       const output = args.action === 'spawn' ? 'Agent ' + label(details.id) + (details.queued ? ' queued: all 3 slots are busy.' : ' started.')
+        : args.action === 'interrupt' ? 'Agent ' + label(details.id) + ' interrupted.'
         : args.action === 'abort' ? 'Agent ' + label(details.id) + ' aborted.'
         : args.action === 'send' ? (args.deliverAs === 'write' ? 'Write accepted by ' + details.ids.map(label).join(', ') : 'Input accepted by ' + label(details.id)) + '.'
         : args.action === 'wait' && args.target ? 'Wait timed out. Still pending: ' + details.pending.map(entry => label(entry.id)).join(', ')

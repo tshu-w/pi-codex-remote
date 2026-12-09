@@ -44,7 +44,7 @@ function collabToolItem(id, name, args, result, senderThreadId) {
   let agentsStates = {};
   if (args?.action === 'wait' && Array.isArray(details.results) && Array.isArray(details.pending) &&
       details.pending.every(validId) && details.results.every(entry => entry && validId(entry.id) &&
-        typeof entry.name === 'string' && ['completed', 'failed', 'aborted'].includes(entry.state) &&
+        typeof entry.name === 'string' && ['completed', 'failed', 'cancelled', 'aborted'].includes(entry.state) &&
         typeof entry.history === 'boolean' && (entry.result === undefined || typeof entry.result === 'string'))) {
     receiverThreadIds = [...new Set([...details.results.map(entry => entry.id), ...details.pending])];
     tool = 'wait';
@@ -77,7 +77,9 @@ function collabToolItem(id, name, args, result, senderThreadId) {
       validId(details.id) && typeof details.queued === 'boolean' && knownKeys(['id', 'queued'])) {
     receiverThreadIds = [details.id];
     tool = 'sendInput';
-  } else if (args?.action === 'abort' && validId(details.id) && details.aborted === true && knownKeys(['id', 'aborted'])) {
+  } else if ((args?.action === 'interrupt' && validId(details.id) && details.interrupted === true && knownKeys(['id', 'interrupted'])) ||
+      (args?.action === 'abort' && validId(details.id) && details.aborted === true && knownKeys(['id', 'aborted']))) {
+    // pi-agents' interrupt was abort before.
     receiverThreadIds = [details.id];
     tool = 'interruptAgent';
   } else return null;
@@ -171,17 +173,20 @@ export function noticeText({ customType, content, details }) {
   });
 }
 
+// pi-exec and pi-agents reported success as completed before succeeded.
+const succeeded = status => status === 'succeeded' || status === 'completed';
+
 export function noticeItems(id, message, { cwd = '', agents = [] } = {}) {
   const { customType, details } = message;
   const text = typeof message.content === 'string' ? message.content : toolOutput(message);
   if (customType === 'bash-result' && typeof details?.command === 'string') {
     const output = /\nOutput:\n\n([\s\S]*)\n<\/bash-result>$/.exec(text)?.[1] ?? text;
-    const code = details.status === 'completed' ? 0 : Number(/\n\nCommand exited with code (\d+)\n*$/.exec(output)?.[1]);
+    const code = succeeded(details.status) ? 0 : Number(/\n\nCommand exited with code (\d+)\n*$/.exec(output)?.[1]);
     return [{
       type: 'commandExecution', id, command: details.command, cwd, commandActions: [], aggregatedOutput: output,
       durationMs: Number.isFinite(details.seconds) ? Math.round(details.seconds * 1000) : null,
       exitCode: Number.isInteger(code) ? code : null, processId: null, pluginId: null, scriptPath: null,
-      source: 'agent', status: details.status === 'completed' ? 'completed' : 'failed',
+      source: 'agent', status: succeeded(details.status) ? 'completed' : 'failed',
     }];
   }
   // As Codex keeps messages between Agents in the model's context only, one another Agent sent shows nothing.
@@ -192,8 +197,8 @@ export function noticeItems(id, message, { cwd = '', agents = [] } = {}) {
       type: 'commandExecution', id: index ? `${id}:${index}` : id, command: `program ${result.id}`, cwd, commandActions: [],
       aggregatedOutput: result.notice ? [result.body, result.notice].filter(Boolean).join('\n\n') : result.body,
       durationMs: Number.isFinite(result.seconds) ? Math.round(result.seconds * 1000) : null,
-      exitCode: result.status === 'completed' ? 0 : 1, processId: null, pluginId: null, scriptPath: null,
-      source: 'agent', status: result.status === 'completed' ? 'completed' : 'failed',
+      exitCode: succeeded(result.status) ? 0 : 1, processId: null, pluginId: null, scriptPath: null,
+      source: 'agent', status: succeeded(result.status) ? 'completed' : 'failed',
     }));
   }
   const resolved = results.map(result => agents.findLast(agent => typeof result.id === 'string' && agent.id.startsWith(result.id) && agent.name === result.name));

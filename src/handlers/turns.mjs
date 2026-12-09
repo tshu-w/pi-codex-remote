@@ -550,7 +550,7 @@ export const turnsMethods = {
       if (typeof spawned?.id === 'string' && typeof spawned.name === 'string') (rpc.agents ??= []).push({ id: spawned.id, name: spawned.name });
     } else if (event.type === 'tool_execution_start') {
       const item = toolItem(event.toolCallId, event.toolName, event.args, { cwd: rpc.cwd, senderThreadId: rpc.id });
-      const collab = event.toolName === 'agent' && ['spawn', 'send', 'abort', 'wait', 'list'].includes(event.args?.action);
+      const collab = event.toolName === 'agent' && ['spawn', 'send', 'interrupt', 'abort', 'wait', 'list'].includes(event.args?.action);
       if (!collab && !['read', 'edit', 'write'].includes(event.toolName) && !event.toolName.startsWith('mcp__')) this.startItem(active, item);
       active.tools.set(event.toolCallId, item);
       (active.toolInputs ??= new Map()).set(item.id, { name: event.toolName, args: event.args });

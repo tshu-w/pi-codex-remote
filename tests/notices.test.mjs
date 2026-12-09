@@ -24,7 +24,7 @@ const programResults = (id, ...values) => notice(id,
   values.map(([pid, status, body, extra = {}]) => {
     const seconds = 'seconds' in extra ? extra.seconds : 1.5;
     const wall = Number.isFinite(seconds) ? `Wall time ${seconds} seconds\n` : '';
-    return `<program-result id="${pid}" status="${status}">\nScript ${status === 'completed' ? 'completed' : 'failed'}\n${wall}Output:\n${body}\n</program-result>${extra.notice ? `\n\n${extra.notice}` : ''}`;
+    return `<program-result id="${pid}" status="${status}">\nScript ${['succeeded', 'completed'].includes(status) ? 'completed' : 'failed'}\n${wall}Output:\n${body}\n</program-result>${extra.notice ? `\n\n${extra.notice}` : ''}`;
   }).join('\n\n'),
   'pi-agents',
   { delivery: 'followUp', results: values.map(([pid, status, body, extra = {}]) => ({ id: pid, status, ...('seconds' in extra ? {} : { seconds: 1.5 }), body, ...extra })) });
@@ -76,13 +76,13 @@ test('notices join a running turn and open their own turn after an answer', () =
 test('notices show as the steps they report, as a header and their body, or not at all', () => {
   const turns = projectTurns(chain([
     spawned('a'), spawned('b'), user('u1', 'go'), assistant('a1', 'toolUse', [call('c1')]), result('c1'),
-    bashResult('n1', 'completed', 'ok\n'), bashResult('n2', 'failed', 'oops\n\nCommand exited with code 2'),
+    bashResult('n1', 'succeeded', 'ok\n'), bashResult('n2', 'failed', 'oops\n\nCommand exited with code 2'),
     results('n3', ['a', 'completed', '**first**'], ['b', 'aborted', 'second']),
     // Without a record of the Agent, the result reads as text.
     results('n4', ['c', 'completed', 'third']),
     notice('n5', '<agent-message name="a" id="0a" note="Reply with send">\nhi\n</agent-message>', 'pi-agents', { delivery: 'followUp', sender: { id: '0a', name: 'a' } }),
     notice('n7', '<agent-message name="a" id="0a">\nbye\n</agent-message>'),
-    programResults('n8', ['p1', 'completed', '{"ok":true}'], ['p2', 'failed', 'boom', { seconds: undefined, notice: '[truncated]' }]),
+    programResults('n8', ['p1', 'succeeded', '{"ok":true}'], ['p2', 'failed', 'boom', { seconds: undefined, notice: '[truncated]' }]),
     notice('n6', [text('Ran `/program x`'), { type: 'image', mimeType: 'image/png', data: 'AA==' }], 'pi-agents-program'),
   ]), { cwd: '/work' });
   const items = turns[0].items.slice(2);

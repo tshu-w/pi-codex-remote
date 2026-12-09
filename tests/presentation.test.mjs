@@ -92,6 +92,8 @@ test('phone tool cards and message phases retain their contents after reopening 
   for (const [args, tool, receivers] of [
     [{ action: 'send', target: 'researcher', message: 'Continue' }, 'sendInput', [children[0]]],
     [{ action: 'send', target: ['researcher', 'reviewer'], message: 'Notice', deliverAs: 'write' }, 'sendMessage', children],
+    [{ action: 'interrupt', target: 'reviewer' }, 'interruptAgent', [children[1]]],
+    // Sessions of older pi-agents recorded abort.
     [{ action: 'abort', target: 'reviewer' }, 'interruptAgent', [children[1]]],
     [{ action: 'wait', target: 'researcher' }, 'wait', [children[0]]],
   ]) {
