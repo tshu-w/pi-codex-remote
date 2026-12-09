@@ -276,8 +276,10 @@ test('a compaction that starts while a notice turn records its entries completes
   const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
   await client.turn(thread.id, 'first');
   const rpc = await protocol.rpc(thread.id);
+  // In use, as a client request holds it, so that the daemon does not release the idle thread this test drives directly.
+  protocol.inUse.set(thread.id, 1);
   const { saveMetadata: save } = protocol, { receive } = rpc;
-  t.after(() => { protocol.saveMetadata = save; rpc.receive = receive; });
+  t.after(() => { protocol.saveMetadata = save; rpc.receive = receive; protocol.inUse.delete(thread.id); });
   // Pi compacts while the turn saves its entry mappings, and its end is held until the turn has settled.
   let held, compacted;
   rpc.receive = function (record) {
