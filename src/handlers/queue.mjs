@@ -113,7 +113,10 @@ export const queueMethods = {
 
   async queuePause(threadId) {
     const queue = this.meta.queues?.[threadId] ?? emptyQueue();
-    if (!queue.paused) await this.saveQueue(threadId, { ...queue, paused: true });
+    if (queue.paused) return;
+    // The pause holds in memory even if writing it fails, until turn/start or thread/queue/start resumes the queue.
+    (this.meta.queues ??= {})[threadId] = { ...queue, paused: true };
+    await this.saveMetadata();
   },
 
   async queueResume(threadId) {
@@ -128,6 +131,8 @@ export const queueMethods = {
 
   scheduleQueue(threadId, pause = false) {
     if (this.queueClosing || !this.meta.queues?.[threadId]) return;
+    // A scheduleQueue() that already waits for the mutation must not dispatch before this pause is written.
+    if (pause) (this.queuePausing ??= new Set()).add(threadId);
     void (async () => {
       let releaseMutation;
       try {
@@ -135,12 +140,13 @@ export const queueMethods = {
         if (this.queueClosing) return;
         if (pause) { await this.queuePause(threadId); return; }
         const queue = this.meta.queues?.[threadId];
-        if (!queue?.items.length || queue.paused || this.active.has(threadId) || !this.meta.owned?.[threadId] || this.meta.trashed?.[threadId] || this.meta.archives?.[threadId]) return;
+        if (!queue?.items.length || queue.paused || this.queuePausing?.has(threadId) || this.active.has(threadId) || !this.meta.owned?.[threadId] || this.meta.trashed?.[threadId] || this.meta.archives?.[threadId]) return;
         await this.dispatchQueue(threadId);
       } catch (error) {
         this.notify(threadId, 'error', { threadId, turnId: this.meta.queues?.[threadId]?.intent?.turnId ?? '', willRetry: false,
           error: { message: error.message, additionalDetails: null, codexErrorInfo: null } });
       } finally {
+        if (pause) this.queuePausing.delete(threadId);
         releaseMutation?.();
         void this.releaseIdle();
       }

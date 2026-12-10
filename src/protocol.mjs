@@ -46,6 +46,7 @@ export class Protocol {
     this.subscribers = new Map();
     this.notificationFilters = new Map();
     this.notificationBarriers = new Map();
+    this.turnHolds = new Map();
     this.mutating = new Set();
     this.mutationQueues = new Map();
     this.active = new Map();
@@ -88,6 +89,15 @@ export class Protocol {
   }
 
   notify(threadId, method, params) {
+    // A turn's notifications, and those without a turn sent while it is the latest, wait for the turns before it (nextTurn).
+    const hold = this.turnHolds.get(threadId);
+    if (hold) {
+      const turnId = params.turnId ?? params.turn?.id;
+      if ((hold.turns.find(turn => turn.id === turnId) ?? hold.turns.at(-1)) !== hold.turns[0]) {
+        hold.pending.push([method, structuredClone(params)]);
+        return;
+      }
+    }
     const listeners = threadId == null ? new Set([...this.notificationFilters.keys(), ...[...this.subscribers.values()].flatMap(listeners => [...listeners])]) : this.subscribers.get(threadId) ?? [];
     const barrier = this.notificationBarriers.get(threadId);
     checkSchema({ method, params });

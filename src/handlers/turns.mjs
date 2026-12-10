@@ -25,7 +25,7 @@ export const turnsHandlers = {
     const drop = () => { for (let turn = active; turn; turn = turn.next) if (turn.users.includes(user)) turn.users.splice(turn.users.indexOf(user), 1); };
     const steering = active.inputs.then(async () => {
       if (!await active.acceptance) throw invalid('The initial prompt was not accepted.');
-      if (active.interrupted || active.finished) throw invalidRequest('no active turn to steer');
+      if (active.interrupted || active.finished || active.split) throw invalidRequest('no active turn to steer');
       active.users.push(user);
       try {
         const response = await active.rpc.request('steer', prompt);
@@ -138,6 +138,7 @@ export const turnsMethods = {
     active.acceptance = new Promise(resolve => { active.accept = resolve; });
     active.inputs = Promise.resolve();
     this.active.set(params.threadId, active);
+    this.turnHolds.get(params.threadId)?.turns.push({ id: turnId });
     try {
       const { entries } = await this.rpcEntries(rpc);
       this.rememberAgents(rpc, entries);
@@ -276,6 +277,7 @@ export const turnsMethods = {
       startedAt: Date.now(), acceptance: Promise.resolve(true), inputs: Promise.resolve(),
     };
     this.active.set(rpc.id, active);
+    this.turnHolds.get(rpc.id)?.turns.push({ id: turnId });
     this.notify(rpc.id, 'thread/status/changed', { threadId: rpc.id, status: { type: 'active', activeFlags: [] } });
     this.notify(rpc.id, 'turn/started', { threadId: rpc.id, turn: { ...active.turn, items: [], itemsView: 'notLoaded' } });
     return active;
@@ -284,15 +286,22 @@ export const turnsMethods = {
   startExternalTurn(rpc, ended = 0) {
     const active = this.startOperationTurn(rpc);
     Object.assign(active, { external: true, messageIndex: -1 });
+    this.readPriorEntries(active, ended);
+    return active;
+  },
+
+  // The entries before a turn Pi started: all but the last `ended` messages and those written since.
+  readPriorEntries(active, ended) {
+    const { rpc } = active;
     const started = rpc.messageEnds - ended;
     active.inputs = this.rpcEntries(rpc).then(snapshot => {
       this.rememberAgents(rpc, snapshot.entries);
       const written = rpc.messageEndsAt.get(snapshot) - started;
       const messages = snapshot.entries.filter(entry => ['message', 'custom_message'].includes(entry.type));
       const own = new Set(messages.slice(messages.length - written).map(entry => entry.id));
-      active.priorEntries = new Set(snapshot.entries.filter(entry => !own.has(entry.id)).map(entry => entry.id));
+      // A compaction turn's own compaction may end before this read returns; mapCompaction matches it by its result.
+      active.priorEntries = new Set(snapshot.entries.filter(entry => !own.has(entry.id) && !(active.kind === 'compaction' && entry.type === 'compaction')).map(entry => entry.id));
     }, error => { active.error = error.message; });
-    return active;
   },
 
   async joinExternalTurn(rpc) {
@@ -321,9 +330,24 @@ export const turnsMethods = {
   },
 
   // Ends a turn whose run goes on, and continues the run in a new turn from the input that just arrived.
+  // The ended turn completes once its inputs, such as an Agent card's read, land; until then the client gets
+  // none of the new turn's notifications.
   nextTurn(active) {
     const users = active.users.splice(active.observedUsers ?? 0);
-    this.finishNotification(active);
+    const { id } = active.rpc;
+    // Only this completes the turn now, and no steer still waiting for its inputs reaches Pi.
+    active.split = true;
+    if (!this.turnHolds.has(id)) this.turnHolds.set(id, { turns: [{ id: active.turn.id }], pending: [] });
+    void (async () => {
+      try {
+        let inputs;
+        do {
+          inputs = active.inputs;
+          await inputs;
+        } while (inputs !== active.inputs);
+      } catch (error) { active.error = error.message; }
+      this.finishNotification(active, true);
+    })();
     const next = this.startExternalTurn(active.rpc, 1);
     Object.assign(next, { users, external: active.external });
     active.next = next;
@@ -378,7 +402,8 @@ export const turnsMethods = {
 
   mapCompaction(active, item, result, entries) {
     if (Object.values(this.meta.entries).some(value => value.itemId === item.id)) return false;
-    const entry = entries.find(entry => entry.type === 'compaction' && !active.priorEntries?.has(entry.id) && !this.meta.entries[entry.id]?.itemId && entry.summary === result.summary && entry.firstKeptEntryId === result.firstKeptEntryId);
+    // The latest match: an older compaction with the same result may be unmapped, and a compaction turn does not count it as prior.
+    const entry = entries.findLast(entry => entry.type === 'compaction' && !active.priorEntries?.has(entry.id) && !this.meta.entries[entry.id]?.itemId && entry.summary === result.summary && entry.firstKeptEntryId === result.firstKeptEntryId);
     if (!entry) return false;
     this.meta.entries[entry.id] = {
       itemId: item.id, turnId: active.turn.id,
@@ -427,7 +452,11 @@ export const turnsMethods = {
       return;
     }
     if (event.type === 'compaction_start') {
-      const operation = active ?? this.startOperationTurn(rpc, 'compaction');
+      let operation = active;
+      if (!operation) {
+        operation = this.startOperationTurn(rpc, 'compaction');
+        this.readPriorEntries(operation, 0);
+      }
       operation.compactionItem = this.startItem(operation, { type: 'contextCompaction', id: randomUUID() });
       return;
     }
@@ -622,8 +651,22 @@ export const turnsMethods = {
     return active.finishing;
   },
 
-  finishNotification(active) {
-    if (active.finished) return;
+  // Notifications of a turn that a held turn precedes wait in the hold until the turns before it complete.
+  releaseTurn(active) {
+    const { id } = active.rpc;
+    const hold = this.turnHolds.get(id);
+    const held = hold?.turns.find(turn => turn.id === active.turn.id);
+    if (!held) return;
+    held.completed = true;
+    while (hold.turns[0]?.completed) {
+      hold.turns.shift();
+      if (hold.turns.length < 2 && !hold.turns[0]?.completed) this.turnHolds.delete(id);
+      for (const [method, params] of hold.pending.splice(0)) this.notify(id, method, params);
+    }
+  },
+
+  finishNotification(active, split = false) {
+    if (active.finished || (active.split && !split)) return;
     active.finished = true;
     active.turn.status = active.interrupted ? 'interrupted' : active.error ? 'failed' : 'completed';
     active.turn.error = active.turn.status === 'failed' ? { message: active.error, additionalDetails: null, codexErrorInfo: null } : null;
@@ -638,7 +681,9 @@ export const turnsMethods = {
       this.notify(active.rpc.id, 'error', { threadId: active.rpc.id, turnId: active.turn.id, willRetry: false, error: active.turn.error });
     }
     this.notify(active.rpc.id, 'turn/completed', { threadId: active.rpc.id, turn });
-    this.notify(active.rpc.id, 'thread/status/changed', { threadId: active.rpc.id, status: { type: this.loaded.has(active.rpc.id) ? 'idle' : 'notLoaded' } });
+    // A turn nextTurn() ended completes while the next one runs.
+    if (!this.active.has(active.rpc.id)) this.notify(active.rpc.id, 'thread/status/changed', { threadId: active.rpc.id, status: { type: this.loaded.has(active.rpc.id) ? 'idle' : 'notLoaded' } });
+    this.releaseTurn(active);
     this.queueFinished(active);
     void this.releaseIdle();
   },

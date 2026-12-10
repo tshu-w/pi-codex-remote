@@ -733,3 +733,160 @@ test('interrupt, compact steer, and draining errors match native Codex contracts
   assert.equal(protocol.meta.queues[id].intent, undefined);
   assert.equal(protocol.meta.queues[id].items.length, 1);
 });
+
+// A visible notice, persisted as Pi does, right after its message_end.
+function notice(rpc, id, message) {
+  message = { display: true, timestamp: Date.now(), ...message };
+  rpc.emit({ type: 'message_end', message: { role: 'custom', ...message } });
+  rpc.entries.push({ type: 'custom_message', id, parentId: rpc.entries.at(-1)?.id ?? null, ...message, timestamp: new Date().toISOString() });
+}
+
+test('Agent cards whose read is pending show in their turn before it completes and before the next turn starts', async t => {
+  const { protocol, rpc, client, id, agents } = await setup(t, { children: 2 });
+  const request = rpc.request.bind(rpc);
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  rpc.request = async (type, params) => {
+    if (type === 'get_entries') await held;
+    return request(type, params);
+  };
+  // Two Agents' results open a turn in an idle Pi; their cards wait for the read that names the Agents.
+  const results = agents.map(agent => ({ name: agent.name, id: agent.id, status: 'completed', body: 'done' }));
+  notice(rpc, 'n1', { customType: 'pi-agents', details: { delivery: 'steer', results },
+    content: results.map(result => `<agent-result name="${result.name}" id="${result.id}" status="completed">\ndone\n</agent-result>`).join('\n\n') });
+  const { params: { turn } } = await client.notification('turn/started');
+  for (const agent of agents) rpc.entries.push({ type: 'custom', id: `s-${agent.name}`, parentId: rpc.entries.at(-1).id, timestamp: new Date().toISOString(), customType: 'pi-agents-agent', data: { id: agent.id, name: agent.name } });
+  // A terminal run answers, and a notice after the answer ends that turn before the read returns.
+  rpc.emit({ type: 'agent_start' });
+  rpc.message('u1', { role: 'user', content: 'from terminal', timestamp: Date.now() });
+  rpc.message('a1', { role: 'assistant', content: [{ type: 'text', text: 'ok' }], stopReason: 'stop', timestamp: Date.now() });
+  rpc.emit({ type: 'agent_settled' });
+  notice(rpc, 'n2', { customType: 'fixture-note', content: 'Navigation cancelled' });
+  await tick();
+  assert.deepEqual(client.records.filter(record => record.method === 'turn/started').map(record => record.params.turn.id), [turn.id]);
+  release();
+  const { params: { turn: next } } = await client.notification('turn/started', params => params.turn.id !== turn.id);
+  await client.notification('turn/completed', params => params.turn.id === next.id);
+  await protocol.active.get(id)?.finishing;
+  const completed = client.records.findIndex(record => record.method === 'turn/completed' && record.params.turn.id === turn.id);
+  const later = client.records.findIndex(record => record.params?.turnId === next.id || record.params?.turn?.id === next.id);
+  assert.ok(completed < later, 'the next turn starts after the ended one completes');
+  const live = client.records.filter(record => record.method === 'item/completed' && record.params.turnId === turn.id);
+  assert.ok(live.every(record => client.records.indexOf(record) < completed));
+  const cards = live.map(record => record.params.item).filter(item => item.type === 'subAgentActivity');
+  assert.deepEqual(cards.map(item => item.agentThreadId), agents.map(agent => agent.id));
+  const history = (await client.request('thread/turns/list', { threadId: id, itemsView: 'full', sortDirection: 'asc' })).data;
+  // Live, the cards follow the items Pi wrote after them while their read was pending.
+  assert.deepEqual(history.find(value => value.id === turn.id)?.items.map(item => item.id).sort(), live.map(record => record.params.item.id).sort());
+});
+
+test('a notice that joins a compaction Pi started itself is mapped to the item and turn it was shown in', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  rpc.message('u0', { role: 'user', content: 'earlier', timestamp: Date.now() });
+  rpc.state.isCompacting = true;
+  rpc.emit({ type: 'compaction_start', reason: 'threshold' });
+  const { params: { turn } } = await client.notification('turn/started');
+  notice(rpc, 'n1', { customType: 'fixture-note', content: 'Navigation cancelled' });
+  const result = { summary: 'Earlier context', firstKeptEntryId: 'u0', tokensBefore: 100 };
+  rpc.entries.push({ type: 'compaction', id: 'c1', parentId: 'n1', timestamp: new Date().toISOString(), ...result });
+  rpc.state.isCompacting = false;
+  rpc.emit({ type: 'compaction_end', reason: 'threshold', result, aborted: false, willRetry: false });
+  const completed = await client.notification('turn/completed', params => params.turn.id === turn.id);
+  await protocol.active.get(id)?.finishing;
+  assert.equal(completed.params.turn.status, 'completed');
+  const live = client.records.filter(record => record.method === 'item/completed' && record.params.turnId === turn.id).map(record => record.params.item);
+  assert.deepEqual(live.map(item => item.type), ['agentMessage', 'contextCompaction']);
+  const history = (await client.request('thread/turns/list', { threadId: id, itemsView: 'full', sortDirection: 'asc' })).data;
+  assert.deepEqual(history.find(value => value.id === turn.id)?.items.map(item => item.id), live.map(item => item.id));
+});
+
+test('a queued Codex turn that fails while another queue request saves pauses the queue before an earlier schedule dispatches', async t => {
+  const { protocol, rpc, id } = await setup(t);
+  protocol.meta.queues = { [id]: { items: [{ id: 'q2', clientUserMessageId: 'c2', input: [{ type: 'text', text: 'next' }] }], paused: false } };
+  const dispatched = [];
+  protocol.dispatchQueue = async threadId => { dispatched.push(threadId); };
+  // thread/queue/reorder holds the thread mutation while it saves, and thread/queue/add's scheduleQueue() waits behind it.
+  const releaseReorder = await protocol.acquireThreadMutation(id);
+  protocol.scheduleQueue(id);
+  // The Codex turn the queue started fails meanwhile.
+  protocol.queueFinished({ rpc, external: false, error: 'Pi model request failed' });
+  releaseReorder();
+  await waitFor(() => !protocol.mutationQueues.has(id), 'queue schedules settled');
+  assert.deepEqual(dispatched, []);
+  assert.equal(protocol.meta.queues[id].paused, true);
+});
+
+test('a compaction Pi started itself is mapped to its own entry when an older unmapped one has the same result', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  rpc.message('u0', { role: 'user', content: 'earlier', timestamp: Date.now() });
+  const result = { summary: 'Earlier context', firstKeptEntryId: 'u0', tokensBefore: 100 };
+  rpc.entries.push({ type: 'compaction', id: 'c0', parentId: 'u0', timestamp: new Date().toISOString(), ...result });
+  rpc.state.isCompacting = true;
+  rpc.emit({ type: 'compaction_start', reason: 'manual' });
+  const { params: { turn } } = await client.notification('turn/started');
+  rpc.entries.push({ type: 'compaction', id: 'c1', parentId: 'c0', timestamp: new Date().toISOString(), ...result });
+  rpc.state.isCompacting = false;
+  rpc.emit({ type: 'compaction_end', reason: 'manual', result, aborted: false, willRetry: false });
+  const completed = await client.notification('turn/completed', params => params.turn.id === turn.id);
+  await protocol.active.get(id)?.finishing;
+  assert.equal(completed.params.turn.status, 'completed');
+  const item = client.records.find(record => record.method === 'item/completed' && record.params.item.type === 'contextCompaction').params.item;
+  assert.equal(protocol.meta.entries.c1?.itemId, item.id);
+  assert.equal(protocol.meta.entries.c0, undefined);
+});
+
+test('a queue pause whose write fails still keeps later schedules from dispatching', async t => {
+  const { protocol, rpc, id } = await setup(t);
+  protocol.meta.queues = { [id]: { items: [{ id: 'q2', clientUserMessageId: 'c2', input: [{ type: 'text', text: 'next' }] }], paused: false } };
+  const dispatched = [];
+  protocol.dispatchQueue = async threadId => { dispatched.push(threadId); };
+  const save = protocol.saveMetadata;
+  t.after(() => { protocol.saveMetadata = save; });
+  protocol.saveMetadata = async () => { throw new Error('disk full'); };
+  const release = await protocol.acquireThreadMutation(id);
+  // The Codex turn the queue started fails, and a later thread/queue/add schedules the queue again.
+  protocol.queueFinished({ rpc, external: false, error: 'Pi model request failed' });
+  protocol.scheduleQueue(id);
+  release();
+  await waitFor(() => !protocol.mutationQueues.has(id), 'queue schedules settled');
+  assert.deepEqual(dispatched, []);
+  assert.equal(protocol.meta.queues[id].paused, true);
+});
+
+test('a turn that input after the answer ended completes even if its inputs fail, and releases the next turn', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  rpc.emit({ type: 'agent_start' });
+  const { params: { turn } } = await client.notification('turn/started');
+  const active = protocol.active.get(id);
+  active.inputs = active.inputs.then(() => { throw new Error('read failed'); });
+  rpc.message('u1', { role: 'user', content: 'from terminal', timestamp: Date.now() });
+  rpc.message('a1', { role: 'assistant', content: [{ type: 'text', text: 'ok' }], stopReason: 'stop', timestamp: Date.now() });
+  notice(rpc, 'n1', { customType: 'fixture-note', content: 'Navigation cancelled' });
+  const completed = await client.notification('turn/completed', params => params.turn.id === turn.id);
+  assert.equal(completed.params.turn.error?.message, 'read failed');
+  const { params: { turn: next } } = await client.notification('turn/started', params => params.turn.id !== turn.id);
+  rpc.emit({ type: 'agent_settled' });
+  await client.notification('turn/completed', params => params.turn.id === next.id);
+  assert.ok(client.records.indexOf(completed) < client.records.findIndex(record => record.params?.turn?.id === next.id));
+  assert.equal(protocol.turnHolds.has(id), false);
+});
+
+test('a steer still waiting for the inputs of a turn that input after the answer ended does not reach Pi', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  const { turn } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'What should I review?' }] });
+  rpc.emit({ type: 'agent_start' });
+  rpc.message('u1', { role: 'user', content: 'What should I review?', timestamp: Date.now() });
+  rpc.message('a1', { role: 'assistant', content: [{ type: 'text', text: 'tickler.org' }], stopReason: 'stop', timestamp: Date.now() });
+  const active = protocol.active.get(id);
+  let open;
+  const gate = active.inputs = new Promise(resolve => { open = resolve; });
+  const steer = client.raw('turn/steer', { threadId: id, expectedTurnId: turn.id, input: [{ type: 'text', text: 'And next week?' }] });
+  await waitFor(() => active.inputs !== gate, 'steer queued behind the inputs');
+  notice(rpc, 'n1', { customType: 'fixture-note', content: 'Navigation cancelled' });
+  open();
+  assert.deepEqual((await steer).error, { code: -32600, message: 'no active turn to steer' });
+  assert.ok(!rpc.requests.includes('steer'));
+  await client.notification('turn/completed', params => params.turn.id === turn.id);
+  rpc.emit({ type: 'agent_settled' });
+  await client.notification('turn/completed', params => params.turn.id !== turn.id);
+});
