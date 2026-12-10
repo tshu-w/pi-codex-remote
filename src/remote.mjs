@@ -14,7 +14,17 @@ const MAX_CLOSED_STREAMS = 256;
 // As Codex closes a remote client after 10 minutes without a message from it, a stream that long silent
 // drops its unacknowledged frames; it stays open, so it may still send and be answered.
 export const STREAM_IDLE_MS = 10 * 60 * 1000;
+export const REFUSED_RETRY_MS = 60 * 60 * 1000;
 const STREAM_SWEEP_MS = 30 * 1000;
+
+const isRefusedStatus = status => status === 401 || status === 403;
+
+function refusedError(kind, status) {
+  const message = kind === 'login'
+    ? `ChatGPT refused the login (HTTP ${status}). Sign in to Codex on this machine again, then run /codex-remote start.`
+    : `ChatGPT refused the connection (HTTP ${status}). If you removed this device in ChatGPT, run /codex-remote pair to pair again.`;
+  return Object.assign(new Error(message), { refused: kind, status, code: `HTTP_${status}` });
+}
 
 export function remotePaths(env = process.env) {
   const config = env.XDG_CONFIG_HOME || join(homedir(), '.config');
@@ -37,8 +47,8 @@ async function store(path, value) {
 }
 
 export class Remote {
-  constructor({ stateDir = remotePaths().state, authPath = remotePaths().auth, handle, fetchImpl = fetch, socketFactory = (url, options) => new WebSocket(url, options), onStatus = () => {}, disconnect = () => {}, now = Date.now }) {
-    Object.assign(this, { stateDir, authPath, handle, fetchImpl, socketFactory, onStatus, disconnect, now });
+  constructor({ stateDir = remotePaths().state, authPath = remotePaths().auth, handle, fetchImpl = fetch, socketFactory = (url, options) => new WebSocket(url, options), onStatus = () => {}, disconnect = () => {}, now = Date.now, wait = delay }) {
+    Object.assign(this, { stateDir, authPath, handle, fetchImpl, socketFactory, onStatus, disconnect, now, wait });
     this.pending = new Map();
     this.pendingByStream = new Map();
     this.unorderedPending = new WeakSet();
@@ -59,6 +69,8 @@ export class Remote {
     this.dispatcher = new Agent({ allowH2: false });
     this.status = 'stopped';
     this.saving = Promise.resolve();
+    this.wsRefusalRefreshed = false;
+    this.reconnectRequested = false;
   }
 
   async initialize() {
@@ -87,43 +99,97 @@ export class Remote {
     return this.saving;
   }
 
-  async post(endpoint, token, body, headers = {}) {
+  async post(endpoint, token, body, headers = {}, refusalKind = 'connection') {
     const response = await this.fetchImpl(`${BASE}${endpoint}`, {
       method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', ...headers },
       body: JSON.stringify(body), signal: AbortSignal.any([AbortSignal.timeout(30000), this.stopController.signal]),
       dispatcher: this.dispatcher,
     });
-    if (!response.ok) throw new Error(`Codex Remote relay ${endpoint}: HTTP ${response.status}`);
+    if (!response.ok) {
+      if (isRefusedStatus(response.status)) throw refusedError(refusalKind, response.status);
+      throw new Error(`Codex Remote relay ${endpoint}: HTTP ${response.status}`);
+    }
     return response.json();
   }
 
-  async enroll() {
-    this.enrolling ||= this.enrollOnce().finally(() => { this.enrolling = undefined; });
+  invalidateEnrollment(expected) {
+    if (this.state.enrollment && (!expected || this.state.enrollment === expected)) {
+      this.state.enrollment.expires_at = new Date(0).toISOString();
+    }
+  }
+
+  enroll({ reEnroll = false } = {}) {
+    if (reEnroll) {
+      if (this.reEnrolling) return this.reEnrolling;
+      const previous = this.enrolling;
+      const task = (previous ? previous.catch(() => {}) : Promise.resolve())
+        .then(() => this.enrollOnce({ reEnroll: true }))
+        .finally(() => {
+          if (this.reEnrolling === task) this.reEnrolling = undefined;
+          if (this.enrolling === task) this.enrolling = undefined;
+        });
+      this.reEnrolling = this.enrolling = task;
+      return task;
+    }
+    if (!this.enrolling) {
+      const task = this.enrollOnce().finally(() => {
+        if (this.enrolling === task) this.enrolling = undefined;
+      });
+      this.enrolling = task;
+    }
     return this.enrolling;
   }
 
-  async enrollOnce() {
+  async enrollOnce({ reEnroll = false } = {}) {
     const auth = await loadAuth(this.authPath);
-    const current = this.state.enrollment;
+    const previous = this.state.enrollment;
+    const current = reEnroll ? undefined : previous;
     if (current && current.accountId !== auth.accountId) throw new Error('Official login belongs to a different account.');
-    if (current?.accountId === auth.accountId && Date.parse(current.expires_at) > Date.now() + 5 * 60000) return current;
+    if (current?.accountId === auth.accountId && Date.parse(current.expires_at) > this.now() + 5 * 60000) return current;
     const headers = { 'chatgpt-account-id': auth.accountId, 'x-codex-installation-id': this.state.installationId, 'user-agent': `codex_cli_rs/${protocolMethods.version} (Mac OS; arm64)` };
     let enrollment;
     if (current?.accountId === auth.accountId) {
-      enrollment = await this.post('server/refresh', auth.accessToken, { server_id: current.server_id, installation_id: this.state.installationId }, headers);
+      enrollment = await this.post('server/refresh', auth.accessToken, { server_id: current.server_id, installation_id: this.state.installationId }, headers, 'connection');
       if (enrollment.server_id !== current.server_id || enrollment.environment_id !== current.environment_id) throw new Error('Codex Remote refresh returned a different device');
     } else {
-      enrollment = await this.post('server/enroll', auth.accessToken, { name: `${hostname()} · Pi`, os: process.platform, arch: process.arch, app_server_version: protocolMethods.version, installation_id: this.state.installationId }, headers);
+      enrollment = await this.post('server/enroll', auth.accessToken, { name: `${hostname()} · Pi`, os: process.platform, arch: process.arch, app_server_version: protocolMethods.version, installation_id: this.state.installationId }, headers, 'login');
     }
     if (!enrollment.server_id || !enrollment.remote_control_token || !Number.isFinite(Date.parse(enrollment.expires_at))) throw new Error('Invalid Codex Remote enrollment response');
+    const switched = reEnroll || (Boolean(previous) && previous.server_id !== enrollment.server_id);
+    if (switched) this.wsRefusalRefreshed = false;
     this.state.enrollment = { ...enrollment, accountId: auth.accountId };
     await this.persist();
+    if (switched) this.reconnect({ force: true });
+    else if (this.wakeController) this.reconnect();
     return this.state.enrollment;
   }
 
   async pair() {
-    const enrollment = await this.enroll();
-    const result = await this.post('server/pair', enrollment.remote_control_token, { manual_code: true });
+    let enrollment;
+    let reEnrolled = false;
+    const hadEnrollment = Boolean(this.state.enrollment);
+    try {
+      enrollment = await this.enroll();
+    } catch (error) {
+      if (!hadEnrollment || !error.refused) throw error;
+      enrollment = await this.enroll({ reEnroll: true });
+      reEnrolled = true;
+    }
+    let result;
+    try {
+      result = await this.post('server/pair', enrollment.remote_control_token, { manual_code: true });
+    } catch (error) {
+      if (!error.refused || reEnrolled) throw error;
+      this.invalidateEnrollment(enrollment);
+      try {
+        enrollment = await this.enroll();
+      } catch (refreshError) {
+        if (!refreshError.refused) throw refreshError;
+        enrollment = await this.enroll({ reEnroll: true });
+        reEnrolled = true;
+      }
+      result = await this.post('server/pair', enrollment.remote_control_token, { manual_code: true });
+    }
     if (result.server_id !== enrollment.server_id || result.environment_id !== enrollment.environment_id) throw new Error('Pairing returned a different device');
     const url = new URL('https://chatgpt.com/codex/pair');
     url.searchParams.set('pairing_code', result.pairing_code);
@@ -142,22 +208,70 @@ export class Remote {
     this.onStatus({ status, category, code: error?.cause?.code ?? error?.code });
   }
 
+  reconnect({ force = false } = {}) {
+    if (this.stopController.signal.aborted) return;
+    if (!force && this.status === 'connected') return;
+    const staleSocket = this.socket && this.socketEnrollment !== this.state.enrollment;
+    if (force && this.status === 'connected' && !staleSocket) return;
+    this.reconnectRequested = true;
+    this.wsRefusalRefreshed = false;
+    if (force && staleSocket) {
+      const socket = this.socket;
+      if (socket.readyState === WebSocket.OPEN) socket.close();
+      else socket.terminate();
+    }
+    if (this.wakeController) {
+      this.status = 'connecting';
+      this.error = undefined;
+      this.wakeController.abort();
+    }
+  }
+
   async run() {
     let retry = 1000;
     while (!this.stopController.signal.aborted) {
       let category = 'enrollment';
+      let waitMs = retry;
+      let usedEnrollment;
       try {
         this.setStatus('connecting');
-        const enrollment = await this.enroll();
+        usedEnrollment = await this.enroll();
         category = 'websocket';
-        await this.connect(enrollment);
+        await this.connect(usedEnrollment);
         retry = 1000;
+        this.wsRefusalRefreshed = false;
+        waitMs = retry;
       } catch (error) {
         if (this.stopController.signal.aborted) break;
         this.setStatus('disconnected', error, category);
+        if (error.refused) {
+          if (category === 'websocket' && !this.wsRefusalRefreshed) {
+            this.invalidateEnrollment(usedEnrollment);
+            this.wsRefusalRefreshed = true;
+          } else {
+            waitMs = REFUSED_RETRY_MS;
+          }
+        }
       }
-      try { await delay(retry, undefined, { signal: this.stopController.signal }); } catch { break; }
-      retry = Math.min(retry * 2, 30000);
+      if (this.reconnectRequested) {
+        this.reconnectRequested = false;
+        retry = 1000;
+        this.wsRefusalRefreshed = false;
+        continue;
+      }
+      const wake = this.wakeController = new AbortController();
+      try {
+        await this.wait(waitMs, undefined, { signal: AbortSignal.any([this.stopController.signal, wake.signal]) });
+      } catch {
+        if (this.stopController.signal.aborted) break;
+        this.reconnectRequested = false;
+        retry = 1000;
+        this.wsRefusalRefreshed = false;
+        continue;
+      } finally {
+        if (this.wakeController === wake) this.wakeController = undefined;
+      }
+      if (waitMs !== REFUSED_RETRY_MS) retry = Math.min(retry * 2, 30000);
     }
     this.setStatus('stopped');
   }
@@ -171,6 +285,7 @@ export class Remote {
     if (this.cursor) headers['x-codex-subscribe-cursor'] = this.cursor;
     const socket = this.socketFactory(BASE.replace('https:', 'wss:') + 'server', { headers, maxPayload: MAX_MESSAGE });
     this.socket = socket;
+    this.socketEnrollment = enrollment;
     await new Promise((resolve, reject) => {
       let open = false;
       let heartbeat;
@@ -184,6 +299,11 @@ export class Remote {
       socket.on('open', () => {
         open = true;
         clearTimeout(deadline);
+        if (this.state.enrollment && this.state.enrollment !== enrollment) {
+          socket.close();
+          return;
+        }
+        this.reconnectRequested = false;
         this.setStatus('connected');
         for (const frames of this.pending.values()) for (const frame of frames) this.sendFrame(frame);
         heartbeat = setInterval(() => socket.ping(), 20000);
@@ -195,10 +315,20 @@ export class Remote {
         this.tasks.add(task);
         task.finally(() => this.tasks.delete(task));
       });
+      socket.on('unexpected-response', (_request, response) => {
+        clearTimeout(deadline);
+        const status = response.statusCode;
+        reject(isRefusedStatus(status) ? refusedError('connection', status) : new Error(`Unexpected server response: ${status}`));
+        response.resume?.();
+        socket.terminate();
+      });
       socket.on('error', reject);
       socket.on('close', closeCode => {
         clearInterval(heartbeat); clearTimeout(deadline);
-        if (this.socket === socket) this.socket = undefined;
+        if (this.socket === socket) {
+          this.socket = undefined;
+          this.socketEnrollment = undefined;
+        }
         this.onStatus({ status: 'socket closed', category: this.closing ? 'shutdown' : closeCategory, closeCode });
         open ? resolve() : reject(new Error('Codex Remote closed before connecting'));
       });

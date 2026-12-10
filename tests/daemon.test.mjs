@@ -476,3 +476,150 @@ test('SIGTERM during handover stops the daemon without spawning a replacement', 
     }
   }
 });
+
+test('explicit start wakes a running daemon while automatic start leaves its backoff intact', async t => {
+  const dir = await temporary(t);
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = dir;
+  t.after(() => { if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous; });
+  const p = paths();
+  await mkdir(p.state, { recursive: true });
+  const requests = [];
+  const server = createServer(socket => {
+    readLine(socket, line => {
+      const request = JSON.parse(line);
+      requests.push(request);
+      socket.end(`${JSON.stringify({ result: { status: request.reconnect ? 'connecting' : 'disconnected' } })}\n`);
+    }, 4096);
+  });
+  await new Promise(resolve => server.listen(p.socket, resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+
+  const { start } = await import('../src/daemon.mjs');
+  const autoStatus = await start({ auto: true });
+  assert.equal(autoStatus.status, 'disconnected');
+  const explicitStatus = await start();
+  assert.equal(explicitStatus.status, 'connecting');
+  assert.deepEqual(requests, [
+    { action: 'status' },
+    { reconnect: true, action: 'status' },
+  ]);
+});
+
+test('serve invokes remote.reconnect only for status requests with reconnect set', async t => {
+  const dir = await temporary(t);
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = dir;
+  t.after(() => { if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous; });
+  const p = paths();
+  globalThis.codexRemoteReconnectCount = 0;
+  const url = new URL(`../src/daemon.mjs?${encodeURIComponent(t.name)}`, import.meta.url).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (context.parentURL !== url) return nextResolve(specifier, context);
+      const stubs = {
+        './remote.mjs': `export const remotePaths = () => ({ state: ${JSON.stringify(p.state)} });
+          export class Remote { status = 'disconnected'; error = 'refused'; pending = new Map(); pendingBytes = 0;
+            async initialize() {} run() { return Promise.resolve(); } async close() {}
+            reconnect() { globalThis.codexRemoteReconnectCount++; this.status = 'connecting'; this.error = undefined; } }`,
+        './protocol.mjs': `export class Protocol { ready = Promise.resolve(); active = new Map(); async close() {} }`,
+        './sessions.mjs': `export class Sessions { async close() {} }`,
+      };
+      return stubs[specifier] ? { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true } : nextResolve(specifier, context);
+    },
+  });
+  let serveDaemon;
+  let startDaemon;
+  let controlDaemon;
+  try { ({ serve: serveDaemon, start: startDaemon, control: controlDaemon } = await import(url)); }
+  finally { hooks.deregister(); }
+
+  const serving = serveDaemon();
+  try {
+    for (let i = 0; i < 100; i++) {
+      try { await controlDaemon('status', p); break; }
+      catch { await new Promise(resolve => setTimeout(resolve, 10)); }
+    }
+    const autoResult = await startDaemon({ auto: true });
+    assert.equal(autoResult.status, 'disconnected');
+    assert.equal(globalThis.codexRemoteReconnectCount, 0);
+    const explicitResult = await startDaemon();
+    assert.equal(explicitResult.status, 'connecting');
+    assert.equal(explicitResult.error, undefined);
+    assert.equal(globalThis.codexRemoteReconnectCount, 1);
+  } finally {
+    await controlDaemon('stop', p).catch(() => {});
+    await serving.catch(() => {});
+    delete globalThis.codexRemoteReconnectCount;
+  }
+});
+
+test('serve starts remote.run before listening so initial status is never stopped', async t => {
+  const dir = await temporary(t);
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = dir;
+  t.after(() => { if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous; });
+  const p = paths();
+  const url = new URL(`../src/daemon.mjs?${encodeURIComponent(t.name)}`, import.meta.url).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (context.parentURL !== url) return nextResolve(specifier, context);
+      const stubs = {
+        './remote.mjs': `export const remotePaths = () => ({ state: ${JSON.stringify(p.state)} });
+          export class Remote { status = 'stopped'; pending = new Map(); pendingBytes = 0;
+            async initialize() {} run() { this.status = 'connecting'; return Promise.resolve(); } async close() {} reconnect() {} }`,
+        './protocol.mjs': `export class Protocol { ready = Promise.resolve(); active = new Map(); async close() {} }`,
+        './sessions.mjs': `export class Sessions { async close() {} }`,
+      };
+      return stubs[specifier] ? { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true } : nextResolve(specifier, context);
+    },
+  });
+  let serveDaemon;
+  let controlDaemon;
+  try { ({ serve: serveDaemon, control: controlDaemon } = await import(url)); }
+  finally { hooks.deregister(); }
+
+  const serving = serveDaemon();
+  try {
+    let status;
+    for (let i = 0; i < 100; i++) {
+      try { status = await controlDaemon('status', p); break; }
+      catch { await new Promise(resolve => setTimeout(resolve, 10)); }
+    }
+    assert.equal(status.status, 'connecting');
+  } finally {
+    await controlDaemon('stop', p).catch(() => {});
+    await serving.catch(() => {});
+  }
+});
+
+test('control allows 180s for pair while keeping 35s for other commands', async t => {
+  const dir = await temporary(t);
+  const statePaths = { socket: join(dir, 'control.sock') };
+  const sockets = [];
+  const server = createServer(socket => { sockets.push(socket); });
+  await new Promise(resolve => server.listen(statePaths.socket, resolve));
+  t.after(() => {
+    for (const s of sockets) s.destroy();
+    return new Promise(resolve => server.close(resolve));
+  });
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { control } = await import('../src/daemon.mjs');
+  const statusReq = control('status', statePaths);
+  const pairReq = control('pair', statePaths);
+  let pairSettled = false;
+  pairReq.then(() => { pairSettled = true; }, () => { pairSettled = true; });
+
+  t.mock.timers.tick(35000);
+  await assert.rejects(statusReq, /control request timed out/);
+  await drain();
+  assert.equal(pairSettled, false, 'pair must not time out at 35s');
+
+  t.mock.timers.tick(144999);
+  await drain();
+  assert.equal(pairSettled, false, 'pair must not time out before 180s');
+
+  t.mock.timers.tick(1);
+  await assert.rejects(pairReq, /control request timed out/);
+});

@@ -141,7 +141,7 @@ export function readLine(socket, onLine, limit = Infinity) {
 export function control(action, statePaths = paths(), params = {}) {
   return new Promise((resolve, reject) => {
     const socket = createConnection(statePaths.socket);
-    const timer = setTimeout(() => { socket.destroy(); reject(new Error('Codex Remote control request timed out')); }, 35000);
+    const timer = setTimeout(() => { socket.destroy(); reject(new Error('Codex Remote control request timed out')); }, action === 'pair' ? 180000 : 35000);
     let answered = false;
     socket.on('connect', () => socket.write(`${JSON.stringify({ ...params, action })}\n`));
     readLine(socket, line => {
@@ -159,7 +159,7 @@ export function control(action, statePaths = paths(), params = {}) {
 
 export async function start({ auto = false, shouldStart = () => true } = {}) {
   const p = paths();
-  try { return await control('status', p); }
+  try { return await control('status', p, auto ? {} : { reconnect: true }); }
   catch (error) { if (!['ENOENT', 'ECONNREFUSED'].includes(error.code)) throw error; }
   await mkdir(p.state, { recursive: true, mode: 0o700 });
   if ((await stat(p.log).catch(() => undefined))?.size > MAX_LOG) await rename(p.log, `${p.log}.1`).catch(error => { if (error.code !== 'ENOENT') throw error; });
@@ -228,11 +228,11 @@ export async function serve({ auto = false } = {}) {
   try {
     await remote.initialize();
     await protocol.ready;
-    try { await remote.enroll(); }
-    catch (error) {
-      remote.setStatus('disconnected', error, 'enrollment');
-      throw new Error('Codex Remote enrollment failed');
+    if (auto && !existsSync(p.enabled)) {
+      await stop();
+      return;
     }
+    running = remote.run();
     try { await unlink(p.socket); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     server = createServer(socket => {
       socket.on('error', () => {});
@@ -240,7 +240,10 @@ export async function serve({ auto = false } = {}) {
         void (async () => {
           const { action, ...params } = JSON.parse(line);
           let result;
-          if (action === 'status') result = { pid: process.pid, status: remote.status, error: remote.error, log: p.log, version: code, pendingMessages: remote.pending.size, pendingBytes: remote.pendingBytes };
+          if (action === 'status') {
+            if (params.reconnect) remote.reconnect();
+            result = { pid: process.pid, status: remote.status, error: remote.error, log: p.log, version: code, pendingMessages: remote.pending.size, pendingBytes: remote.pendingBytes };
+          }
           else if (action === 'retire') result = { retiring: await retire(params.version) };
           else if (action === 'settingsChanged') {
             await protocol.refreshThreadSettings(params.sessionId);
@@ -272,7 +275,6 @@ export async function serve({ auto = false } = {}) {
       await stop();
       return;
     }
-    running = remote.run();
     retire = createRetirement({
       initial: code,
       idle: () => !stopping && !requests && !protocol.active.size && [...pairings.values()].every(expiry => expiry <= Date.now()),
