@@ -185,12 +185,12 @@ export class Protocol {
   }
 
   async rpc(threadId) {
-    await this.discover();
+    await this.discover({ cached: true });
     if (this.catalog.get(threadId)?.isSubAgent) throw invalid('Sub-agent threads are read-only in Codex Remote.');
     if (this.meta.trashed?.[threadId] || this.meta.trashPending?.[threadId]) throw invalid('Session is archived. Unarchive it before resuming or sending tasks.');
     const cached = this.loaded.get(threadId);
     if (cached && !cached.failure) {
-      await this.discover();
+      await this.discover({ cached: true });
       if (this.loaded.get(threadId) === cached) {
         try { await cached.refresh(); }
         catch (error) {
@@ -203,10 +203,8 @@ export class Protocol {
     if (cached) this.loaded.delete(threadId);
     if (this.opening.has(threadId)) return this.opening.get(threadId);
     const opening = (async () => {
-      await this.discover();
-      const record = this.catalog.get(threadId);
-      if (!record) throw invalid(`Thread not found: ${threadId}`);
-      const { header } = await this.history.readHistory(record.path);
+      const { record, history: { header } } = await this.savedHistory(threadId, `Thread not found: ${threadId}`);
+      if (record.isSubAgent) throw invalid('Sub-agent threads are read-only in Codex Remote.');
       if (header.version !== 3) throw invalid('Legacy Pi history requires a local migration before Codex Remote can resume it.');
       if (header.id !== threadId) throw invalid('Session history identity changed. Refresh the list before resuming.');
       if (!this.sessions.hosted) await this.trash.assertSessionNotOpen(record.path);
@@ -222,6 +220,19 @@ export class Protocol {
     this.opening.set(threadId, opening);
     try { return await opening; }
     finally { this.opening.delete(threadId); }
+  }
+
+  // The cached catalog can miss a session or hold its old path until the watcher reports the change.
+  async savedHistory(threadId, notFound) {
+    await this.discover({ cached: true });
+    for (let refreshed = false; ; refreshed = true) {
+      const record = this.catalog.get(threadId);
+      if (record) {
+        try { return { record, history: await this.history.readHistory(record.path) }; }
+        catch (error) { if (refreshed || error.code !== 'ENOENT') throw error; }
+      } else if (refreshed) throw invalid(notFound);
+      await this.discover();
+    }
   }
 
   async openSaved(record) {

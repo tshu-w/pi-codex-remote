@@ -109,6 +109,19 @@ test('compact search survives history LRU eviction and oversized images bypass t
   assert.equal(f.reads(), before + 2, 'compact search remains cached without the image');
 });
 
+test('listing more sessions than the history cache holds stays warm', async t => {
+  const f = await fixture(t);
+  const count = 2100;
+  const text = 'x'.repeat(2048);
+  for (let i = 0; i < count; i++) await fs.writeFile(join(f.root, `${i}.jsonl`), jsonl({ ...header, id: String(i) }, message(`${i} ${text}`)));
+  assert.equal((await listSessions()).length, count);
+  assert.equal(f.reads(), count);
+  assert.equal((await listSessions()).length, count);
+  assert.equal(f.reads(), count, 'a second listing reads no file contents');
+  for (let i = 0; i < count; i++) assert.equal(await readSearchText(join(f.root, `${i}.jsonl`)), `${i} ${text}`);
+  assert.equal(f.reads(), count, 'search reads no file contents');
+});
+
 test('a grown session is read from where it ended, and a rewritten one in full, with its turns projected again', async t => {
   const f = await fixture(t);
   const file = join(f.root, 'session.jsonl');

@@ -34,8 +34,8 @@ function boundedCache(maxEntries, maxBytes) {
 }
 
 const histories = boundedCache(128, 64 * 1024 * 1024);
-const summaries = boundedCache(2048, 4 * 1024 * 1024);
-const searchTexts = boundedCache(2048, 8 * 1024 * 1024);
+const summaries = boundedCache(16384, 32 * 1024 * 1024);
+const searchTexts = boundedCache(16384, 64 * 1024 * 1024);
 
 function fileVersion(metadata) {
   return [metadata.dev, metadata.ino, metadata.size, metadata.mtimeMs, metadata.ctimeMs].join(':');
@@ -166,7 +166,7 @@ function sessionRoot() {
 export function watchSessions(onChange, onClose) {
   try {
     const watcher = watch(realpathSync(sessionRoot()), { recursive: true, persistent: false }, (type, file) => {
-      if (file == null || file.endsWith('.jsonl') || (type === 'rename' && !basename(file).includes('.'))) onChange();
+      if (file == null || file.endsWith('.jsonl') || type === 'rename') onChange();
     });
     watcher.on('error', () => { watcher.close(); onClose(); });
     return watcher;

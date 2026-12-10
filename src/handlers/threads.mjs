@@ -645,12 +645,9 @@ export const threadsMethods = {
   async takeover(params, effort, prompt) {
     const id = params.threadId;
     if (this.meta.trashed?.[id] || this.meta.trashPending?.[id]) throw invalid('Session is archived. Unarchive it before sending tasks.');
-    await this.discover();
-    const record = this.catalog.get(id);
-    if (!record) throw invalid('Thread not found.');
+    const { record, history: { header, entries } } = await this.savedHistory(id, 'Thread not found.');
     if (record.isSubAgent) throw invalid('Sub-agent threads are read-only in Codex Remote.');
     workspaceSettings(params, record.cwd);
-    const { header, entries } = await this.history.readHistory(record.path);
     if (header.version !== 3) throw invalid('Legacy Pi history requires a local migration before Codex Remote can resume it.');
     if (header.id !== id) throw invalid('Session history identity changed. Refresh the list before sending tasks.');
     this.inputEligibility.delete(id);
