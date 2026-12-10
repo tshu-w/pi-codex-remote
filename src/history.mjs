@@ -89,6 +89,13 @@ function parseLines(text, sessionFile, firstLine) {
   return { records, complete: !text || text.endsWith('\n') };
 }
 
+function tail(buffer) {
+  const slice = buffer.subarray(Math.max(0, buffer.length - 64));
+  const copy = Buffer.allocUnsafeSlow(slice.length);
+  slice.copy(copy);
+  return copy;
+}
+
 // Pi appends to a session file; a file that grew is read from where it ended, and one rewritten or moved is read again.
 async function loadHistory(sessionFile, metadata) {
   const version = fileVersion(metadata);
@@ -115,10 +122,10 @@ async function loadHistory(sessionFile, metadata) {
     ({ complete } = parsed);
     lines = previous.lines + text.split('\n').length - 1;
     history = { header: previous.history.header, entries: previous.history.entries.concat(parsed.records) };
-    ending = Buffer.concat([previous.ending, Buffer.from(text)]).subarray(-64);
+    ending = tail(Buffer.concat([previous.ending, Buffer.from(text)]));
   } else {
     const buffer = await readFile(sessionFile);
-    ending = buffer.subarray(Math.max(0, buffer.length - 64));
+    ending = tail(buffer);
     const text = buffer.toString('utf8');
     const parsed = parseLines(text, sessionFile, 1);
     ({ complete } = parsed);

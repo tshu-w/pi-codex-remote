@@ -190,3 +190,31 @@ test('sessions follow the global sessionDir setting when the environment sets no
   await fs.writeFile(join(agent, 'custom', 'session.jsonl'), jsonl(header, message('first')));
   assert.deepEqual((await listSessions()).map(session => session.path), [join(agent, 'custom', 'session.jsonl')]);
 });
+
+test('cached history endings copy the tail instead of retaining large read or append buffers', async t => {
+  const f = await fixture(t);
+  const file = join(f.root, 'large-tail.jsonl');
+  const payload = 'x'.repeat(128 * 1024);
+  const endings = [];
+  const equals = Buffer.prototype.equals;
+  t.mock.method(Buffer.prototype, 'equals', function (other) {
+    endings.push(other);
+    return equals.call(this, other);
+  });
+
+  await fs.writeFile(file, jsonl(header, message(payload, 'u1')));
+  await loadSession(file);
+  await fs.appendFile(file, jsonl(message(payload, 'u2', 'u1')));
+  const reads = f.reads();
+  await loadSession(file);
+  assert.equal(f.reads(), reads, 'first append is read incrementally');
+  await fs.appendFile(file, jsonl(message('tail', 'u3', 'u2')));
+  const grown = await loadSession(file);
+  assert.equal(f.reads(), reads, 'second append is read incrementally');
+  assert.deepEqual(grown.entries.map(entry => entry.id), ['u1', 'u2', 'u3']);
+  assert.equal(endings.length, 2);
+  for (const ending of endings) {
+    assert.equal(ending.length, 64);
+    assert.equal(ending.buffer.byteLength, 64);
+  }
+});
