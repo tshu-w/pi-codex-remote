@@ -93,7 +93,9 @@ export async function setup(t, { hosted } = {}) {
   } };
   const env = ['-i', `PATH=${process.env.PATH}`, `HOME=${dirs.home}`, `XDG_STATE_HOME=${dirs.state}`,
     `PI_CODING_AGENT_DIR=${dirs.config}`, `PI_CODING_AGENT_SESSION_DIR=${dirs.sessions}`, `FIXTURE_CALLS=${calls}`,
-    'PI_OFFLINE=1', 'PI_SKIP_VERSION_CHECK=1', 'PI_TELEMETRY=0'];
+    'PI_OFFLINE=1', 'PI_SKIP_VERSION_CHECK=1', 'PI_TELEMETRY=0',
+    // The network gate and its log, which a Pi started with an environment of its own keeps.
+    `NODE_OPTIONS=${process.env.NODE_OPTIONS}`, `PI_TEST_NET_LOG=${process.env.PI_TEST_NET_LOG}`];
   const options = ['--tools', 'read,bash,edit,write,grep,find,ls,mcp__fixture__lookup,program,agent', '--no-extensions', '-e', remoteExtension, '-e', extension, '--no-skills', '--no-prompt-templates',
     '--no-themes', '--no-context-files', '--session-dir', dirs.sessions];
   const start = ({ releaseDelayMs } = {}) => {

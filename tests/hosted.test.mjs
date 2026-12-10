@@ -1,3 +1,4 @@
+import "./isolated.mjs";
 // pi-agents hosts, with a fake RPC client standing in for `pi-agents --mode rpc`.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';

@@ -1,3 +1,4 @@
+import "./isolated.mjs";
 // Steered input and notices from extensions such as pi-exec and pi-agents, in history and live.
 import assert from 'node:assert/strict';
 import test from 'node:test';

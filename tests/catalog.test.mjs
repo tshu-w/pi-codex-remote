@@ -1,3 +1,4 @@
+import "./isolated.mjs";
 // The catalog of saved sessions: read once, refreshed when a watcher sees the session directory change.
 import assert from 'node:assert/strict';
 import { appendFile, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';

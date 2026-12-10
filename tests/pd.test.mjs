@@ -1,3 +1,4 @@
+import "./isolated.mjs";
 // Real pi-agents hosts; run with PI_CODEX_REMOTE_TEST_PD=1 when `pi-agents` is on PATH.
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, realpathSync } from 'node:fs';

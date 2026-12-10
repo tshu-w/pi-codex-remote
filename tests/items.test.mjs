@@ -1,3 +1,4 @@
+import "./isolated.mjs";
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { toolItem, updateToolItem } from '../src/items.mjs';
