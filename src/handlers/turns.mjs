@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { commandOutputDelta, noticeItems, toolItem, updateToolItem } from '../items.mjs';
-import { seconds, invalid, invalidRequest, applyEffort, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, messageUserLoadout, quietTurn, skippedAnswer, toldSoFar, toUserText } from '../codex.mjs';
+import { seconds, invalid, invalidRequest, applyEffort, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, messageUserLoadout, skippedAnswer, toldSoFar, toUserText } from '../codex.mjs';
 import { summaryAnswers, turnView } from '../pages.mjs';
 import { activeBranch, runningAgents, sessionAgents } from '../history.mjs';
 
@@ -346,8 +346,6 @@ export const turnsMethods = {
     const parts = native ? [native] : [];
     const turnOf = turn => this.meta.entries[turn.id]?.turnId ?? turn.id;
     for (let index = projected.length - 2; index >= 0 && this.meta.entries[parts[0].id]?.steer && turnOf(projected[index]) === turnOf(parts[0]); index--) parts.unshift(projected[index]);
-    // What it wrote before, which decides how it ends.
-    active.joinedItems = parts.flatMap(turn => turn.items);
     for (const item of parts.flatMap(turn => turn.items).filter(item => item.type === 'agentMessage' && said.has(item.id))) {
       active.turn.items.push(item);
       active.completed.add(item.id);
@@ -712,7 +710,7 @@ export const turnsMethods = {
   finishNotification(active, split = false) {
     if (active.finished || (active.split && !split)) return;
     // A turn of a session that speaks through message_user and said nothing that way, as history ends it.
-    if (!active.kind && active.answered && !active.interrupted && !active.error && active.rpc.loadout?.capable && quietTurn([...(active.joinedItems ?? []), ...active.turn.items])) {
+    if (!active.kind && active.answered && !active.interrupted && !active.error && active.rpc.loadout?.capable && active.told === undefined && active.turn.items.some(item => item.type === 'agentMessage')) {
       this.completeItem(active, this.startItem(active, skippedAnswer(active.turn.id)));
     }
     active.finished = true;

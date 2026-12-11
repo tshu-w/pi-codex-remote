@@ -124,9 +124,6 @@ export function messageUserLoadout(messages = []) {
  * the rest of the turn folds behind its "Worked for" line. A turn of a session that speaks through `message_user` ends
  * with it when it said nothing that way.
  */
-/** Whether a turn's items wrote something but answered nothing. */
-export const quietTurn = items => items.some(item => item.type === 'agentMessage') && !items.some(item => item.type === 'agentMessage' && item.phase === 'final_answer');
-
 export const skippedAnswer = turnId => agentItem(`${turnId}:skip`, '::SKIP_COMPLETION::', 'final_answer');
 
 /** What a turn has said to the user so far, its texts a paragraph each, which its latest answer shows whole. */
