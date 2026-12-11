@@ -344,6 +344,8 @@ export function projectHistory(entries, options = {}) {
         startedAt: Math.floor(Date.parse(entry.timestamp) / 1000), completedAt: null, durationMs: null,
       };
     }
+    // Input the run takes after an answer makes it answer again.
+    if (role === 'user') quiet.set(turn, false);
     if (role === 'user') {
       turn.items.push({ type: 'userMessage', id: entry.id, clientId: clientIds[entry.id] ?? message.clientId ?? null, content: userContent(message.content, imageMapper) });
     } else if (role === 'assistant') {
