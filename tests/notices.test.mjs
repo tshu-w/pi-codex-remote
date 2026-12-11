@@ -342,11 +342,11 @@ test("live, what message_user said is the turn's answer and the text after it co
   ]);
   const history = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full' })).data.find(value => value.id === turn.id);
   assert.deepEqual(history.items.filter(item => item.type !== 'userMessage').map(item => [item.id, item.phase]), live.map(item => [item.id, item.phase]));
-  // A turn of a session that has message_user, which said nothing through it, has no answer.
+  // A turn of a session that has message_user, which said nothing through it, has no answer but the app's skipped one.
   const { turn: quiet } = await client.request('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'hello' }] });
   await client.notification('turn/completed', params => params.turn.id === quiet.id);
   const said = client.records.filter(record => record.method === 'item/completed' && record.params.turnId === quiet.id && record.params.item.type === 'agentMessage').map(record => record.params.item.phase);
-  assert.deepEqual(said, ['commentary']);
+  assert.deepEqual(said, ['commentary', 'final_answer']);
   const quietHistory = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full' })).data.find(value => value.id === quiet.id);
   assert.deepEqual(quietHistory.items.filter(item => item.type === 'agentMessage').map(item => item.phase), said);
 });
@@ -432,7 +432,7 @@ test("a message from another Agent recorded before details listed its sender and
     assistant('a2', 'stop', [text('Noted')]),
   ]));
   const shown = turns.at(-1).items;
-  assert.deepEqual(shown.map(item => [item.type, item.phase ?? null]), [['agentMessage', 'commentary']]);
+  assert.deepEqual(shown.map(item => [item.type, item.text, item.phase ?? null]), [['agentMessage', 'Noted', 'commentary'], ['agentMessage', '::SKIP_COMPLETION::', 'final_answer']]);
   assert.ok(!JSON.stringify(turns).includes('User last wrote'));
 });
 
@@ -452,4 +452,26 @@ test("pi-agents' messages show by their details: one from another Agent nothing,
   ]));
   assert.deepEqual(turns.slice(1).map(turn => turn.items.map(item => item.id)), [['a2:0'], ['n2', 'a3:0']]);
   assert.ok(!JSON.stringify(turns).includes('A note for the model'));
+});
+
+test("a turn of a session that has message_user and said nothing through it ends with the app's skipped completion, live and in history", { timeout: 60000 }, async t => {
+  const f = await setup(t, { messageUser: true });
+  const { client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  const { turn } = await client.request('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'hello' }] });
+  await client.notification('turn/completed', params => params.turn.id === turn.id);
+  const live = client.records.filter(record => record.method === 'item/completed' && record.params.turnId === turn.id && record.params.item.type === 'agentMessage').map(record => record.params.item);
+  // As the app shows nothing for its last message, all else folds behind "Worked for".
+  assert.deepEqual(live.map(item => [item.text, item.phase]), [['echo:hello', 'commentary'], ['::SKIP_COMPLETION::', 'final_answer']]);
+  const history = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full' })).data.find(value => value.id === turn.id);
+  assert.deepEqual(history.items.filter(item => item.type === 'agentMessage').map(item => [item.id, item.text, item.phase]), live.map(item => [item.id, item.text, item.phase]));
+  // A turn that said something through it has no such message.
+  const { turn: told } = await client.request('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'message_user Done.' }] });
+  await client.notification('turn/completed', params => params.turn.id === told.id);
+  assert.ok(!JSON.stringify(client.records.filter(record => record.params?.turnId === told.id)).includes('SKIP_COMPLETION'));
+});
+
+test("a session without message_user keeps its last text as the answer, and no skipped completion", () => {
+  const turns = projectTurns(chain([user('u1', 'hi'), assistant('a1', 'stop', [text('ok')])]));
+  assert.deepEqual(turns[0].items.map(item => [item.type, item.text ?? null, item.phase ?? null]).slice(1), [['agentMessage', 'ok', 'final_answer']]);
 });

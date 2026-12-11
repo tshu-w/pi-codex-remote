@@ -119,6 +119,13 @@ export function messageUserLoadout(messages = []) {
   return loadout;
 }
 
+/**
+ * The app's message for a turn that answers with nothing, as an automation's that skips its reply: it shows nothing, and
+ * the rest of the turn folds behind its "Worked for" line. A turn of a session that speaks through `message_user` ends
+ * with it when it said nothing that way.
+ */
+export const skippedAnswer = turnId => agentItem(`${turnId}:skip`, '::SKIP_COMPLETION::', 'final_answer');
+
 /** What a turn has said to the user so far, its texts a paragraph each, which its latest answer shows whole. */
 export const toldSoFar = (told, text) => told === undefined ? text : `${told}\n\n${text}`;
 
