@@ -1004,12 +1004,14 @@ test('joining a host mid-turn takes no answer from an earlier turn that shares i
     rpc.message('r1', result('m1', 'First.'));
     rpc.message('a2', { role: 'assistant', content: [{ type: 'text', text: 'Closing' }], stopReason: 'stop', timestamp: Date.now() });
     rpc.message('u2', { role: 'user', content: 'Next', timestamp: Date.now() });
+    rpc.message('a3', call('m2'));
+    rpc.message('r2', result('m2', 'Second.'));
   } });
-  rpc.message('a3', call('m2'));
-  rpc.message('r2', result('m2', 'Second.'));
+  rpc.message('a4', call('m3'));
+  rpc.message('r3', result('m3', 'Third.'));
   rpc.emit({ type: 'agent_settled' });
   await client.notification('turn/completed');
   const live = client.records.filter(record => record.method === 'item/completed' && record.params.item.type === 'agentMessage').map(record => record.params.item.text);
-  assert.deepEqual(live, ['Second.']);
+  assert.deepEqual(live, ['Second.\n\nThird.']);
   }
 });
