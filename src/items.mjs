@@ -152,10 +152,10 @@ export function updateToolItem(item, result, { complete = false, isError = false
 // Extension notices such as pi-exec's `<bash-result>` and pi-agents' `<agent-result>` are tagged text for
 // the model; as Markdown their tags render as HTML blocks, so they read as a header and their body.
 // The note pi-agents adds for the model to an input that wakes a main Agent, which the user does not see.
-const withoutNote = text => text.replace(/\n\n\[User last wrote at [^\]\n]*\]$/, '');
+const withoutNote = (customType, text) => customType !== 'pi-agents' ? text : text.replace(/\n\n\[User last wrote at [^\]\n]*\]$/, '');
 
 export function noticeText({ customType, content, details }) {
-  const text = withoutNote(typeof content === 'string' ? content : (content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n'));
+  const text = withoutNote(customType, typeof content === 'string' ? content : (content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n'));
   const fenced = (value, language = '') => {
     const fence = '`'.repeat(Math.max(3, ...[...value.matchAll(/`+/g)].map(([run]) => run.length + 1)));
     return `${fence}${language}\n${value}\n${fence}`;
@@ -181,7 +181,7 @@ const succeeded = status => status === 'succeeded' || status === 'completed';
 
 export function noticeItems(id, message, { cwd = '', agents = [] } = {}) {
   const { customType, details } = message;
-  const text = withoutNote(typeof message.content === 'string' ? message.content : toolOutput(message));
+  const text = withoutNote(customType, typeof message.content === 'string' ? message.content : toolOutput(message));
   if (customType === 'bash-result' && typeof details?.command === 'string') {
     const output = /\nOutput:\n\n([\s\S]*)\n<\/bash-result>$/.exec(text)?.[1] ?? text;
     const code = succeeded(details.status) ? 0 : Number(/\n\nCommand exited with code (\d+)\n*$/.exec(output)?.[1]);

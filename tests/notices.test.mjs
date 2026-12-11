@@ -435,3 +435,8 @@ test("a message from another Agent that wakes a main Agent with a note shows not
   assert.deepEqual(shown.map(item => [item.type, item.phase ?? null]), [['agentMessage', 'commentary']]);
   assert.ok(!JSON.stringify(turns).includes('User last wrote'));
 });
+
+test("another extension's notice keeps a line that reads as pi-agents' note", () => {
+  const [turn] = projectTurns(chain([notice('n1', 'Ran `/program x`\n\n[User last wrote at 2026-12-11 22:40.]', 'pi-programs')]));
+  assert.match(turn.items[0].text, /\[User last wrote at 2026-12-11 22:40\.\]$/);
+});
