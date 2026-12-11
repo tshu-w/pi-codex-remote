@@ -423,12 +423,12 @@ test("a history read again at each step after a Codex steer matches one read onc
   assert.equal(answer(previous), 'First\n\nSecond');
 });
 
-test("a message from another Agent that wakes a main Agent with a note shows nothing, nor the note, in a turn that said nothing", () => {
+test("a message from another Agent recorded before details listed its sender and note shows nothing, nor the note", () => {
   const note = '\n\n[User last wrote at 2026-12-11 22:40. You have sent the user 1 message since then.]';
   const system = { type: 'message', id: 's1', timestamp, message: { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 } };
   const turns = projectTurns(chain([
     system, user('u1', 'hi'), assistant('a1', 'stop', [text('ok')]),
-    notice('n1', `<agent-message name="pi-domo" id="698b9b69">\nOld plugins carry back finished\n</agent-message>${note}`, 'pi-agents', { delivery: 'followUp', sender: { id: '698b9b69', name: 'pi-domo' } }),
+    notice('n1', `<agent-message name="pi-domo" id="698b9b69">\nOld plugins carry back finished\n</agent-message>${note}`, 'pi-agents', { delivery: 'followUp' }),
     assistant('a2', 'stop', [text('Noted')]),
   ]));
   const shown = turns.at(-1).items;
