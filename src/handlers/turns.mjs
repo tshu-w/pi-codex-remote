@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { commandOutputDelta, noticeItems, toolItem, updateToolItem } from '../items.mjs';
-import { seconds, invalid, invalidRequest, applyEffort, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, messageUserLoadout, skippedAnswer, toldSoFar, toUserText } from '../codex.mjs';
+import { seconds, invalid, invalidRequest, applyEffort, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, messageUserLoadout, toldSoFar, toUserText } from '../codex.mjs';
 import { summaryAnswers, turnView } from '../pages.mjs';
 import { activeBranch, runningAgents, sessionAgents } from '../history.mjs';
 
@@ -709,10 +709,6 @@ export const turnsMethods = {
 
   finishNotification(active, split = false) {
     if (active.finished || (active.split && !split)) return;
-    // A turn of a session that speaks through message_user and said nothing that way, as history ends it.
-    if (!active.kind && active.answered && !active.interrupted && !active.error && active.rpc.loadout?.capable && active.told === undefined && active.turn.items.some(item => item.type === 'agentMessage')) {
-      this.completeItem(active, this.startItem(active, skippedAnswer(active.turn.id)));
-    }
     active.finished = true;
     active.turn.status = active.interrupted ? 'interrupted' : active.error ? 'failed' : 'completed';
     active.turn.error = active.turn.status === 'failed' ? { message: active.error, additionalDetails: null, codexErrorInfo: null } : null;
