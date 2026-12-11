@@ -325,8 +325,7 @@ export const turnsMethods = {
     const { entries, leafId } = await this.rpcEntries(rpc);
     this.rememberAgents(rpc, entries);
     if (!rpc.state.isStreaming || this.active.has(rpc.id)) return;
-    const history = this.history.projectHistory(entries, { leafId, entryMappings: this.meta.entries });
-    const projected = history.turns;
+    const projected = this.history.projectTurns(entries, { leafId, entryMappings: this.meta.entries });
     const native = projected.at(-1);
     const first = native ? entries.findIndex(entry => entry.id === native.id) : entries.length;
     const active = this.startOperationTurn(rpc, undefined, native ? this.meta.entries[native.id]?.turnId ?? native.id : undefined);
@@ -358,8 +357,7 @@ export const turnsMethods = {
     active.messageIndex = active.messages.length - 1;
     const answer = entries.slice(first).findLast(entry => entry.message?.role === 'assistant');
     active.answered = Boolean(answer) && !['toolUse', 'pending'].includes(answer.message.stopReason);
-    // As history recorded it when the reply ended.
-    active.quiet = native ? history.quiet.get(native) : false;
+    active.quiet = answer?.message.stopReason === 'stop' && rpc.loadout?.capable;
   },
 
   // Ends a turn whose run goes on, and continues the run in a new turn from the input that just arrived.
