@@ -967,7 +967,7 @@ test('message_user answers follow the order Pi records results, a joined turn ke
     assert.deepEqual(rpc.requests.filter(type => ['steer', 'prompt'].includes(type)), ['prompt', 'steer', 'prompt']);
     // A command name ends at a space, as Pi reads it.
     await client.raw('turn/steer', { threadId: id, expectedTurnId: turn.id, input: [{ type: 'text', text: '/note\nshow status' }] });
-    assert.equal(rpc.requests.filter(type => ['steer', 'prompt'].includes(type)).at(-1), 'prompt');
+    assert.deepEqual(rpc.requests.filter(type => ['steer', 'prompt'].includes(type)), ['prompt', 'steer', 'prompt', 'prompt']);
   }
 });
 
@@ -995,7 +995,9 @@ test('joining a host mid-turn after a Codex steer keeps what the turn said befor
 test('joining a host mid-turn takes no answer from an earlier turn that shares its stored turn', async t => {
   const result = (cid, text) => ({ role: 'toolResult', toolCallId: cid, toolName: 'message_user', content: [{ type: 'text', text: 'Message sent.' }], details: { toUser: { text } }, isError: false, timestamp: Date.now() });
   const call = cid => ({ role: 'assistant', content: [{ type: 'toolCall', id: cid, name: 'message_user', arguments: {} }], stopReason: 'toolUse', timestamp: Date.now() });
-  const entries = { u1: { turnId: 't1', itemId: 'u1' }, u2: { turnId: 't1', itemId: 'u2' } };
+  // Not steered, or steered into another turn.
+  for (const u2 of [{ turnId: 't1', itemId: 'u2' }, { turnId: 't2', itemId: 'u2', steer: true }]) {
+  const entries = { u1: { turnId: 't1', itemId: 'u1' }, u2 };
   const { rpc, client } = await setup(t, { meta: { archives: {}, entries, parents: {} }, running: rpc => {
     rpc.message('u1', { role: 'user', content: 'Report', timestamp: Date.now() });
     rpc.message('a1', call('m1'));
@@ -1009,4 +1011,5 @@ test('joining a host mid-turn takes no answer from an earlier turn that shares i
   await client.notification('turn/completed');
   const live = client.records.filter(record => record.method === 'item/completed' && record.params.item.type === 'agentMessage').map(record => record.params.item.text);
   assert.deepEqual(live, ['Second.']);
+  }
 });

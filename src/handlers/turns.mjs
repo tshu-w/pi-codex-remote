@@ -344,7 +344,8 @@ export const turnsMethods = {
     const said = new Set(entries.flatMap(entry => entry.message?.role === 'toolResult' && toUserText(entry.message.toolName, entry.message.details, entry.message.isError) !== undefined ? [entry.message.toolCallId] : []));
     // Of each part of the turn, as a Codex steer after its answer splits it in history.
     const parts = native ? [native] : [];
-    for (let index = projected.length - 2; index >= 0 && this.meta.entries[parts[0].id]?.steer; index--) parts.unshift(projected[index]);
+    const turnOf = turn => this.meta.entries[turn.id]?.turnId ?? turn.id;
+    for (let index = projected.length - 2; index >= 0 && this.meta.entries[parts[0].id]?.steer && turnOf(projected[index]) === turnOf(parts[0]); index--) parts.unshift(projected[index]);
     for (const item of parts.flatMap(turn => turn.items).filter(item => item.type === 'agentMessage' && said.has(item.id))) {
       active.turn.items.push(item);
       active.completed.add(item.id);
