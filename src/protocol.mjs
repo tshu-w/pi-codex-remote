@@ -5,7 +5,7 @@ import * as sessionTrash from './trash.mjs';
 import { Attachments } from './attachments.mjs';
 import { ImagePreviews } from './image-previews.mjs';
 import { schemaViolation } from './schema.mjs';
-import { seconds, modelKey, invalid } from './codex.mjs';
+import { seconds, modelKey, invalid, defaultPolicy, selectModel, applyEffort, modelIdentity } from './codex.mjs';
 import { historyCursor } from './pages.mjs';
 import { configHandlers } from './handlers/config.mjs';
 import { execHandlers } from './handlers/exec.mjs';
@@ -15,119 +15,103 @@ import { queueHandlers, queueMethods } from './handlers/queue.mjs';
 import { turnsHandlers, turnsMethods } from './handlers/turns.mjs';
 import { threadsHandlers, threadsMethods } from './handlers/threads.mjs';
 
-function checkSchema(message, requestMethod) {
-  const problem = schemaViolation(message, requestMethod);
-  if (problem) process.emitWarning(problem, 'CodexSchemaWarning');
-}
-
+const checkSchema = (msg, method) => { const p = schemaViolation(msg, method); if (p) process.emitWarning(p, 'CodexSchemaWarning'); };
 const handlers = { ...configHandlers, ...execHandlers, ...filesHandlers, ...turnsHandlers, ...threadsHandlers, ...historyHandlers, ...queueHandlers };
+const mutatingMethods = new Set([
+  'thread/resume', 'thread/settings/update', 'thread/fork', 'thread/revert', 'thread/name/set', 'thread/compact/start',
+  'thread/shellCommand', 'thread/delete', 'thread/archive', 'thread/unarchive', 'turn/start', 'turn/interrupt',
+  'thread/queue/add', 'thread/queue/list', 'thread/queue/update', 'thread/queue/delete', 'thread/queue/reorder', 'thread/queue/start',
+]);
+const barrierMethods = new Set(['turn/start', 'thread/shellCommand', 'thread/queue/start']);
 
 export class Protocol {
   constructor({ sessions, cwd = process.cwd(), stateDir, history = { listSessions, loadSession, readHistory, readSearchText, projectHistory, projectTurns, watchSessions }, trash = sessionTrash, onResponse = () => {}, releaseDelayMs = 300_000 }) {
-    this.sessions = sessions;
-    this.trash = trash;
-    this.previews = new ImagePreviews({ stateDir, loadEntries: async threadId => {
-      if (!this.catalog.has(threadId)) await this.discover();
-      return (await this.entries(threadId)).entries;
-    } });
-    const previewed = options => ({ ...options, imageMapper: options?.senderThreadId ? block => this.previews.image(block, options.senderThreadId) : undefined });
-    this.history = { ...history, projectTurns: (entries, options) => history.projectTurns(entries, previewed(options)),
-      projectHistory: (entries, options) => history.projectHistory(entries, previewed(options)) };
-    this.cwd = resolve(cwd);
-    this.stateDir = stateDir;
-    this.attachments = new Attachments({ stateDir });
-    this.onResponse = onResponse;
-    this.loaded = new Map();
-    this.opening = new Map();
-    this.catalog = new Map();
-    this.diskIds = new Set();
-    this.probes = new Map();
-    this.inputEligibility = new Map();
-    this.subscribers = new Map();
-    this.notificationFilters = new Map();
-    this.notificationBarriers = new Map();
-    this.turnHolds = new Map();
-    this.mutating = new Set();
-    this.mutationQueues = new Map();
-    this.active = new Map();
-    this.execProcesses = new Map();
-    this.searches = new Map();
-    this.meta = { archives: {}, entries: {}, parents: {} };
-    this.runningAgents = new Map();
-    this.entryReads = new WeakMap();
-    this.projections = new Map();
-    this.metaRevision = 0;
-    this.ready = this.loadMetadata();
-    this.saving = Promise.resolve();
-    this.releaseDelayMs = releaseDelayMs;
-    this.lastUsed = new Map();
-    this.inUse = new Map();
-    this.probeUsed = new Map();
-    this.releases = new Map();
-    this.releaseTimer = setInterval(() => {
-      for (const active of this.active.values()) this.reconcileTurn(active);
-      void this.releaseIdle();
-      void this.drainTrash();
-    }, Math.min(releaseDelayMs, 60_000));
-    this.releaseTimer.unref();
-  }
-
-  async loadMetadata() {
-    await mkdir(this.stateDir, { recursive: true, mode: 0o700 });
-    try { this.meta = JSON.parse(await readFile(join(this.stateDir, 'threads.json'), 'utf8')); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    this.previews = new ImagePreviews({ stateDir, loadEntries: async id => { if (!this.catalog.has(id)) await this.discover(); return (await this.entries(id)).entries; } });
+    const previewed = o => ({ ...o, imageMapper: o?.senderThreadId ? b => this.previews.image(b, o.senderThreadId) : undefined });
+    Object.assign(this, {
+      sessions, trash, cwd: resolve(cwd), stateDir, attachments: new Attachments({ stateDir }), onResponse, releaseDelayMs,
+      history: { ...history, projectTurns: (e, o) => history.projectTurns(e, previewed(o)), projectHistory: (e, o) => history.projectHistory(e, previewed(o)) },
+      loaded: new Map(), opening: new Map(), catalog: new Map(), diskIds: new Set(), probes: new Map(),
+      inputEligibility: new Map(), subscribers: new Map(), notificationFilters: new Map(), notificationBarriers: new Map(),
+      turnHolds: new Map(), mutating: new Set(), mutationQueues: new Map(), active: new Map(), execProcesses: new Map(),
+      searches: new Map(), meta: { archives: {}, entries: {}, parents: {} }, runningAgents: new Map(), entryReads: new WeakMap(),
+      projections: new Map(), metaRevision: 0, saving: Promise.resolve(), lastUsed: new Map(), inUse: new Map(),
+      probeUsed: new Map(), releases: new Map(),
+    });
+    this.ready = mkdir(stateDir, { recursive: true, mode: 0o700 })
+      .then(() => readFile(join(stateDir, 'threads.json'), 'utf8').then(s => { this.meta = JSON.parse(s); }, e => { if (e.code !== 'ENOENT') throw e; }));
+    this.releaseTimer = setInterval(() => { for (const a of this.active.values()) this.reconcileTurn(a); void this.releaseIdle(); void this.drainTrash(); }, Math.min(releaseDelayMs, 60_000)).unref();
   }
 
   saveMetadata() {
     this.metaRevision++;
-    this.saving = this.saving.catch(() => {}).then(async () => {
-      const file = join(this.stateDir, 'threads.json');
-      await writeFile(`${file}.tmp`, `${JSON.stringify(this.meta)}\n`, { mode: 0o600 });
-      await rename(`${file}.tmp`, file);
-    });
-    return this.saving;
+    return (this.saving = this.saving.catch(() => {}).then(async () => {
+      const f = join(this.stateDir, 'threads.json');
+      await writeFile(`${f}.tmp`, `${JSON.stringify(this.meta)}\n`, { mode: 0o600 });
+      await rename(`${f}.tmp`, f);
+    }));
   }
 
-  notify(threadId, method, params) {
-    // A turn's notifications, and those without a turn sent while it is the latest, wait for the turns before it (nextTurn).
-    const hold = this.turnHolds.get(threadId);
-    if (hold) {
-      const turnId = params.turnId ?? params.turn?.id;
-      if ((hold.turns.find(turn => turn.id === turnId) ?? hold.turns.at(-1)) !== hold.turns[0]) {
-        hold.pending.push([method, structuredClone(params)]);
-        return;
-      }
+  isArchived(id) { return Boolean(this.meta.trashed?.[id] || this.meta.trashPending?.[id]); }
+
+  checkHistory(header, id, action = 'resuming') {
+    if (header.version !== 3) throw invalid(`Legacy Pi history requires a local migration before Codex Remote can ${action === 'displaying' ? 'display' : action === 'forking' ? 'fork' : 'resume'} it.`);
+    if (header.id !== id) throw invalid(`Session history identity changed. Refresh the list before ${action}.`);
+  }
+
+  async applyRpcSettings(rpc, model, effort, { checkActive = false, checkBusy = false, validate = false, force = false } = {}) {
+    const modelChanged = model != null && model !== modelKey(rpc.state.model), effortChanged = effort != null && effort !== rpc.state.thinkingLevel;
+    if (checkActive && (this.active.has(rpc.id) || (checkBusy && (rpc.state.isStreaming || rpc.state.isCompacting))) && (modelChanged || effortChanged)) {
+      throw invalid('Cannot change model or thinking effort while its turn is active.');
     }
-    const listeners = threadId == null ? new Set([...this.notificationFilters.keys(), ...[...this.subscribers.values()].flatMap(listeners => [...listeners])]) : this.subscribers.get(threadId) ?? [];
+    if (validate) await selectModel(rpc, model ? modelIdentity(model) : rpc.state.model, effort);
+    if (force ? model : modelChanged) {
+      await rpc.request('set_model', modelIdentity(model));
+      if (validate) await rpc.refresh();
+    }
+    if (effort != null && (force || (validate ? effort !== rpc.state.thinkingLevel : effortChanged))) await applyEffort(rpc, effort);
+  }
+
+  backwardsCursors(threadId, turns) {
+    const lastTurn = turns.at(-1), lastItem = turns.findLast(t => t.items.length)?.items.at(-1);
+    return {
+      itemsBackwardsCursor: lastItem ? historyCursor(lastItem.id, true, { threadId, scope: 'items' }) : null,
+      turnsBackwardsCursor: lastTurn ? historyCursor(lastTurn.id, true, { threadId, scope: 'turns' }) : null,
+    };
+  }
+
+  notifyError(threadId, turnId, message, willRetry = false) {
+    this.notify(threadId, 'error', { threadId, turnId, willRetry, error: { message, codexErrorInfo: null, additionalDetails: null } });
+  }
+
+  safeEmit(emit, message) { try { emit(message); } catch { this.disconnect(emit); } }
+
+  notify(threadId, method, params) {
+    const hold = this.turnHolds.get(threadId);
+    if (hold && (hold.turns.find(t => t.id === (params.turnId ?? params.turn?.id)) ?? hold.turns.at(-1)) !== hold.turns[0]) return hold.pending.push([method, structuredClone(params)]);
+    const listeners = threadId == null ? new Set([...this.notificationFilters.keys(), ...[...this.subscribers.values()].flatMap(s => [...s])]) : this.subscribers.get(threadId) ?? [];
     const barrier = this.notificationBarriers.get(threadId);
     checkSchema({ method, params });
     for (const emit of listeners) {
       if (this.notificationFilters.get(emit)?.has(method)) continue;
-      const message = { method, params: structuredClone(params) };
-      if (barrier) {
-        barrier.pending.push({ emit, message });
-        continue;
-      }
-      try { emit(message); }
-      catch { this.disconnect(emit); }
+      const msg = { method, params: structuredClone(params) };
+      barrier ? barrier.pending.push({ emit, message: msg }) : this.safeEmit(emit, msg);
     }
   }
 
   emitDirect(emit, method, params) {
     if (!emit || this.notificationFilters.get(emit)?.has(method)) return;
     checkSchema({ method, params });
-    try { emit({ method, params: structuredClone(params) }); }
-    catch { this.disconnect(emit); }
+    this.safeEmit(emit, { method, params: structuredClone(params) });
   }
 
-  unsubscribe(threadId, emit) {
-    const listeners = this.subscribers.get(threadId);
-    listeners?.delete(emit);
-    if (listeners && !listeners.size) this.lastUsed.set(threadId, Date.now());
-    if (!listeners?.size) this.subscribers.delete(threadId);
-    for (const packet of this.notificationBarriers.get(threadId)?.pending ?? []) {
-      if (packet.emit === emit) { packet.emit = null; packet.message = null; }
-    }
+  subscribe(id, emit) { (this.subscribers.get(id) ?? this.subscribers.set(id, new Set()).get(id)).add(emit); }
+
+  unsubscribe(id, emit) {
+    const s = this.subscribers.get(id);
+    s?.delete(emit);
+    if (s && !s.size) { this.lastUsed.set(id, Date.now()); this.subscribers.delete(id); }
+    for (const p of this.notificationBarriers.get(id)?.pending ?? []) if (p.emit === emit) p.emit = p.message = null;
   }
 
   disconnect(emit) {
@@ -137,13 +121,7 @@ export class Protocol {
     for (const { controller } of this.searches.get(emit)?.values() ?? []) controller.abort();
     this.searches.delete(emit);
     this.notificationFilters.delete(emit);
-    for (const threadId of new Set([...this.subscribers.keys(), ...this.notificationBarriers.keys()])) this.unsubscribe(threadId, emit);
-  }
-
-  subscribe(threadId, emit) {
-    let listeners = this.subscribers.get(threadId);
-    if (!listeners) this.subscribers.set(threadId, listeners = new Set());
-    listeners.add(emit);
+    for (const id of new Set([...this.subscribers.keys(), ...this.notificationBarriers.keys()])) this.unsubscribe(id, emit);
   }
 
   async discover({ cached = false } = {}) {
@@ -153,61 +131,64 @@ export class Protocol {
     this.catalogStale = false;
     this.discovery = this.refreshCatalog();
     try { await this.discovery; this.catalogReady = true; }
-    catch (error) { this.catalogStale = true; throw error; }
+    catch (e) { this.catalogStale = true; throw e; }
     finally { this.discovery = undefined; }
   }
 
+  catalogRecord(rpc, prev, id = rpc.id) {
+    return { ...prev, id, path: rpc.sessionFile, cwd: rpc.cwd, name: rpc.state.sessionName ?? prev?.name, created: prev?.created ?? new Date(), modified: prev?.modified ?? new Date(), firstMessage: prev?.firstMessage ?? '' };
+  }
+
   async refreshCatalog() {
-    const records = await this.history.listSessions();
-    const found = new Map(records.map(record => [record.id, record]));
-    const ids = new Set(found.keys());
+    const records = await this.history.listSessions(), found = new Map(records.map(r => [r.id, r])), ids = new Set(found.keys());
     for (const id of new Set([...this.diskIds, ...this.loaded.keys()])) {
-      const rpc = this.loaded.get(id);
-      const current = found.get(id);
-      if (rpc?.sessionFile && !current && !this.diskIds.has(id) && !this.active.has(id) && !rpc.state.isStreaming && !rpc.state.isCompacting) {
+      let rpc = this.loaded.get(id);
+      const cur = found.get(id), same = () => rpc && this.loaded.get(id) === rpc && rpc.id === id;
+      if (same() && rpc.sessionFile && !cur && !this.diskIds.has(id) && !this.active.has(id) && !rpc.state.isStreaming && !rpc.state.isCompacting) {
         try { await rpc.refresh(); }
-        catch (error) {
-          if (!rpc.failure) throw error;
-          this.loaded.delete(id);
-          this.catalog.delete(id);
-          continue;
-        }
+        catch (e) { if (!rpc.failure) throw e; if (this.loaded.get(id) === rpc) { this.loaded.delete(id); this.catalog.delete(id); } continue; }
       }
-      const moved = rpc?.sessionFile && current && await historyPath(current.path) !== await historyPath(rpc.sessionFile);
+      const moved = same() && rpc.sessionFile && cur && await historyPath(cur.path) !== await historyPath(rpc.sessionFile) && same();
+      if (!same()) rpc = undefined;
       if (this.meta.trashed?.[id] || (!moved && (!this.diskIds.has(id) || ids.has(id)))) continue;
       if (this.active.has(id) || rpc?.state.isStreaming || rpc?.state.isCompacting) { ids.add(id); continue; }
       this.catalog.delete(id);
-      this.loaded.delete(id);
-      if (rpc) await rpc.close();
+      if (rpc) { this.loaded.delete(id); await rpc.close(); }
     }
     this.diskIds = ids;
-    for (const record of records) if (!this.meta.trashPending?.[record.id]?.deleted) this.catalog.set(record.id, record);
-    for (const [id, archived] of Object.entries(this.meta.trashed ?? {})) this.catalog.set(id, { ...archived.record, path: archived.trashPath });
-    for (const [id, rpc] of this.loaded) {
-      const existing = this.catalog.get(id);
-      this.catalog.set(id, { ...existing, id, path: rpc.sessionFile, cwd: rpc.cwd, name: rpc.state.sessionName ?? existing?.name, created: existing?.created ?? new Date(), modified: existing?.modified ?? new Date(), firstMessage: existing?.firstMessage ?? '' });
-    }
-    const resolved = new Map();
-    const real = path => resolved.get(path) ?? resolved.set(path, historyPath(path)).get(path);
-    const paths = new Map(await Promise.all([...this.catalog.values()].filter(record => record.path).map(async record => [await real(this.meta.trashed?.[record.id]?.originalPath ?? record.path), record.id])));
-    const parents = await Promise.all([...this.catalog.values()].map(record => record.parentSession ? real(record.parentSession) : null));
-    for (const [index, record] of [...this.catalog.values()].entries()) record.parentSessionId = (parents[index] ? paths.get(parents[index]) : null) ?? (record.isSubAgent ? record.agentOwnerId : null) ?? null;
+    for (const r of records) if (!this.meta.trashPending?.[r.id]?.deleted) this.catalog.set(r.id, r);
+    for (const [id, a] of Object.entries(this.meta.trashed ?? {})) this.catalog.set(id, { ...a.record, path: a.trashPath });
+    for (const [id, rpc] of this.loaded) if (rpc.id === id) this.catalog.set(id, this.catalogRecord(rpc, this.catalog.get(id), id));
+    const resolved = new Map(), real = p => resolved.get(p) ?? resolved.set(p, historyPath(p)).get(p);
+    const paths = new Map(await Promise.all([...this.catalog.values()].filter(r => r.path).map(async r => [await real(this.meta.trashed?.[r.id]?.originalPath ?? r.path), r.id])));
+    const parents = new Map(await Promise.all([...this.catalog.values()].map(async r => [r.id, r.parentSession ? await real(r.parentSession) : null])));
+    for (const r of this.catalog.values()) r.parentSessionId = (parents.get(r.id) ? paths.get(parents.get(r.id)) : null) ?? (r.isSubAgent ? r.agentOwnerId : null) ?? null;
+  }
+
+  async openVerified(record, threadId) {
+    const conflict = () => invalid('Session is open in a Pi outside pi-agents, so Codex Remote cannot join it. Quit that Pi first, then retry.');
+    let rpc;
+    try { rpc = await this.sessions.open({ cwd: record.cwd, sessionFile: record.path }); }
+    catch (e) { if (this.sessions.hosted && (await this.trash.sessionPids(record.path)).length) throw conflict(); throw e; }
+    try {
+      if (this.sessions.hosted && (await this.trash.sessionPids(record.path)).length > 1) throw conflict();
+      if (rpc.id !== threadId || await historyPath(rpc.sessionFile) !== await historyPath(record.path)) {
+        throw invalid('Pi opened a different session. Refresh the list before retrying.');
+      }
+      return rpc;
+    } catch (e) { await rpc.close(); throw e; }
   }
 
   async rpc(threadId) {
     await this.discover({ cached: true });
     if (this.catalog.get(threadId)?.isSubAgent) throw invalid('Sub-agent threads are read-only in Codex Remote.');
-    if (this.meta.trashed?.[threadId] || this.meta.trashPending?.[threadId]) throw invalid('Session is archived. Unarchive it before resuming or sending tasks.');
+    if (this.isArchived(threadId)) throw invalid('Session is archived. Unarchive it before resuming or sending tasks.');
     const cached = this.loaded.get(threadId);
     if (cached && !cached.failure) {
       await this.discover({ cached: true });
       if (this.loaded.get(threadId) === cached) {
-        try { await cached.refresh(); }
-        catch (error) {
-          if (cached.failure) { this.loaded.delete(threadId); this.catalog.delete(threadId); }
-          throw error;
-        }
-        return cached;
+        try { await cached.refresh(); return cached; }
+        catch (e) { if (cached.failure) { this.loaded.delete(threadId); this.catalog.delete(threadId); } throw e; }
       }
     }
     if (cached) this.loaded.delete(threadId);
@@ -215,288 +196,181 @@ export class Protocol {
     const opening = (async () => {
       const { record, history: { header } } = await this.savedHistory(threadId, `Thread not found: ${threadId}`);
       if (record.isSubAgent) throw invalid('Sub-agent threads are read-only in Codex Remote.');
-      if (header.version !== 3) throw invalid('Legacy Pi history requires a local migration before Codex Remote can resume it.');
-      if (header.id !== threadId) throw invalid('Session history identity changed. Refresh the list before resuming.');
+      this.checkHistory(header, threadId, 'resuming');
       if (!this.sessions.hosted) await this.trash.assertSessionNotOpen(record.path);
-      const rpc = await this.openSaved(record);
-      if (rpc.id !== threadId || await historyPath(rpc.sessionFile) !== await historyPath(record.path)) {
-        await rpc.close();
-        throw invalid('Pi opened a different session. Refresh the list before retrying.');
-      }
+      const rpc = await this.openVerified(record, threadId);
       this.register(rpc);
       await this.joinExternalTurn(rpc);
       return rpc;
     })();
     this.opening.set(threadId, opening);
-    try { return await opening; }
-    finally { this.opening.delete(threadId); }
+    try { return await opening; } finally { this.opening.delete(threadId); }
   }
 
-  // The cached catalog can miss a session or hold its old path until the watcher reports the change.
   async savedHistory(threadId, notFound) {
     await this.discover({ cached: true });
     for (let refreshed = false; ; refreshed = true) {
       const record = this.catalog.get(threadId);
-      if (record) {
-        try { return { record, history: await this.history.readHistory(record.path) }; }
-        catch (error) { if (refreshed || error.code !== 'ENOENT') throw error; }
-      } else if (refreshed) throw invalid(notFound);
+      if (record) { try { return { record, history: await this.history.readHistory(record.path) }; } catch (e) { if (refreshed || e.code !== 'ENOENT') throw e; } }
+      else if (refreshed) throw invalid(notFound);
       await this.discover();
     }
-  }
-
-  async openSaved(record) {
-    const conflict = () => invalid('Session is open in a Pi outside pi-agents, so Codex Remote cannot join it. Quit that Pi first, then retry.');
-    let rpc;
-    try { rpc = await this.sessions.open({ cwd: record.cwd, sessionFile: record.path }); }
-    catch (error) {
-      if (this.sessions.hosted && (await this.trash.sessionPids(record.path)).length) throw conflict();
-      throw error;
-    }
-    if (this.sessions.hosted && (await this.trash.sessionPids(record.path).catch(async error => { await rpc.close(); throw error; })).length > 1) {
-      await rpc.close();
-      throw conflict();
-    }
-    return rpc;
   }
 
   register(rpc) {
     if (!this.loaded.has(rpc.id)) {
       rpc.remoteSettings = { model: modelKey(rpc.state.model), thinkingLevel: rpc.state.thinkingLevel };
-      rpc.onEvent(event => {
-        if (['agent_settled', 'compaction_end'].includes(event.type)) this.lastUsed.set(rpc.id, Date.now());
-        this.event(rpc, event);
-      });
+      rpc.onEvent(e => { if (e.type === 'agent_settled' || e.type === 'compaction_end') this.lastUsed.set(rpc.id, Date.now()); this.event(rpc, e); });
     }
-    this.loaded.set(rpc.id, rpc);
-    this.lastUsed.set(rpc.id, Date.now());
-    this.inputEligibility.delete(rpc.id);
-    const existing = this.catalog.get(rpc.id);
-    this.catalog.set(rpc.id, { ...existing, id: rpc.id, path: rpc.sessionFile, cwd: rpc.cwd, name: rpc.state.sessionName ?? existing?.name, created: existing?.created ?? new Date(), modified: existing?.modified ?? new Date(), firstMessage: existing?.firstMessage ?? '' });
+    this.loaded.set(rpc.id, rpc); this.lastUsed.set(rpc.id, Date.now()); this.inputEligibility.delete(rpc.id);
+    this.catalog.set(rpc.id, this.catalogRecord(rpc, this.catalog.get(rpc.id)));
   }
 
   async entries(threadId) {
     const rpc = this.loaded.get(threadId);
     if (rpc && (this.meta.owned?.[threadId] || this.active.has(threadId))) return this.rpcEntries(rpc);
-    const read = async () => {
-      const record = this.catalog.get(threadId);
-      if (!record) throw invalid(`Thread not found: ${threadId}`);
-      return this.history.loadSession(record.path);
-    };
-    const history = await read().catch(async error => {
-      if (error.code !== 'ENOENT') throw error;
-      await this.discover();
-      return read();
-    });
-    if (history.header.version !== 3) throw invalid('Legacy Pi history requires a local migration before Codex Remote can display it.');
-    if (history.header.id !== threadId) throw invalid('Session history identity changed. Refresh the list before retrying.');
+    const read = () => { const r = this.catalog.get(threadId); if (!r) throw invalid(`Thread not found: ${threadId}`); return this.history.loadSession(r.path); };
+    const history = await read().catch(async e => { if (e.code !== 'ENOENT') throw e; await this.discover(); return read(); });
+    this.checkHistory(history.header, threadId, 'displaying');
     return history;
   }
 
   async turns(threadId) {
-    const rpc = this.loaded.get(threadId);
-    const { entries, leafId } = await this.entries(threadId);
+    const rpc = this.loaded.get(threadId), { entries, leafId } = await this.entries(threadId);
     if (rpc) this.rememberAgents(rpc, entries);
     const running = this.active.get(threadId);
     if (running && this.reconcileEntries(running, entries)) await this.saveMetadata();
-    for (const compaction of running?.compactionMappings ?? []) {
-      if (this.mapCompaction(running, compaction.item, compaction.result, entries)) await this.saveMetadata();
-    }
-    const active = this.active.get(threadId);
-    const previous = this.projections.get(threadId);
-    const current = previous?.metaRevision === this.metaRevision ? previous : undefined;
-    const sameEntries = current?.entries?.deref() === entries;
-    const projection = sameEntries && current.leafId === leafId ? current.projection
-      : this.history.projectHistory(entries, { leafId, entryMappings: this.meta.entries, cwd: rpc?.cwd ?? this.catalog.get(threadId)?.cwd, senderThreadId: threadId, previous: current?.projection });
-    let merged = current?.projection === projection && current.activeId === active?.turn.id ? current.merged : undefined;
+    for (const c of running?.compactionMappings ?? []) if (this.mapCompaction(running, c.item, c.result, entries)) await this.saveMetadata();
+    const active = this.active.get(threadId), prev = this.projections.get(threadId);
+    const cur = prev?.metaRevision === this.metaRevision ? prev : undefined, sameEntries = cur?.entries?.deref() === entries;
+    const projection = sameEntries && cur.leafId === leafId ? cur.projection
+      : this.history.projectHistory(entries, { leafId, entryMappings: this.meta.entries, cwd: rpc?.cwd ?? this.catalog.get(threadId)?.cwd, senderThreadId: threadId, previous: cur?.projection });
+    let merged = cur?.projection === projection && cur.activeId === active?.turn.id ? cur.merged : undefined;
     if (!merged) {
-      merged = [];
-      let lastMapped;
-      for (const projected of projection.turns) {
-        const items = projected.items.map(item => {
-          const mapping = this.meta.entries[item.id];
-          const clientId = item.type === 'userMessage' && mapping?.clientId ? mapping.clientId : item.clientId;
-          return (mapping?.itemId ?? item.id) === item.id && clientId === item.clientId ? item : { ...item, id: mapping?.itemId ?? item.id, ...(item.type === 'userMessage' ? { clientId } : {}) };
+      merged = []; let lastMapped;
+      for (const p of projection.turns) {
+        const items = p.items.map(item => {
+          const m = this.meta.entries[item.id], clientId = item.type === 'userMessage' && m?.clientId ? m.clientId : item.clientId;
+          return (m?.itemId ?? item.id) === item.id && clientId === item.clientId ? item : { ...item, id: m?.itemId ?? item.id, ...(item.type === 'userMessage' ? { clientId } : {}) };
         });
-        const last = merged.at(-1);
-        const mapped = this.meta.entries[projected.id]?.turnId ?? projected.id;
-        // A Remote turn may have recorded input Pi took after an answer, which its history shows as the next turn.
-        const id = mapped !== lastMapped ? mapped : projection.answers.has(projected.id) ? projected.id : last.id;
+        const last = merged.at(-1), mapped = this.meta.entries[p.id]?.turnId ?? p.id;
+        const id = mapped !== lastMapped ? mapped : projection.answers.has(p.id) ? p.id : last.id;
         lastMapped = mapped;
-        const status = projected.status === 'inProgress' && id !== active?.turn.id ? 'interrupted' : projected.status;
-        if (last?.id === id) Object.assign(last, { items: [...last.items, ...items], status, error: projected.error, completedAt: projected.completedAt });
-        else merged.push({ ...projected, id, items, status });
+        const status = p.status === 'inProgress' && id !== active?.turn.id ? 'interrupted' : p.status;
+        last?.id === id ? Object.assign(last, { items: [...last.items, ...items], status, error: p.error, completedAt: p.completedAt }) : merged.push({ ...p, id, items, status });
       }
     }
-    // Avoid keeping off-branch entries alive after the history snapshot is evicted.
-    const source = sameEntries ? current.entries : new WeakRef(entries);
     this.projections.delete(threadId);
-    this.projections.set(threadId, { projection, entries: source, leafId, metaRevision: this.metaRevision, activeId: active?.turn.id, merged });
+    this.projections.set(threadId, { projection, entries: sameEntries ? cur.entries : new WeakRef(entries), leafId, metaRevision: this.metaRevision, activeId: active?.turn.id, merged });
     if (this.projections.size > 16) this.projections.delete(this.projections.keys().next().value);
     merged = [...merged];
     if (active) {
-      const index = merged.findIndex(turn => turn.id === active.turn.id);
-      const items = new Map([...(merged[index]?.items ?? []), ...active.turn.items].map(item => [item.id, item]));
-      const live = structuredClone({ ...merged[index], ...active.turn, items: [...items.values()], status: 'inProgress', error: null, completedAt: null, durationMs: null });
-      if (index === -1) merged.push(live);
-      else merged[index] = live;
+      const idx = merged.findIndex(t => t.id === active.turn.id);
+      const items = new Map([...(merged[idx]?.items ?? []), ...active.turn.items].map(i => [i.id, i]));
+      const live = structuredClone({ ...merged[idx], ...active.turn, items: [...items.values()], status: 'inProgress', error: null, completedAt: null, durationMs: null });
+      idx === -1 ? merged.push(live) : (merged[idx] = live);
     }
     return merged;
   }
 
   async thread(threadId, includeTurns = false) {
     if (!this.catalog.has(threadId)) await this.discover();
-    const record = this.catalog.get(threadId);
-    if (!record) throw invalid(`Thread not found: ${threadId}`);
-    const rpc = this.loaded.get(threadId);
-    const nickname = record.isSubAgent ? rpc?.state.sessionName ?? record.name ?? null : null;
-    const source = this.threadSource(record, nickname);
+    const r = this.catalog.get(threadId);
+    if (!r) throw invalid(`Thread not found: ${threadId}`);
+    const rpc = this.loaded.get(threadId), nickname = r.isSubAgent ? rpc?.state.sessionName ?? r.name ?? null : null;
     return {
-      id: threadId, sessionId: threadId, cwd: record.cwd, path: record.path ?? null,
-      name: rpc?.state.sessionName ?? record.name ?? null, preview: record.firstMessage ?? '',
-      modelProvider: 'custom', cliVersion: 'pi',
-      createdAt: seconds(record.created), updatedAt: seconds(record.modified), recencyAt: seconds(record.modified),
-      ephemeral: !record.path, forkedFromId: record.isSubAgent ? null : this.meta.parents?.[threadId] ?? record.parentSessionId ?? null, parentThreadId: record.isSubAgent ? record.parentSessionId ?? null : null,
-      status: this.threadStatus(threadId),
-      turns: includeTurns ? await this.turns(threadId) : [], source, threadSource: 'pi',
-      agentNickname: nickname, agentRole: null, canAcceptDirectInput: !record.isSubAgent && !this.meta.trashed?.[threadId] && !this.meta.trashPending?.[threadId] && (this.inputEligibility.get(threadId) ?? Boolean(this.meta.owned?.[threadId])), extra: null, gitInfo: null,
-      historyMode: 'paginated', projectId: null, section: null, sectionEnteredAt: null,
+      id: threadId, sessionId: threadId, cwd: r.cwd, path: r.path ?? null, name: rpc?.state.sessionName ?? r.name ?? null,
+      preview: r.firstMessage ?? '', modelProvider: 'custom', cliVersion: 'pi', createdAt: seconds(r.created),
+      updatedAt: seconds(r.modified), recencyAt: seconds(r.modified), ephemeral: !r.path,
+      forkedFromId: r.isSubAgent ? null : this.meta.parents?.[threadId] ?? r.parentSessionId ?? null,
+      parentThreadId: r.isSubAgent ? r.parentSessionId ?? null : null, status: this.threadStatus(threadId),
+      turns: includeTurns ? await this.turns(threadId) : [], source: this.threadSource(r, nickname), threadSource: 'pi',
+      agentNickname: nickname, agentRole: null,
+      canAcceptDirectInput: !r.isSubAgent && !this.isArchived(threadId) && (this.inputEligibility.get(threadId) ?? Boolean(this.meta.owned?.[threadId])),
+      extra: null, gitInfo: null, historyMode: 'paginated', projectId: null, section: null, sectionEnteredAt: null,
     };
   }
 
-  threadSource(record, nickname = record.name ?? null) {
-    if (!record.isSubAgent) return { custom: 'pi' };
-    let ancestor = record;
-    let depth = 0;
-    const seen = new Set();
-    while (ancestor?.isSubAgent && !seen.has(ancestor.id)) {
-      seen.add(ancestor.id);
-      depth++;
-      ancestor = this.catalog.get(ancestor.parentSessionId);
-    }
-    if (ancestor && !ancestor.isSubAgent) return { subAgent: { thread_spawn: { parent_thread_id: record.parentSessionId, depth, agent_nickname: nickname } } };
-    return { subAgent: { other: 'pi-agents' } };
-  }
-
-  historyContext(threadId, scope) {
-    return { threadId, scope };
+  threadSource(r, nickname = r.name ?? null) {
+    if (!r.isSubAgent) return { custom: 'pi' };
+    let anc = r, depth = 0; const seen = new Set();
+    while (anc?.isSubAgent && !seen.has(anc.id)) { seen.add(anc.id); depth++; anc = this.catalog.get(anc.parentSessionId); }
+    return anc && !anc.isSubAgent ? { subAgent: { thread_spawn: { parent_thread_id: r.parentSessionId, depth, agent_nickname: nickname } } } : { subAgent: { other: 'pi-agents' } };
   }
 
   async threadResponse(rpc, includeTurns = true, threadId = rpc.id) {
     await rpc.refresh();
-    const thread = await this.thread(threadId);
-    const turns = await this.turns(threadId);
+    const thread = await this.thread(threadId), turns = await this.turns(threadId);
     if (includeTurns) thread.turns = turns;
-    const lastTurn = turns.at(-1);
-    const lastItem = turns.findLast(turn => turn.items.length)?.items.at(-1);
     return {
-      thread, cwd: rpc.cwd, model: modelKey(rpc.state.model),
-      modelProvider: 'custom', reasoningEffort: rpc.state.thinkingLevel,
-      approvalPolicy: 'never', approvalsReviewer: 'user', sandbox: { type: 'dangerFullAccess' },
-      activePermissionProfile: null, instructionSources: [], runtimeWorkspaceRoots: [rpc.cwd],
-      multiAgentMode: 'explicitRequestOnly', serviceTier: null,
-      initialTurnsPage: null,
-      itemsBackwardsCursor: lastItem ? historyCursor(lastItem.id, true, this.historyContext(threadId, 'items')) : null,
-      turnsBackwardsCursor: lastTurn ? historyCursor(lastTurn.id, true, this.historyContext(threadId, 'turns')) : null,
+      thread, cwd: rpc.cwd, model: modelKey(rpc.state.model), reasoningEffort: rpc.state.thinkingLevel,
+      ...defaultPolicy, sandbox: { type: 'dangerFullAccess' }, instructionSources: [], runtimeWorkspaceRoots: [rpc.cwd],
+      initialTurnsPage: null, ...this.backwardsCursors(threadId, turns),
     };
   }
 
-  async refreshThreadSettings(threadId) {
-    const rpc = this.loaded.get(threadId);
+  async refreshThreadSettings(id) {
+    const rpc = this.loaded.get(id);
     if (!rpc) return;
     await rpc.refresh();
-    if (this.loaded.get(threadId) !== rpc) return;
-    if (rpc.remoteSettings.model !== modelKey(rpc.state.model) || rpc.remoteSettings.thinkingLevel !== rpc.state.thinkingLevel) this.notifyThreadSettings(rpc);
+    if (this.loaded.get(id) === rpc && (rpc.remoteSettings.model !== modelKey(rpc.state.model) || rpc.remoteSettings.thinkingLevel !== rpc.state.thinkingLevel)) this.notifyThreadSettings(rpc);
   }
 
   notifyThreadSettings(rpc) {
-    const model = modelKey(rpc.state.model);
-    const effort = rpc.state.thinkingLevel === 'off' ? 'none' : rpc.state.thinkingLevel ?? null;
+    const model = modelKey(rpc.state.model), effort = rpc.state.thinkingLevel === 'off' ? 'none' : rpc.state.thinkingLevel ?? null;
     rpc.remoteSettings = { model, thinkingLevel: rpc.state.thinkingLevel };
     this.notify(rpc.id, 'thread/settings/updated', { threadId: rpc.id, threadSettings: {
-      disabledPluginIds: [], cwd: rpc.cwd, approvalPolicy: 'never', approvalsReviewer: 'user',
-      sandboxPolicy: { type: 'dangerFullAccess' }, activePermissionProfile: null,
-      model, modelProvider: 'custom', serviceTier: null, effort, summary: null,
-      collaborationMode: { mode: 'default', settings: { model, reasoning_effort: effort, developer_instructions: null } },
-      multiAgentMode: 'explicitRequestOnly', personality: null,
+      disabledPluginIds: [], cwd: rpc.cwd, ...defaultPolicy, sandboxPolicy: { type: 'dangerFullAccess' },
+      model, effort, summary: null, personality: null, collaborationMode: { mode: 'default', settings: { model, reasoning_effort: effort, developer_instructions: null } },
     } });
   }
 
   async acquireThreadMutation(threadId) {
-    const previous = this.mutationQueues.get(threadId);
-    if (!previous && this.mutating.has(threadId)) throw invalid('Thread configuration or history is changing. Retry after the current request finishes.');
+    const prev = this.mutationQueues.get(threadId);
+    if (!prev && this.mutating.has(threadId)) throw invalid('Thread configuration or history is changing. Retry after the current request finishes.');
     let release;
-    const pending = new Promise(resolve => { release = resolve; });
+    const pending = new Promise(r => { release = r; });
     this.mutationQueues.set(threadId, pending);
-    await previous;
+    await prev;
     this.mutating.add(threadId);
-    return () => {
-      this.mutating.delete(threadId);
-      if (this.mutationQueues.get(threadId) === pending) this.mutationQueues.delete(threadId);
-      release();
-    };
+    return () => { this.mutating.delete(threadId); if (this.mutationQueues.get(threadId) === pending) this.mutationQueues.delete(threadId); release(); };
   }
 
   async handle(message, emit) {
     if (message.id == null) return;
-    let releaseMutation;
-    let barrier;
-    let responded = false;
+    let releaseMutation, barrier, responded = false;
     const threadId = message.params?.threadId;
     try {
       await this.ready;
-      if (threadId) {
-        await this.releases.get(threadId);
-        this.inUse.set(threadId, (this.inUse.get(threadId) ?? 0) + 1);
-      }
-      const mutates = threadId && ['thread/resume', 'thread/settings/update', 'thread/fork', 'thread/revert', 'thread/name/set', 'thread/compact/start', 'thread/shellCommand', 'thread/delete', 'thread/archive', 'thread/unarchive', 'turn/start', 'turn/interrupt', 'thread/queue/add', 'thread/queue/list', 'thread/queue/update', 'thread/queue/delete', 'thread/queue/reorder', 'thread/queue/start'].includes(message.method);
-      if (mutates) releaseMutation = await this.acquireThreadMutation(threadId);
-      if (['turn/start', 'thread/shellCommand', 'thread/queue/start'].includes(message.method) && threadId) {
-        barrier = { threadId, pending: [] };
-        this.notificationBarriers.set(threadId, barrier);
-      }
+      if (threadId) { await this.releases.get(threadId); this.inUse.set(threadId, (this.inUse.get(threadId) ?? 0) + 1); }
+      if (threadId && mutatingMethods.has(message.method)) releaseMutation = await this.acquireThreadMutation(threadId);
+      if (threadId && barrierMethods.has(message.method)) this.notificationBarriers.set(threadId, (barrier = { threadId, pending: [] }));
       const result = await this.dispatch(message.method, message.params ?? {}, emit, message.id);
-      // As in Codex, viewing a thread starts a queue the user did not interrupt; sending to it resumes one they did.
       if (message.method === 'thread/resume') this.scheduleQueue(threadId);
       if (message.method === 'turn/start') await this.queueResume(threadId);
       this.onResponse(message, null, result);
       checkSchema({ id: message.id, result }, message.method);
       responded = true;
-      try { emit({ id: message.id, result }); }
-      catch (deliveryError) { this.disconnect(emit); throw deliveryError; }
+      try { emit({ id: message.id, result }); } catch (e) { this.disconnect(emit); throw e; }
       if ((message.method === 'thread/read' && message.params?.includeTurns) || (message.method === 'thread/resume' && !message.params?.excludeTurns)) {
         this.emitDirect(emit, 'deprecationNotice', { summary: 'Full-history reads of paginated threads are deprecated.', details: 'Use thread/turns/list and thread/items/list; resume with excludeTurns and initialTurnsPage.' });
       }
       if (message.method === 'thread/settings/update') this.notifyThreadSettings(this.loaded.get(threadId));
       if (message.method === 'thread/revert') this.notify(threadId, 'thread/reverted', { threadId });
-      if (['thread/archive', 'thread/unarchive'].includes(message.method)) {
-        this.subscribe(threadId, emit);
-        this.notify(null, message.method === 'thread/archive' ? 'thread/archived' : 'thread/unarchived', { threadId });
-      }
+      if (message.method === 'thread/archive' || message.method === 'thread/unarchive') { this.subscribe(threadId, emit); this.notify(null, message.method === 'thread/archive' ? 'thread/archived' : 'thread/unarchived', { threadId }); }
     } catch (error) {
       if (responded) throw error;
       this.onResponse(message, error);
       try { emit({ id: message.id, error: { code: Number.isInteger(error.code) ? error.code : -32000, message: error.message, ...(error.data !== undefined ? { data: error.data } : {}) } }); }
-      catch (deliveryError) { this.disconnect(emit); throw deliveryError; }
+      catch (e) { this.disconnect(emit); throw e; }
     } finally {
-      try {
-        if (barrier) {
-          for (const packet of barrier.pending) {
-            const { emit, message } = packet;
-            packet.emit = null;
-            packet.message = null;
-            if (!emit) continue;
-            try { emit(message); }
-            catch { this.disconnect(emit); }
-          }
-        }
-      } finally {
+      try { for (const p of barrier?.pending ?? []) { const { emit: e, message: m } = p; p.emit = p.message = null; if (e) this.safeEmit(e, m); } }
+      finally {
         if (barrier) this.notificationBarriers.delete(barrier.threadId);
         releaseMutation?.();
         if (this.inUse.has(threadId)) {
-          const count = this.inUse.get(threadId) - 1;
-          if (count) this.inUse.set(threadId, count);
-          else this.inUse.delete(threadId);
+          const n = this.inUse.get(threadId) - 1;
+          n ? this.inUse.set(threadId, n) : this.inUse.delete(threadId);
           this.lastUsed.set(threadId, Date.now());
           void this.releaseIdle();
         }
@@ -504,91 +378,65 @@ export class Protocol {
     }
   }
 
-  // Without pi-agents, a saved thread is unloaded as soon as Pi has no work, so another Pi can open it; the next send reopens it.
-  // Like Codex app-server, other threads are unloaded once unsubscribed after a delay; unloading a hosted thread only disconnects.
-  releasable(threadId, rpc) {
-    const queue = this.meta.queues?.[threadId];
-    const saved = !this.sessions.hosted && [...this.sessions.persistedPaths.values()].includes(rpc);
-    return this.loaded.get(threadId) === rpc && !rpc.failure && !rpc.closing
-      && !this.active.has(threadId) && !this.inUse.has(threadId) && !this.opening.has(threadId)
-      && !rpc.state.isStreaming && !rpc.state.isCompacting && !rpc.state.pendingMessageCount && !(queue?.items.length && !queue.paused)
-      && (saved || (!this.subscribers.has(threadId) && Date.now() - (this.lastUsed.get(threadId) ?? 0) >= this.releaseDelayMs));
+  releasable(id, rpc) {
+    const q = this.meta.queues?.[id], saved = !this.sessions.hosted && [...this.sessions.persistedPaths.values()].includes(rpc);
+    return this.loaded.get(id) === rpc && !rpc.failure && !rpc.closing && !this.active.has(id) && !this.inUse.has(id) && !this.opening.has(id)
+      && !rpc.state.isStreaming && !rpc.state.isCompacting && !rpc.state.pendingMessageCount && !(q?.items.length && !q.paused)
+      && (saved || (!this.subscribers.has(id) && Date.now() - (this.lastUsed.get(id) ?? 0) >= this.releaseDelayMs));
   }
 
   async releaseIdle() {
     if (this.queueClosing) return;
     if (this.releasing) { this.releaseAgain = true; return; }
-    this.releasing = true;
-    this.releaseAgain = false;
+    this.releasing = true; this.releaseAgain = false;
     try {
-      for (const [threadId, rpc] of [...this.loaded]) if (!this.mutating.has(threadId) && !this.mutationQueues.has(threadId) && this.releasable(threadId, rpc)) await this.releaseThread(threadId, rpc);
+      for (const [id, rpc] of [...this.loaded]) if (!this.mutating.has(id) && !this.mutationQueues.has(id) && this.releasable(id, rpc)) await this.releaseThread(id, rpc);
       for (const [cwd, opening] of [...this.probes]) {
         if (Date.now() - (this.probeUsed.get(cwd) ?? 0) < this.releaseDelayMs) continue;
         const rpc = await opening.catch(() => undefined);
         if (this.probes.get(cwd) !== opening || Date.now() - (this.probeUsed.get(cwd) ?? 0) < this.releaseDelayMs || rpc?.pending.size) continue;
-        this.probes.delete(cwd);
-        await rpc?.close();
+        this.probes.delete(cwd); await rpc?.close();
       }
-    } finally {
-      this.releasing = false;
-      if (this.releaseAgain) void this.releaseIdle();
-    }
+    } finally { this.releasing = false; if (this.releaseAgain) void this.releaseIdle(); }
   }
 
-  async releaseThread(threadId, rpc) {
-    let done;
-    this.releases.set(threadId, new Promise(resolve => { done = resolve; }));
-    let releaseMutation;
+  async releaseThread(id, rpc) {
+    let done, release;
+    this.releases.set(id, new Promise(r => { done = r; }));
     try {
-      releaseMutation = await this.acquireThreadMutation(threadId);
-      if (!this.releasable(threadId, rpc)) return;
+      release = await this.acquireThreadMutation(id);
+      if (!this.releasable(id, rpc)) return;
       await rpc.refresh();
-      if (!this.releasable(threadId, rpc)) return;
+      if (!this.releasable(id, rpc)) return;
       await rpc.close();
-      this.loaded.delete(threadId);
-      this.lastUsed.delete(threadId);
-      this.notify(null, 'thread/closed', { threadId });
-      this.setRunningAgents(threadId, new Set());
-    } catch {
-      this.lastUsed.set(threadId, Date.now());
-    } finally {
-      releaseMutation?.();
-      this.releases.delete(threadId);
-      done();
-    }
+      this.loaded.delete(id); this.lastUsed.delete(id);
+      this.notify(null, 'thread/closed', { threadId: id });
+      this.setRunningAgents(id, new Set());
+    } catch { this.lastUsed.set(id, Date.now()); }
+    finally { release?.(); this.releases.delete(id); done(); }
   }
 
   async settingsProbe(cwd = this.cwd) {
-    const own = path => stat(join(resolve(path), '.pi')).then(() => true, () => false);
+    const own = p => stat(join(resolve(p), '.pi')).then(() => true, () => false);
     return this.probeRpc((await own(cwd)) || (await own(this.cwd)) ? cwd : this.cwd);
   }
 
   async probeRpc(cwd = this.cwd) {
     cwd = resolve(cwd);
-    let opening = this.probes.get(cwd);
-    if (!opening) {
-      opening = this.sessions.open({ cwd, ephemeral: true });
-      this.probes.set(cwd, opening);
-    }
+    const opening = this.probes.get(cwd) ?? this.probes.set(cwd, this.sessions.open({ cwd, ephemeral: true })).get(cwd);
     this.probeUsed.set(cwd, Date.now());
     try {
       const rpc = await opening;
       this.probeUsed.set(cwd, Date.now());
       if (rpc.failure) {
-        if (this.probes.get(cwd) === opening) this.probes.set(cwd, (async () => {
-          await rpc.close();
-          return this.sessions.open({ cwd, ephemeral: true });
-        })());
+        if (this.probes.get(cwd) === opening) this.probes.set(cwd, rpc.close().then(() => this.sessions.open({ cwd, ephemeral: true })));
         return this.probeRpc(cwd);
       }
       return rpc;
-    } catch (error) {
-      if (this.probes.get(cwd) === opening) this.probes.delete(cwd);
-      throw error;
-    }
+    } catch (e) { if (this.probes.get(cwd) === opening) this.probes.delete(cwd); throw e; }
   }
 
-  async dispatch(method, params, emit, requestId) {
+  dispatch(method, params, emit, requestId) {
     if (!Object.hasOwn(handlers, method)) throw Object.assign(new Error(`Unsupported method: ${method}`), { code: -32601 });
     return handlers[method].call(this, params, emit, requestId);
   }
@@ -596,11 +444,9 @@ export class Protocol {
   async close() {
     this.queueClosing = true;
     clearInterval(this.releaseTimer);
-    this.catalogWatcher?.close();
-    this.attachments.close();
-    this.previews.close();
-    for (const processes of this.execProcesses.values()) for (const { kill } of processes.values()) kill();
-    for (const searches of this.searches.values()) for (const { controller } of searches.values()) controller.abort();
+    this.catalogWatcher?.close(); this.attachments.close(); this.previews.close();
+    for (const m of this.execProcesses.values()) for (const { kill } of m.values()) kill();
+    for (const m of this.searches.values()) for (const { controller } of m.values()) controller.abort();
     this.searches.clear();
     await this.sessions.close();
     await this.saving;

@@ -11,26 +11,25 @@ import { Sessions } from './sessions.mjs';
 import { Protocol } from './protocol.mjs';
 
 const execFileAsync = promisify(execFile);
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const ignoreMissing = e => { if (e.code !== 'ENOENT') throw e; };
+const executableFile = p => { try { accessSync(p, constants.X_OK); return statSync(p).isFile(); } catch { return false; } };
 
-const MAX_LOG = 10 * 1024 * 1024;
-
-export function paths() {
+export const paths = () => {
   const { state } = remotePaths();
   return { state, socket: join(state, 'control.sock'), enabled: join(state, 'enabled'), log: join(state, 'daemon.log') };
-}
+};
 
-const ignoreMissing = error => { if (error.code !== 'ENOENT') throw error; };
-
-export async function setEnabled(enabled, statePaths = paths()) {
-  if (!enabled) return unlink(statePaths.enabled).catch(ignoreMissing);
-  await mkdir(statePaths.state, { recursive: true, mode: 0o700 });
-  await writeFile(statePaths.enabled, '', { mode: 0o600 });
+export async function setEnabled(enabled, p = paths()) {
+  if (!enabled) return unlink(p.enabled).catch(ignoreMissing);
+  await mkdir(p.state, { recursive: true, mode: 0o700 });
+  await writeFile(p.enabled, '', { mode: 0o600 });
 }
 
 export async function acquireLock(dir, pid = process.pid) {
   const own = join(dir, `daemon.${pid}.lock`);
-  const alive = other => { try { process.kill(other, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
-  for (let attempt = 0; attempt < 20; attempt++) {
+  const alive = p => { try { process.kill(p, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+  for (let i = 0; i < 20; i++) {
     await writeFile(own, '', { flag: 'wx', mode: 0o600 });
     let held = false;
     for (const name of await readdir(dir)) {
@@ -39,130 +38,97 @@ export async function acquireLock(dir, pid = process.pid) {
       if (alive(other)) held = true;
       else await unlink(join(dir, name)).catch(ignoreMissing);
     }
-    if (!held) return () => { try { unlinkSync(own); } catch (error) { ignoreMissing(error); } };
+    if (!held) return () => { try { unlinkSync(own); } catch (e) { ignoreMissing(e); } };
     await unlink(own);
     await delay(5 + Math.random() * 20);
   }
   throw new Error('Codex Remote daemon is already running');
 }
 
-const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-
 export async function codeVersion(dir = root) {
-  if (existsSync(join(dir, '.git'))) return (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: dir })).stdout.trim();
-  return JSON.parse(await readFile(join(dir, 'package.json'), 'utf8')).version;
+  return existsSync(join(dir, '.git'))
+    ? (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: dir })).stdout.trim()
+    : JSON.parse(await readFile(join(dir, 'package.json'), 'utf8')).version;
 }
 
 export function createRetirement({ initial, current = codeVersion, runtimeExists = () => existsSync(process.execPath), idle, loads, handover, log = () => {}, intervalMs = 1000 }) {
-  let rejected;
-  let target;
-  let checking = false;
+  let rejected, target, checking = false;
   const check = async () => {
     if (checking || !idle()) return;
     checking = true;
     try {
       if (target === undefined) {
         if (runtimeExists()) return;
-        const version = await current();
+        const v = await current();
         if (target !== undefined) return;
-        target = version;
-      } else if (await current() !== target) {
-        target = undefined;
-        return;
-      }
+        target = v;
+      } else if (await current() !== target) { target = undefined; return; }
       if (!idle()) return;
-      const loadable = await loads();
-      if (await current() !== target) {
-        target = undefined;
-        return;
-      }
-      if (!loadable) {
-        if (rejected !== target) log('updated code does not load; keeping the running daemon');
-        rejected = target;
-        target = undefined;
-      } else if (idle()) {
-        clearInterval(timer);
-        handover();
-      }
+      const ok = await loads();
+      if (await current() !== target) { target = undefined; return; }
+      if (!ok) { if (rejected !== target) log('updated code does not load; keeping the running daemon'); rejected = target; target = undefined; }
+      else if (idle()) { clearInterval(timer); handover(); }
     } finally { checking = false; }
   };
-  const timer = setInterval(() => { void check().catch(error => log(`update check failed: ${error.message}`)); }, intervalMs);
-  timer.unref();
+  const timer = setInterval(() => void check().catch(e => log(`update check failed: ${e.message}`)), intervalMs).unref();
   return async version => {
-    if (target !== undefined || version === initial || version === rejected) return false;
-    if (await current() !== version || target !== undefined) return false;
+    if (target !== undefined || version === initial || version === rejected || await current() !== version || target !== undefined) return false;
     target = version;
     log('code updated; handing over to a new daemon once idle');
     return true;
   };
 }
 
-// Directories pass the X_OK check too, so only a regular file counts.
-const executableFile = path => {
-  try {
-    accessSync(path, constants.X_OK);
-    return statSync(path).isFile();
-  } catch { return false; }
-};
-
 export function nodeCommand(executable = process.execPath, path = process.env.PATH ?? '') {
   const missing = !existsSync(executable);
   for (const dir of path.split(delimiter)) {
-    const candidate = resolve(dir, 'node');
-    try {
-      if (executableFile(candidate) && (missing || realpathSync(candidate) === realpathSync(executable))) return candidate;
-    } catch {}
+    const c = resolve(dir, 'node');
+    try { if (executableFile(c) && (missing || realpathSync(c) === realpathSync(executable))) return c; } catch {}
   }
   return executable;
 }
 
-export const hasPiAgents = (path = process.env.PATH ?? '') => path.split(delimiter).some(dir => executableFile(resolve(dir, 'pi-agents')));
+export const hasPiAgents = (path = process.env.PATH ?? '') => path.split(delimiter).some(d => executableFile(resolve(d, 'pi-agents')));
 
-const loads = () => new Promise(resolve => {
+const loads = () => new Promise(res => {
   const child = spawn(nodeCommand(), [fileURLToPath(import.meta.url), '--check'], { stdio: 'ignore' });
-  child.on('error', () => resolve(false));
-  child.on('exit', code => resolve(code === 0));
+  child.on('error', () => res(false));
+  child.on('exit', code => res(code === 0));
 });
 
-// The first line on a control socket; UTF-8 is decoded across chunks, which may split a character.
 export function readLine(socket, onLine, limit = Infinity) {
-  let buffer = '';
+  let buf = '';
   socket.setEncoding('utf8');
   socket.on('data', text => {
-    buffer += text;
-    if (buffer.length > limit) { socket.destroy(); return; }
-    const end = buffer.indexOf('\n');
-    if (end < 0) return;
-    socket.removeAllListeners('data');
-    onLine(buffer.slice(0, end));
+    if ((buf += text).length > limit) return socket.destroy();
+    const end = buf.indexOf('\n');
+    if (end >= 0) { socket.removeAllListeners('data'); onLine(buf.slice(0, end)); }
   });
 }
 
-export function control(action, statePaths = paths(), params = {}) {
-  return new Promise((resolve, reject) => {
-    const socket = createConnection(statePaths.socket);
-    const timer = setTimeout(() => { socket.destroy(); reject(new Error('Codex Remote control request timed out')); }, action === 'pair' ? 180000 : 35000);
+export function control(action, p = paths(), params = {}) {
+  return new Promise((res, rej) => {
+    const socket = createConnection(p.socket);
+    const timer = setTimeout(() => { socket.destroy(); rej(new Error('Codex Remote control request timed out')); }, action === 'pair' ? 180000 : 35000);
     let answered = false;
     socket.on('connect', () => socket.write(`${JSON.stringify({ ...params, action })}\n`));
     readLine(socket, line => {
       answered = true;
-      try {
-        const result = JSON.parse(line);
-        result.error ? reject(new Error(result.error)) : resolve(result.result);
-      } catch (error) { reject(error); }
+      try { const r = JSON.parse(line); r.error ? rej(new Error(r.error)) : res(r.result); } catch (e) { rej(e); }
       socket.end();
     });
-    socket.on('error', reject);
-    socket.on('close', () => { clearTimeout(timer); if (!answered) reject(new Error('Codex Remote control closed without a response')); });
+    socket.on('error', rej);
+    socket.on('close', () => { clearTimeout(timer); if (!answered) rej(new Error('Codex Remote control closed without a response')); });
   });
 }
 
 export async function start({ auto = false, shouldStart = () => true } = {}) {
   const p = paths();
-  try { return await control('status', p, auto ? {} : { reconnect: true }); }
-  catch (error) { if (!['ENOENT', 'ECONNREFUSED'].includes(error.code)) throw error; }
+  const tryStatus = (params = {}) => control('status', p, params).catch(e => { if (!['ENOENT', 'ECONNREFUSED'].includes(e.code)) throw e; });
+  const existing = await tryStatus(auto ? {} : { reconnect: true });
+  if (existing) return existing;
   await mkdir(p.state, { recursive: true, mode: 0o700 });
-  if ((await stat(p.log).catch(() => undefined))?.size > MAX_LOG) await rename(p.log, `${p.log}.1`).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  if ((await stat(p.log).catch(() => undefined))?.size > 10 * 1024 * 1024) await rename(p.log, `${p.log}.1`).catch(ignoreMissing);
   const log = await open(p.log, 'a', 0o600);
   let spawnError;
   try {
@@ -170,17 +136,15 @@ export async function start({ auto = false, shouldStart = () => true } = {}) {
     const child = spawn(nodeCommand(), [fileURLToPath(import.meta.url), '--daemon', ...(auto ? ['--auto-start'] : [])], {
       cwd: process.env.HOME, env: process.env, detached: true, stdio: ['ignore', log.fd, log.fd],
     });
-    child.on('error', error => { spawnError = error; });
+    child.on('error', e => { spawnError = e; });
     child.unref();
-  } finally {
-    await log.close();
-  }
+  } finally { await log.close(); }
   for (let i = 0; i < 350; i++) {
     if (spawnError) throw spawnError;
-    await new Promise(resolve => setTimeout(resolve, 100));
+    await delay(100);
     if ((auto && !existsSync(p.enabled)) || !shouldStart()) return;
-    try { return await control('status', p); }
-    catch (error) { if (!['ENOENT', 'ECONNREFUSED'].includes(error.code)) throw error; }
+    const status = await tryStatus();
+    if (status) return status;
   }
   throw new Error(`Codex Remote daemon did not start. See ${p.log}`);
 }
@@ -190,114 +154,65 @@ export async function serve({ auto = false } = {}) {
   await mkdir(p.state, { recursive: true, mode: 0o700 });
   await chmod(p.state, 0o700);
   const releaseLock = await acquireLock(p.state);
-  const code = await codeVersion();
-  const hosted = hasPiAgents();
-  const log = message => console.error(`${new Date().toISOString()} daemon pid:${process.pid} version:${code} ${message}`);
+  const code = await codeVersion(), hosted = hasPiAgents();
+  const log = msg => console.error(`${new Date().toISOString()} daemon pid:${process.pid} version:${code} ${msg}`);
   log(`sessions ${hosted ? 'pi-agents hosts' : 'pi'}`);
   const sessions = new Sessions({ hosted: hosted ? { command: 'pi-agents' } : undefined });
-  const protocol = new Protocol({ sessions, cwd: process.env.HOME, stateDir: p.state, onResponse: (request, error, result) => {
-    const validation = [-32601, -32602].includes(error?.code) ? ` ${error.message}` : '';
-    const threadId = request.params?.threadId ?? result?.thread?.id;
-    const threadContext = typeof threadId === 'string' && /^[0-9a-f-]{36}$/i.test(threadId) ? ` thread:${threadId}` : '';
-    console.error(`${new Date().toISOString()} ${request.method} ${error ? `error:${error.code ?? -32000}${validation}` : 'ok'}${threadContext}`);
+  const protocol = new Protocol({ sessions, cwd: process.env.HOME, stateDir: p.state, onResponse: (req, err, res) => {
+    const tid = req.params?.threadId ?? res?.thread?.id;
+    console.error(`${new Date().toISOString()} ${req.method} ${err ? `error:${err.code ?? -32000}${[-32601, -32602].includes(err.code) ? ` ${err.message}` : ''}` : 'ok'}${typeof tid === 'string' && /^[0-9a-f-]{36}$/i.test(tid) ? ` thread:${tid}` : ''}`);
   } });
-  let requests = 0;
+  let requests = 0, server, running, stopping, handingOver = false, stopRequested = false, onSignal, retire = async () => false;
   const pairings = new Map();
-  const remote = new Remote({ stateDir: p.state, handle: async (message, emit) => {
-    if (message.id !== undefined) console.error(`${new Date().toISOString()} ${message.method}`);
-    requests++;
-    try { return await protocol.handle(message, emit); }
-    finally { requests--; }
-  }, disconnect: emit => protocol.disconnect(emit),
-  onStatus: ({ status, category, code, closeCode }) => log(`remote ${status}${category ? ` category:${category}` : ''}${code ? ` code:${code}` : ''}${Number.isInteger(closeCode) ? ` ws:${closeCode}` : ''}`),
+  const remote = new Remote({
+    stateDir: p.state,
+    handle: async (msg, emit) => { if (msg.id !== undefined) console.error(`${new Date().toISOString()} ${msg.method}`); requests++; try { return await protocol.handle(msg, emit); } finally { requests--; } },
+    disconnect: emit => protocol.disconnect(emit),
+    onStatus: ({ status, category, code: c, closeCode }) => log(`remote ${status}${category ? ` category:${category}` : ''}${c ? ` code:${c}` : ''}${Number.isInteger(closeCode) ? ` ws:${closeCode}` : ''}`),
   });
-  let server;
-  let running;
-  let stopping;
-  let handingOver = false;
-  let stopRequested = false;
-  let onSignal;
-  let retire = async () => false;
-  const stop = () => stopping ||= (async () => {
-    await protocol.close();
-    await sessions.close();
-    await remote.close();
-    await running;
-    if (server) await new Promise(resolve => server.close(resolve));
-  })();
+  const stop = () => (stopping ||= (async () => {
+    await protocol.close(); await sessions.close(); await remote.close(); await running;
+    if (server) await new Promise(r => server.close(r));
+  })());
+  const runStop = () => void stop().catch(e => { console.error(e.message); process.exitCode = 1; });
+  const actions = {
+    status: params => { if (params.reconnect) remote.reconnect(); return { pid: process.pid, status: remote.status, error: remote.error, log: p.log, version: code, pendingMessages: remote.pending.size, pendingBytes: remote.pendingBytes }; },
+    retire: async params => ({ retiring: await retire(params.version) }),
+    settingsChanged: async params => { await protocol.refreshThreadSettings(params.sessionId); return {}; },
+    pairStatus: async params => { const r = await remote.pairingStatus(params.pairingCode); if (r.claimed) pairings.delete(params.pairingCode); return r; },
+    pair: async () => { requests++; try { const r = await remote.pair(); pairings.set(r.pairingCode, Date.parse(r.expiresAt)); return r; } finally { requests--; } },
+    stop: () => { stopRequested = true; return { stopping: true }; },
+  };
   try {
-    await remote.initialize();
-    await protocol.ready;
-    if (auto && !existsSync(p.enabled)) {
-      await stop();
-      return;
-    }
+    await remote.initialize(); await protocol.ready;
+    if (auto && !existsSync(p.enabled)) { await stop(); return; }
     running = remote.run();
-    try { await unlink(p.socket); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    await unlink(p.socket).catch(ignoreMissing);
     server = createServer(socket => {
       socket.on('error', () => {});
       readLine(socket, line => {
         void (async () => {
           const { action, ...params } = JSON.parse(line);
-          let result;
-          if (action === 'status') {
-            if (params.reconnect) remote.reconnect();
-            result = { pid: process.pid, status: remote.status, error: remote.error, log: p.log, version: code, pendingMessages: remote.pending.size, pendingBytes: remote.pendingBytes };
-          }
-          else if (action === 'retire') result = { retiring: await retire(params.version) };
-          else if (action === 'settingsChanged') {
-            await protocol.refreshThreadSettings(params.sessionId);
-            result = {};
-          }
-          else if (action === 'pairStatus') {
-            result = await remote.pairingStatus(params.pairingCode);
-            if (result.claimed) pairings.delete(params.pairingCode);
-          }
-          else if (action === 'pair') {
-            requests++;
-            try { result = await remote.pair(); }
-            finally { requests--; }
-            pairings.set(result.pairingCode, Date.parse(result.expiresAt));
-          }
-          else if (action === 'stop') {
-            stopRequested = true;
-            result = { stopping: true };
-          }
-          else throw new Error(`Unknown Codex Remote command: ${action}`);
+          if (typeof action !== 'string' || !Object.hasOwn(actions, action)) throw new Error(`Unknown Codex Remote command: ${action}`);
+          const result = await actions[action](params);
           socket.end(`${JSON.stringify({ result })}\n`);
-          if (action === 'stop') socket.once('close', () => { void stop().catch(error => { console.error(error.message); process.exitCode = 1; }); });
-        })().catch(error => socket.end(`${JSON.stringify({ error: error.message })}\n`));
+          if (action === 'stop') socket.once('close', runStop);
+        })().catch(e => socket.end(`${JSON.stringify({ error: e.message })}\n`));
       }, 4096);
     });
-    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(p.socket, resolve); });
+    await new Promise((res, rej) => { server.once('error', rej); server.listen(p.socket, res); });
     await chmod(p.socket, 0o600);
-    if (auto && !existsSync(p.enabled)) {
-      await stop();
-      return;
-    }
+    if (auto && !existsSync(p.enabled)) { await stop(); return; }
     retire = createRetirement({
-      initial: code,
-      idle: () => !stopping && !requests && !protocol.active.size && [...pairings.values()].every(expiry => expiry <= Date.now()),
-      loads,
-      handover: () => {
-        handingOver = true;
-        log('handover started');
-        void stop().catch(error => { console.error(error.message); process.exitCode = 1; });
-      },
-      log,
+      initial: code, idle: () => !stopping && !requests && !protocol.active.size && [...pairings.values()].every(exp => exp <= Date.now()),
+      loads, handover: () => { handingOver = true; log('handover started'); runStop(); }, log,
     });
-    onSignal = () => {
-      stopRequested = true;
-      void stop().catch(error => { console.error(error.message); process.exitCode = 1; });
-    };
-    process.once('SIGTERM', onSignal);
-    process.once('SIGINT', onSignal);
-    await new Promise(resolve => server.once('close', resolve));
+    onSignal = () => { stopRequested = true; runStop(); };
+    process.once('SIGTERM', onSignal); process.once('SIGINT', onSignal);
+    await new Promise(r => server.once('close', r));
     await stopping;
   } finally {
-    await protocol.close();
-    await sessions.close();
-    await remote.close();
+    await protocol.close(); await sessions.close(); await remote.close();
     await unlink(p.socket).catch(ignoreMissing);
     releaseLock();
   }
@@ -306,19 +221,11 @@ export async function serve({ auto = false } = {}) {
       try {
         const successor = !stopRequested && existsSync(p.enabled) && await start({ auto: true, shouldStart: () => !stopRequested });
         log(successor ? `handover completed successor:${successor.pid}` : 'handover cancelled');
-      } catch {
-        log('handover failed');
-        process.exitCode = 1;
-      }
+      } catch { log('handover failed'); process.exitCode = 1; }
     }
-  } finally {
-    if (onSignal) {
-      process.off('SIGTERM', onSignal);
-      process.off('SIGINT', onSignal);
-    }
-  }
+  } finally { if (onSignal) { process.off('SIGTERM', onSignal); process.off('SIGINT', onSignal); } }
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url) && !process.argv.includes('--check')) {
-  serve({ auto: process.argv.includes('--auto-start') }).catch(error => { console.error(`${new Date().toISOString()} ${error.message}`); process.exitCode = 1; });
+  serve({ auto: process.argv.includes('--auto-start') }).catch(e => { console.error(`${new Date().toISOString()} ${e.message}`); process.exitCode = 1; });
 }

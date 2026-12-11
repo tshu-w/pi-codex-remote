@@ -1,25 +1,21 @@
 export const revertCommand = 'codex-remote-revert';
 export const revertEntryType = 'codex-remote.revert';
 
-// Registered everywhere: a pi-agents host runs it in interactive mode.
 export function registerRevertCommand(pi) {
   pi.registerCommand(revertCommand, {
     description: 'Apply a validated Codex Remote history branch change',
     handler: async (args, ctx) => {
-      const request = JSON.parse(args);
-      const { operationId, threadId, expectedLeafId, targetId } = request;
-      if (![operationId, threadId, expectedLeafId, targetId].every(value => typeof value === 'string' && value.length > 0)) throw new Error('Invalid Codex Remote history command.');
+      const { operationId, threadId, expectedLeafId, targetId } = JSON.parse(args);
+      if (![operationId, threadId, expectedLeafId, targetId].every(v => typeof v === 'string' && v.length > 0)) throw new Error('Invalid Codex Remote history command.');
       if (!ctx.isIdle() || ctx.hasPendingMessages()) throw new Error('Wait for Pi to become idle before editing history.');
-      const manager = ctx.sessionManager;
-      if (manager.getSessionId() !== threadId || manager.getLeafId() !== expectedLeafId) throw new Error('Pi history changed before revert. Refresh the thread before retrying.');
-      const target = manager.getBranch().find(entry => entry.id === targetId);
+      const mgr = ctx.sessionManager;
+      if (mgr.getSessionId() !== threadId || mgr.getLeafId() !== expectedLeafId) throw new Error('Pi history changed before revert. Refresh the thread before retrying.');
+      const target = mgr.getBranch().find(e => e.id === targetId);
       if (target?.type !== 'message' || target.message.role !== 'user') throw new Error('Revert must target a user message on the active branch.');
       const data = { operationId, fromLeafId: expectedLeafId, targetId };
-      // A non-user anchor preserves the original branch and avoids navigateTree's current-leaf no-op.
       pi.appendEntry(revertEntryType, { ...data, phase: 'anchor' });
-      const result = await ctx.navigateTree(targetId, { summarize: false });
-      if (result.cancelled) throw new Error('Pi cancelled the history revert.');
-      if (manager.getLeafId() !== target.parentId) throw new Error('Pi did not navigate to the requested history boundary.');
+      if ((await ctx.navigateTree(targetId, { summarize: false })).cancelled) throw new Error('Pi cancelled the history revert.');
+      if (mgr.getLeafId() !== target.parentId) throw new Error('Pi did not navigate to the requested history boundary.');
       pi.appendEntry(revertEntryType, { ...data, phase: 'committed' });
     },
   });

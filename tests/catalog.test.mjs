@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import * as history from '../src/history.mjs';
 import { Protocol } from '../src/protocol.mjs';
-import { phone, waitFor } from './harness.mjs';
+import { model, phone, setup, waitFor } from './harness.mjs';
 
 test('reads use the catalog until a session is added, renamed or removed', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'codex-remote-catalog-')));
@@ -88,4 +88,54 @@ test('a cached catalog the watcher has not refreshed is reread for moved and new
   await writeFile(join(root, 'subagents', 'agent.jsonl'), session(agent));
   await assert.rejects(protocol.rpc(agent), /Sub-agent threads are read-only/);
   assert.equal(checked.length, 2);
+});
+
+test('catalog refresh during an owned fork identity switch keeps the fork RPC alive and records ownership', { timeout: 120000 }, async t => {
+  const f = await setup(t);
+  const { protocol, client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  await client.turn(thread.id, 'first');
+
+  // Pause fork right after Pi switches RPC state to the child session, before the handler rebinds `loaded`.
+  let rpc, paused, resume;
+  const atSwitch = new Promise(resolve => { paused = resolve; });
+  const gate = new Promise(resolve => { resume = resolve; });
+  const origRpc = protocol.rpc.bind(protocol);
+  protocol.rpc = async id => {
+    const session = await origRpc(id);
+    if (id === thread.id && !rpc) {
+      rpc = session;
+      const origRefresh = session.refresh.bind(session);
+      session.refresh = async () => {
+        if (session.id !== thread.id && paused) {
+          const done = paused;
+          paused = null;
+          done();
+          await gate;
+        }
+        return origRefresh();
+      };
+    }
+    return session;
+  };
+
+  const forking = client.raw('thread/fork', { threadId: thread.id });
+  await atSwitch;
+  await protocol.discover();
+  assert.equal(rpc.failure, undefined, 'catalog refresh must not close the switching fork RPC');
+  assert.equal(rpc.closing, undefined, 'catalog refresh must not start closing the switching fork RPC');
+  assert.equal(protocol.catalog.get(thread.id)?.path, thread.path, 'parent catalog path stays intact during fork');
+  resume();
+
+  const response = await forking;
+  assert.equal(response.error, undefined, `thread/fork: ${JSON.stringify(response.error)}`);
+  const { thread: forked } = response.result;
+  assert.notEqual(forked.id, thread.id);
+  assert.equal(forked.forkedFromId, thread.id);
+  assert.equal(forked.canAcceptDirectInput, true);
+  assert.equal(protocol.meta.owned?.[forked.id], true);
+  assert.equal(protocol.meta.parents?.[forked.id], thread.id);
+  assert.equal(protocol.catalog.get(thread.id)?.path, thread.path);
+  const turn = await client.turn(forked.id, 'after-fork');
+  assert.equal(turn.items.at(-1).text, 'echo:first|after-fork');
 });

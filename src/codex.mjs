@@ -1,125 +1,149 @@
 import { resolve } from 'node:path';
 
-export const seconds = value => Math.floor(new Date(value).getTime() / 1000);
-export const modelKey = model => model ? `${encodeURIComponent(model.provider)}/${encodeURIComponent(model.id)}` : null;
-export const invalid = message => Object.assign(new Error(message), { code: -32602 });
-export const invalidRequest = (message, data) => Object.assign(new Error(message), { code: -32600, ...(data !== undefined ? { data } : {}) });
+export const seconds = v => Math.floor(new Date(v).getTime() / 1000);
+export const modelKey = m => m ? `${encodeURIComponent(m.provider)}/${encodeURIComponent(m.id)}` : null;
+export const invalid = msg => Object.assign(new Error(msg), { code: -32602 });
+export const invalidRequest = (msg, data) => Object.assign(new Error(msg), { code: -32600, ...(data !== undefined ? { data } : {}) });
+export const reqStr = (v, name) => { if (typeof v !== 'string' || !v) throw invalid(`${name} must be a non-empty string.`); return v; };
 export const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-export const supportedEfforts = model => model?.reasoning ? thinkingLevels.filter(level => model.thinkingLevelMap?.[level] !== null && (!['xhigh', 'max'].includes(level) || model.thinkingLevelMap?.[level] !== undefined)) : ['off'];
-/** `level` as far as the model supports it: the nearest higher level it supports, else the nearest lower, as Pi clamps one. */
+export const supportedEfforts = m => m?.reasoning
+  ? thinkingLevels.filter(l => m.thinkingLevelMap?.[l] !== null && (!['xhigh', 'max'].includes(l) || m.thinkingLevelMap?.[l] !== undefined))
+  : ['off'];
+
 export function clampEffort(model, level) {
   const efforts = supportedEfforts(model);
   if (efforts.includes(level)) return level;
   const at = thinkingLevels.indexOf(level);
-  return thinkingLevels.slice(at + 1).find(each => efforts.includes(each)) ?? thinkingLevels.slice(0, at).reverse().find(each => efforts.includes(each)) ?? efforts[0];
+  return thinkingLevels.slice(at + 1).find(l => efforts.includes(l)) ?? thinkingLevels.slice(0, at).reverse().find(l => efforts.includes(l)) ?? efforts[0];
 }
+
+export const defaultPolicy = { approvalPolicy: 'never', approvalsReviewer: 'user', modelProvider: 'custom', activePermissionProfile: null, multiAgentMode: 'explicitRequestOnly', serviceTier: null };
+
+export async function selectModel(rpc, identity, effort, { notFound = 'Requested model is unavailable in Pi. Choose an available model from model/list.', needsImage = false } = {}) {
+  const selected = (await rpc.request('get_available_models')).models.find(m => m.provider === identity?.provider && m.id === (identity.modelId ?? identity.id));
+  if (!selected) throw invalid(notFound);
+  if (effort != null && !supportedEfforts(selected).includes(effort)) throw invalid('Requested reasoning effort is unavailable for the selected Pi model.');
+  if (needsImage && !selected.input?.includes('image')) throw invalid('The selected Pi model does not support image input.');
+  return selected;
+}
+
 export async function applyEffort(rpc, effort) {
   if (effort == null) return;
   if (!supportedEfforts(rpc.state.model).includes(effort)) throw invalid('Requested reasoning effort is unavailable for the selected Pi model.');
   await rpc.request('set_thinking_level', { level: effort });
 }
-export function workspaceSettings(params, cwd) {
-  if (params.cwd && resolve(params.cwd) !== cwd) throw invalid('Changing workspace on an existing Pi session is unsupported.');
-  if (params.runtimeWorkspaceRoots != null && (params.runtimeWorkspaceRoots.length !== 1 || resolve(params.runtimeWorkspaceRoots[0]) !== cwd)) throw invalid('Pi supports only the session working directory as its runtime workspace root.');
+
+export function workspaceSettings(p, cwd) {
+  if (p.cwd && resolve(p.cwd) !== cwd) throw invalid('Changing workspace on an existing Pi session is unsupported.');
+  if (p.runtimeWorkspaceRoots != null && (p.runtimeWorkspaceRoots.length !== 1 || resolve(p.runtimeWorkspaceRoots[0]) !== cwd)) throw invalid('Pi supports only the session working directory as its runtime workspace root.');
 }
-export function executionSettings(params, { ignoreDeveloperInstructions = false } = {}) {
-  if (params.disabledPluginIds != null && (!Array.isArray(params.disabledPluginIds) || params.disabledPluginIds.length)) throw invalid('Nonempty or malformed disabledPluginIds are unsupported; Pi plugins cannot be disabled by the desktop client.');
-  if (params.permissions != null) {
-    if (params.permissions !== ':danger-full-access') throw invalid('Only the :danger-full-access permission profile is supported.');
-    if (params.sandbox != null || params.sandboxPolicy != null) throw invalid('permissions cannot be combined with sandbox or sandboxPolicy.');
+
+const unsupportedKeys = ['baseInstructions', 'serviceTier', 'outputSchema', 'additionalContext', 'collaborationMode', 'environments', 'selectedCapabilityRoots', 'projectId', 'mockExperimentalField'];
+const execRules = [
+  [p => p.disabledPluginIds != null && (!Array.isArray(p.disabledPluginIds) || p.disabledPluginIds.length), 'Nonempty or malformed disabledPluginIds are unsupported; Pi plugins cannot be disabled by the desktop client.'],
+  [p => p.permissions != null && p.permissions !== ':danger-full-access', 'Only the :danger-full-access permission profile is supported.'],
+  [p => p.permissions != null && (p.sandbox != null || p.sandboxPolicy != null), 'permissions cannot be combined with sandbox or sandboxPolicy.'],
+  [p => p.sandbox != null && p.sandbox !== 'danger-full-access' && p.sandbox.type !== 'dangerFullAccess', 'Pi does not enforce Codex sandbox policies. Use Pi permissions or omit sandbox.'],
+  [p => p.sandboxPolicy != null && p.sandboxPolicy.type !== 'dangerFullAccess', 'Pi does not enforce Codex sandbox policies. Use Pi permissions or omit sandboxPolicy.'],
+  [p => p.approvalPolicy != null && p.approvalPolicy !== 'never', 'Pi does not enforce Codex approval policies. Use Pi extensions or omit approvalPolicy.'],
+  [p => p.approvalsReviewer != null && p.approvalsReviewer !== 'user', 'Delegated Codex approval reviewers are not supported.'],
+  [p => p.dynamicTools != null && (!Array.isArray(p.dynamicTools) || p.dynamicTools.length), 'Nonempty or malformed dynamicTools are unsupported; Pi uses its native tools.'],
+  [p => p.personality != null && !['none', 'friendly', 'pragmatic'].includes(p.personality), 'personality overrides are not supported by Codex Remote.'],
+  [p => p.summary != null && !['auto', 'concise', 'detailed'].includes(p.summary), 'Unsupported summary control. Pi accepts auto, concise and detailed as display hints while retaining native reasoning output; disabling summaries is unsupported.'],
+  [p => p.historyMode != null && !['legacy', 'paginated'].includes(p.historyMode), 'historyMode must be legacy or paginated.'],
+  [p => p.experimentalRawEvents || p.allowProviderModelFallback, 'Raw Responses events and provider fallback are unsupported.'],
+];
+
+export function executionSettings(p, { ignoreDeveloperInstructions = false } = {}) {
+  for (const [bad, msg] of execRules) if (bad(p)) throw invalid(msg);
+  if (!ignoreDeveloperInstructions && p.developerInstructions != null) throw invalid('developerInstructions overrides are not supported by Codex Remote.');
+  for (const k of unsupportedKeys) if (p[k] != null) throw invalid(`${k} overrides are not supported by Codex Remote.`);
+  for (const [k, v] of Object.entries(p.config ?? {})) {
+    if (!/^(features|apps|realtime)\./.test(k) && !(['experimental_realtime_ws_model', 'model_reasoning_effort'].includes(k) && (v == null || typeof v === 'string'))) throw invalid(`Unsupported config override: ${k}`);
   }
-  if (params.sandbox != null && params.sandbox !== 'danger-full-access' && params.sandbox.type !== 'dangerFullAccess') throw invalid('Pi does not enforce Codex sandbox policies. Use Pi permissions or omit sandbox.');
-  if (params.sandboxPolicy != null && params.sandboxPolicy.type !== 'dangerFullAccess') throw invalid('Pi does not enforce Codex sandbox policies. Use Pi permissions or omit sandboxPolicy.');
-  if (params.approvalPolicy != null && params.approvalPolicy !== 'never') throw invalid('Pi does not enforce Codex approval policies. Use Pi extensions or omit approvalPolicy.');
-  if (params.approvalsReviewer != null && params.approvalsReviewer !== 'user') throw invalid('Delegated Codex approval reviewers are not supported.');
-  if (params.dynamicTools != null && (!Array.isArray(params.dynamicTools) || params.dynamicTools.length)) throw invalid('Nonempty or malformed dynamicTools are unsupported; Pi uses its native tools.');
-  if (params.personality != null && !['none', 'friendly', 'pragmatic'].includes(params.personality)) throw invalid('personality overrides are not supported by Codex Remote.');
-  if (!ignoreDeveloperInstructions && params.developerInstructions != null) throw invalid('developerInstructions overrides are not supported by Codex Remote.');
-  for (const key of ['baseInstructions', 'serviceTier', 'outputSchema', 'additionalContext', 'collaborationMode', 'environments', 'selectedCapabilityRoots', 'projectId', 'mockExperimentalField']) if (params[key] != null) throw invalid(`${key} overrides are not supported by Codex Remote.`);
-  if (params.summary != null && !['auto', 'concise', 'detailed'].includes(params.summary)) throw invalid('Unsupported summary control. Pi accepts auto, concise and detailed as display hints while retaining native reasoning output; disabling summaries is unsupported.');
-  for (const [key, value] of Object.entries(params.config ?? {})) {
-    if (/^(features|apps|realtime)\./.test(key)) continue;
-    if (key === 'experimental_realtime_ws_model' && (value == null || typeof value === 'string')) continue;
-    if (key === 'model_reasoning_effort' && (value == null || typeof value === 'string')) continue;
-    throw invalid(`Unsupported config override: ${key}`);
-  }
-  if (params.historyMode != null && !['legacy', 'paginated'].includes(params.historyMode)) throw invalid('historyMode must be legacy or paginated.');
-  if (params.experimentalRawEvents || params.allowProviderModelFallback) throw invalid('Raw Responses events and provider fallback are unsupported.');
-  const effort = params.reasoningEffort ?? params.effort ?? params.config?.model_reasoning_effort;
+  const effort = p.reasoningEffort ?? p.effort ?? p.config?.model_reasoning_effort;
   if (effort != null && effort !== 'none' && !thinkingLevels.includes(effort)) throw invalid(`Unsupported reasoning effort: ${effort}`);
   return effort === 'none' ? 'off' : effort;
 }
-export function providerSettings(params, rpc) {
-  const provider = params.model ? modelIdentity(params.model).provider : rpc.state.model?.provider;
-  if (params.modelProvider && params.modelProvider !== 'custom' && params.modelProvider !== provider) throw invalid('modelProvider must match the selected Pi model, or be custom.');
+
+export function providerSettings(p, rpc) {
+  const provider = p.model ? modelIdentity(p.model).provider : rpc.state.model?.provider;
+  if (p.modelProvider && p.modelProvider !== 'custom' && p.modelProvider !== provider) throw invalid('modelProvider must match the selected Pi model, or be custom.');
 }
+
 export function modelIdentity(key) {
   if (!key) return undefined;
-  const slash = key.indexOf('/');
-  if (slash < 1) throw invalid('Choose a provider-qualified Pi model from model/list.');
-  try { return { provider: decodeURIComponent(key.slice(0, slash)), modelId: decodeURIComponent(key.slice(slash + 1)) }; }
+  const i = key.indexOf('/');
+  if (i < 1) throw invalid('Choose a provider-qualified Pi model from model/list.');
+  try { return { provider: decodeURIComponent(key.slice(0, i)), modelId: decodeURIComponent(key.slice(i + 1)) }; }
   catch { throw invalid('Choose a provider-qualified Pi model from model/list.'); }
 }
+
 export function inputPrompt(input = [], attachments, owner) {
   if (!Array.isArray(input)) throw invalid('input must be an array.');
-  const text = [];
-  const images = [];
-  for (const original of input) {
-    const part = original?.type === 'localImage' ? { ...attachments.image(original.path, owner), detail: original.detail } : original;
+  const text = [], images = [];
+  for (const orig of input) {
+    const part = orig?.type === 'localImage' ? { ...attachments.image(orig.path, owner), detail: orig.detail } : orig;
     if (part?.type === 'text' && typeof part.text === 'string') text.push(part.text);
     else if (part?.type === 'image') {
       if (part.detail != null && part.detail !== 'auto') throw invalid('Pi does not enforce Codex image detail modes; omit detail or use auto.');
-      const match = typeof part.url === 'string' && /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(part.url);
-      if (!match) throw invalid('Codex Remote images must use PNG, JPEG, GIF, or WebP base64 data URLs.');
-      const bytes = Buffer.from(match[2], 'base64');
-      if (!bytes.length || bytes.toString('base64').replace(/=+$/, '') !== match[2].replace(/=+$/, '') || bytes.length > 20 * 1024 * 1024 || images.length >= 10) throw invalid('Invalid or oversized image input (maximum 10 images, 20 MiB each).');
-      images.push({ type: 'image', mimeType: match[1], data: match[2] });
+      const m = typeof part.url === 'string' && /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(part.url);
+      if (!m) throw invalid('Codex Remote images must use PNG, JPEG, GIF, or WebP base64 data URLs.');
+      const bytes = Buffer.from(m[2], 'base64');
+      if (!bytes.length || bytes.toString('base64').replace(/=+$/, '') !== m[2].replace(/=+$/, '') || bytes.length > 20 * 1024 * 1024 || images.length >= 10) {
+        throw invalid('Invalid or oversized image input (maximum 10 images, 20 MiB each).');
+      }
+      images.push({ type: 'image', mimeType: m[1], data: m[2] });
     } else throw invalid(`Unsupported input type: ${part?.type ?? 'invalid'}`);
   }
   if (!text.length && !images.length) throw invalid('Input cannot be empty.');
   return { message: text.join('\n\n'), ...(images.length ? { images } : {}) };
 }
+
 export function textPhase(block) {
   if (typeof block?.textSignature !== 'string') return null;
-  try {
-    const signature = JSON.parse(block.textSignature);
-    return signature?.v === 1 && typeof signature.id === 'string' && ['commentary', 'final_answer'].includes(signature.phase) ? signature.phase : null;
-  } catch {
-    return null;
-  }
+  try { const s = JSON.parse(block.textSignature); return s?.v === 1 && typeof s.id === 'string' && ['commentary', 'final_answer'].includes(s.phase) ? s.phase : null; }
+  catch { return null; }
 }
-export function completedTextPhase(message, index, lastText) {
-  return textPhase(message.content[index]) ?? (message.stopReason === 'toolUse' || index < lastText ? 'commentary' : 'final_answer');
-}
-/**
- * What a main Agent said to the user through `message_user`, as pi-agents and pi-domo mark it: the text of its successful
- * result's `details.toUser`, which shows as the turn's answer, the rest of its text as commentary.
- */
+
+export const completedTextPhase = (msg, i, last) => textPhase(msg.content[i]) ?? (msg.stopReason === 'toolUse' || i < last ? 'commentary' : 'final_answer');
 export const toUserText = (name, details, isError) => name === 'message_user' && !isError && typeof details?.toUser?.text === 'string' ? details.toUser.text : undefined;
+export const toldSoFar = (told, text) => told === undefined ? text : `${told}\n\n${text}`;
+export const agentItem = (id, text = '', phase = null) => ({ type: 'agentMessage', id, text, phase, delivery: null, memoryCitation: null });
 
-/**
- * Whether a session speaks to the user through `message_user`, as the messages it sees say: as the tools Pi last recorded in
- * its system messages have it, or, in a session where Pi records none, once a `message_user` result said something. A session
- * that does shows only what it said as a turn's answer, and the rest of its text as commentary, also in a turn that said nothing.
- */
-export function messageUserLoadout(messages = []) {
-  let tools;
-  let told = false;
-  const loadout = {
-    see(message) {
-      if (message?.role === 'system' && (message.toolsAdded || message.toolsRemoved)) {
-        tools ??= new Set();
-        for (const tool of message.toolsRemoved ?? []) tools.delete(tool.name);
-        for (const tool of message.toolsAdded ?? []) tools.add(tool.name);
-      } else if (message?.role === 'toolResult' && toUserText(message.toolName, message.details, message.isError) !== undefined) told = true;
-    },
-    get capable() { return tools ? tools.has('message_user') : told; },
+export function messageUserLoadout(messages = [], init) {
+  let tools = init?.tools ? new Set(init.tools) : undefined, told = init?.told ?? false;
+  const see = m => {
+    if (m?.role === 'system' && (m.toolsAdded || m.toolsRemoved)) {
+      tools ??= new Set();
+      for (const t of m.toolsRemoved ?? []) tools.delete(t.name);
+      for (const t of m.toolsAdded ?? []) tools.add(t.name);
+    } else if (m?.role === 'toolResult' && toUserText(m.toolName, m.details, m.isError) !== undefined) told = true;
   };
-  for (const message of messages) loadout.see(message);
-  return loadout;
+  for (const m of messages) see(m);
+  return { see, clone: () => messageUserLoadout([], { tools, told }), get capable() { return tools ? tools.has('message_user') : told; } };
 }
 
-/** What a turn has said to the user so far, its texts a paragraph each, which its latest answer shows whole. */
-export const toldSoFar = (told, text) => told === undefined ? text : `${told}\n\n${text}`;
-
-export const agentItem = (id, text = '', phase = null) => ({ type: 'agentMessage', id, text, phase, delivery: null, memoryCitation: null });
+export function boundedCache(maxEntries, maxBytes) {
+  const entries = new Map();
+  let bytes = 0;
+  const del = k => { const e = entries.get(k); if (e) { bytes -= e.bytes; entries.delete(k); } };
+  return {
+    peek: k => entries.get(k)?.value,
+    get(k, version) {
+      const e = entries.get(k);
+      if (!e) return;
+      del(k);
+      if (version !== undefined && e.version !== version) return;
+      entries.set(k, e); bytes += e.bytes;
+      return e.value;
+    },
+    set(k, version, value, size) {
+      del(k);
+      if (size > maxBytes) return;
+      while (entries.size >= maxEntries || bytes + size > maxBytes) del(entries.keys().next().value);
+      entries.set(k, { version, value, bytes: size }); bytes += size;
+    },
+    clear() { entries.clear(); bytes = 0; },
+  };
+}
