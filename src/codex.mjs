@@ -91,4 +91,10 @@ export function textPhase(block) {
 export function completedTextPhase(message, index, lastText) {
   return textPhase(message.content[index]) ?? (message.stopReason === 'toolUse' || index < lastText ? 'commentary' : 'final_answer');
 }
+/**
+ * What a main Agent said to the user through `message_user`, as pi-agents and pi-domo mark it: the text of its successful
+ * result's `details.toUser`, which shows as the turn's answer, the rest of its text as commentary.
+ */
+export const toUserText = (name, details, isError) => name === 'message_user' && !isError && typeof details?.toUser?.text === 'string' ? details.toUser.text : undefined;
+
 export const agentItem = (id, text = '', phase = null) => ({ type: 'agentMessage', id, text, phase, delivery: null, memoryCitation: null });

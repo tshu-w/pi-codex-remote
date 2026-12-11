@@ -309,3 +309,22 @@ test('a compaction that starts while a notice turn records its entries completes
   const history = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full', sortDirection: 'asc' })).data;
   assert.deepEqual(history.find(value => value.id === turn.id)?.items.map(item => item.id), shown.map(item => item.id));
 });
+
+test("what a main Agent said through message_user is the turn's answer, and the rest of its text commentary", () => {
+  const told = (id, value, isError = false) => [
+    assistant(`a-${id}`, 'toolUse', [text('Telling the user'), { type: 'toolCall', id, name: 'message_user', arguments: { text: value } }]),
+    { type: 'message', id: `r-${id}`, timestamp, message: { role: 'toolResult', toolCallId: id, toolName: 'message_user', content: [text(isError ? 'failed' : 'Message sent.')], details: isError ? undefined : { toUser: { text: value } }, isError } },
+  ];
+  const [turn] = projectTurns(chain([user('u1', 'Do it'), assistant('a1', 'toolUse', [text('Working'), call('c1')]), result('c1'), ...told('m1', 'It is done.'), assistant('a2', 'stop', [text('Record of the work')])]));
+  assert.deepEqual(turn.items.filter(item => item.type !== 'userMessage').map(item => [item.type, item.id, item.text ?? null, item.phase ?? null]), [
+    ['agentMessage', 'a1:0', 'Working', 'commentary'],
+    ['commandExecution', 'c1', null, null],
+    ['agentMessage', 'a-m1:0', 'Telling the user', 'commentary'],
+    ['agentMessage', 'm1', 'It is done.', 'final_answer'],
+    ['agentMessage', 'a2:0', 'Record of the work', 'commentary'],
+  ]);
+  // Without the mark, as before: its last text is the answer, and a failed call shows as a tool's.
+  const [plain] = projectTurns(chain([user('u1', 'Do it'), ...told('m2', 'Nope', true), assistant('a2', 'stop', [text('Answer')])]));
+  assert.deepEqual(plain.items.filter(item => item.type === 'agentMessage').map(item => [item.id, item.phase]), [['a-m2:0', 'commentary'], ['a2:0', 'final_answer']]);
+  assert.ok(plain.items.some(item => item.id === 'm2' && item.type !== 'agentMessage'));
+});

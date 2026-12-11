@@ -3,7 +3,7 @@ import { readFileSync, realpathSync, watch } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { noticeItems, toolItem, updateToolItem } from './items.mjs';
-import { agentItem, completedTextPhase } from './codex.mjs';
+import { agentItem, completedTextPhase, toUserText } from './codex.mjs';
 
 function boundedCache(maxEntries, maxBytes) {
   const entries = new Map();
@@ -303,6 +303,8 @@ export function projectHistory(entries, options = {}) {
   let ended = false;
   let answered = false;
   let notices = false;
+  // Whether the turn said something to the user through message_user, which makes the rest of its text commentary.
+  let told = false;
   for (let index = start; index < branch.length; index++) {
     const entry = branch[index];
     const message = entry.type === 'message' ? entry.message : undefined;
@@ -326,6 +328,7 @@ export function projectHistory(entries, options = {}) {
       if (turn?.items.length) turns.push(turn);
       start = index;
       tools.clear();
+      told = false;
       turn = {
         id: entry.id, items: [], itemsView: 'full', status: 'completed', error: null,
         startedAt: Math.floor(Date.parse(entry.timestamp) / 1000), completedAt: null, durationMs: null,
@@ -337,8 +340,10 @@ export function projectHistory(entries, options = {}) {
       const lastText = (message.content ?? []).findLastIndex(block => block.type === 'text');
       for (const [index, block] of (message.content ?? []).entries()) {
         const id = `${entry.id}:${index}`;
-        if (block.type === 'text') turn.items.push(agentItem(id, block.text, completedTextPhase(message, index, lastText)));
+        if (block.type === 'text') turn.items.push(agentItem(id, block.text, told ? 'commentary' : completedTextPhase(message, index, lastText)));
         else if (block.type === 'thinking') turn.items.push({ type: 'reasoning', id, content: [], summary: [block.thinking] });
+        // Its call shows as what it said, once it succeeds.
+        else if (block.type === 'toolCall' && block.name === 'message_user') inputs.set(block.id, { name: block.name, args: block.arguments });
         else if (block.type === 'toolCall') {
           const item = toolItem(block.id, block.name, block.arguments, { cwd, namespace: block.namespace, senderThreadId });
           tools.set(block.id, item);
@@ -355,6 +360,9 @@ export function projectHistory(entries, options = {}) {
       ended = !['toolUse', 'pending'].includes(message.stopReason);
       answered = ended;
       notices = false;
+    } else if (role === 'toolResult' && toUserText(message.toolName, message.details, message.isError) !== undefined) {
+      turn.items.push(agentItem(message.toolCallId, toUserText(message.toolName, message.details, message.isError), 'final_answer'));
+      told = true;
     } else if (role === 'toolResult') {
       let item = tools.get(message.toolCallId);
       if (!item) {

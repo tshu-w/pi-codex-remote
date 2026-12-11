@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { commandOutputDelta, noticeItems, toolItem, updateToolItem } from '../items.mjs';
-import { seconds, invalid, invalidRequest, applyEffort, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase } from '../codex.mjs';
+import { seconds, invalid, invalidRequest, applyEffort, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, toUserText } from '../codex.mjs';
 import { summaryAnswers, turnView } from '../pages.mjs';
 import { runningAgents, sessionAgents } from '../history.mjs';
 
@@ -564,7 +564,8 @@ export const turnsMethods = {
         }
         if (content.type === 'text') {
           item.text = content.text;
-          item.phase = completedTextPhase(message, index, lastText);
+          // After what the turn said to the user through message_user, the rest of its text is commentary.
+          item.phase = active.told ? 'commentary' : completedTextPhase(message, index, lastText);
         }
         else item.summary[0] = content.thinking;
         this.completeItem(active, item);
@@ -580,10 +581,16 @@ export const turnsMethods = {
     } else if (event.type === 'tool_execution_start') {
       const item = toolItem(event.toolCallId, event.toolName, event.args, { cwd: rpc.cwd, senderThreadId: rpc.id });
       const collab = event.toolName === 'agent' && ['spawn', 'send', 'interrupt', 'abort', 'wait', 'list'].includes(event.args?.action);
-      if (!collab && !['read', 'edit', 'write'].includes(event.toolName) && !event.toolName.startsWith('mcp__')) this.startItem(active, item);
+      if (!collab && !['read', 'edit', 'write', 'message_user'].includes(event.toolName) && !event.toolName.startsWith('mcp__')) this.startItem(active, item);
       active.tools.set(event.toolCallId, item);
       (active.toolInputs ??= new Map()).set(item.id, { name: event.toolName, args: event.args });
       (active.toolStartedAt ??= new Map()).set(item.id, Date.now());
+    } else if (event.type === 'tool_execution_end' && toUserText(event.toolName, event.result?.details, event.isError) !== undefined) {
+      // What a main Agent said to the user, as the turn's answer, in place of its call.
+      this.completeItem(active, this.startItem(active, agentItem(event.toolCallId, toUserText(event.toolName, event.result.details, event.isError), 'final_answer')));
+      active.told = true;
+    } else if (event.type === 'tool_execution_update' && event.toolName === 'message_user') {
+      return;
     } else if (event.type === 'tool_execution_update' || event.type === 'tool_execution_end') {
       const item = active.tools.get(event.toolCallId);
       if (!item) return;
