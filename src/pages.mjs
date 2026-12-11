@@ -51,7 +51,8 @@ export function historyPage(values, params, getId, context, filter = () => true)
 export function summaryAnswers(items) {
   const answers = items.filter(item => item.type === 'agentMessage' && item.phase === 'final_answer');
   if (answers.length) return answers;
-  const lastMessage = items.findLast(item => item.type === 'agentMessage');
+  // As Codex: without a final answer, a message without a phase, as an older model's, and never work in progress.
+  const lastMessage = items.findLast(item => item.type === 'agentMessage' && item.phase == null);
   return lastMessage ? [lastMessage] : [];
 }
 

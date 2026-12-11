@@ -453,3 +453,22 @@ test("pi-agents' messages show by their details: one from another Agent nothing,
   assert.deepEqual(turns.slice(1).map(turn => turn.items.map(item => item.id)), [['a2:0'], ['n2', 'a3:0']]);
   assert.ok(!JSON.stringify(turns).includes('A note for the model'));
 });
+
+test("a turn that answered nothing completes without an answer in its summary, live and read again, as Codex", { timeout: 90000 }, async t => {
+  const f = await setup(t, { messageUser: true });
+  const { client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  const run = async text => {
+    const { turn } = await client.request('turn/start', { threadId: thread.id, input: [{ type: 'text', text }] });
+    const completed = (await client.notification('turn/completed', params => params.turn.id === turn.id)).params.turn;
+    const summary = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'summary' })).data.find(value => value.id === turn.id);
+    const view = items => items.map(item => [item.type, item.text ?? item.content?.[0]?.text ?? null]);
+    return { live: [completed.itemsView, view(completed.items)], read: view(summary.items) };
+  };
+  // Only a record of its work.
+  assert.deepEqual(await run('hello'), { live: ['notLoaded', []], read: [['userMessage', 'hello']] });
+  // Real work, and records of it.
+  assert.deepEqual(await run('bash true'), { live: ['notLoaded', []], read: [['userMessage', 'bash true']] });
+  // What it said through message_user.
+  assert.deepEqual(await run('message_user It is done.'), { live: ['summary', [['agentMessage', 'It is done.']]], read: [['userMessage', 'message_user It is done.'], ['agentMessage', 'It is done.']] });
+});
