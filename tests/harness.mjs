@@ -57,7 +57,7 @@ export function phone(protocol) {
 
 // One isolated Pi home per test file. `start()` creates a fresh Protocol, like a daemon restart.
 // `hosted` is the pi-agents package directory: saved sessions then run in its hosts.
-export async function setup(t, { hosted } = {}) {
+export async function setup(t, { hosted, messageUser } = {}) {
   // Host sockets live under the state directory and must fit macOS's socket path limit.
   const root = await realpath(await mkdtemp(join(hosted ? '/tmp' : tmpdir(), 'codex-remote-e2e-')));
   const dirs = { cwd: join(root, 'workspace'), config: join(root, 'config'), sessions: join(root, 'sessions'),
@@ -96,7 +96,7 @@ export async function setup(t, { hosted } = {}) {
     'PI_OFFLINE=1', 'PI_SKIP_VERSION_CHECK=1', 'PI_TELEMETRY=0',
     // The network gate and its log, which a Pi started with an environment of its own keeps.
     `NODE_OPTIONS=${process.env.NODE_OPTIONS}`, `PI_TEST_NET_LOG=${process.env.PI_TEST_NET_LOG}`];
-  const options = ['--tools', 'read,bash,edit,write,grep,find,ls,mcp__fixture__lookup,program,agent,message_user', '--no-extensions', '-e', remoteExtension, '-e', extension, '--no-skills', '--no-prompt-templates',
+  const options = ['--tools', 'read,bash,edit,write,grep,find,ls,mcp__fixture__lookup,program,agent' + (messageUser ? ',message_user' : ''), '--no-extensions', '-e', remoteExtension, '-e', extension, '--no-skills', '--no-prompt-templates',
     '--no-themes', '--no-context-files', '--session-dir', dirs.sessions];
   const start = ({ releaseDelayMs } = {}) => {
     const sessions = new Sessions({

@@ -331,7 +331,7 @@ test("what a main Agent said through message_user is the turn's answer, and the 
 });
 
 test("live, what message_user said is the turn's answer and the text after it commentary, as in history", { timeout: 60000 }, async t => {
-  const f = await setup(t);
+  const f = await setup(t, { messageUser: true });
   const { client } = f.start();
   const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
   const { turn } = await client.request('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'message_user It is done.' }] });
@@ -342,6 +342,34 @@ test("live, what message_user said is the turn's answer and the text after it co
   ]);
   const history = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full' })).data.find(value => value.id === turn.id);
   assert.deepEqual(history.items.filter(item => item.type !== 'userMessage').map(item => [item.id, item.phase]), live.map(item => [item.id, item.phase]));
+  // A turn of a session that has message_user, which said nothing through it, has no answer.
+  const { turn: quiet } = await client.request('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'hello' }] });
+  await client.notification('turn/completed', params => params.turn.id === quiet.id);
+  const said = client.records.filter(record => record.method === 'item/completed' && record.params.turnId === quiet.id && record.params.item.type === 'agentMessage').map(record => record.params.item.phase);
+  assert.deepEqual(said, ['commentary']);
+  const quietHistory = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full' })).data.find(value => value.id === quiet.id);
+  assert.deepEqual(quietHistory.items.filter(item => item.type === 'agentMessage').map(item => item.phase), said);
+});
+
+test("a session that has message_user answers only with what it said, a turn's texts together, and one that does not with its last text", () => {
+  const system = (id, added, removed = []) => ({ type: 'message', id, timestamp, message: { role: 'system', content: '', toolsAdded: added.map(name => ({ name })), toolsRemoved: removed.map(name => ({ name })), timestamp: 0 } });
+  const told = (id, value) => [
+    assistant(`a-${id}`, 'toolUse', [{ type: 'toolCall', id, name: 'message_user', arguments: { text: value } }]),
+    { type: 'message', id: `r-${id}`, timestamp, message: { role: 'toolResult', toolCallId: id, toolName: 'message_user', content: [text('Message sent.')], details: { toUser: { text: value } }, isError: false } },
+  ];
+  const answers = turn => turn.items.filter(item => item.type === 'agentMessage').map(item => [item.text, item.phase]);
+  const turns = projectTurns(chain([
+    system('s1', ['read', 'message_user']),
+    user('u1', 'Report'), ...told('m1', 'Long report'), user('u2', 'and test'), ...told('m2', 'Test message'), assistant('a1', 'stop', [text('Closing')]),
+    user('u3', 'Quiet'), assistant('a2', 'stop', [text('Nothing to say')]),
+    system('s2', [], ['message_user']),
+    user('u4', 'Plain'), assistant('a3', 'stop', [text('Answer')]),
+  ]));
+  assert.deepEqual(turns.map(answers), [
+    [['Long report', 'final_answer'], ['Long report\n\nTest message', 'final_answer'], ['Closing', 'commentary']],
+    [['Nothing to say', 'commentary']],
+    [['Answer', 'final_answer']],
+  ]);
 });
 
 test('input steered while Pi settles runs once, right after it settles', { timeout: 60000 }, async t => {

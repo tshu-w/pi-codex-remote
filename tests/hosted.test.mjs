@@ -909,11 +909,18 @@ test('after message_user, a terminal turn\'s closing text is commentary live, al
       rpc.emit({ type: 'tool_execution_end', toolCallId: 'm1', toolName: 'message_user', result: { content: told.content, details: told.details }, isError: false });
       rpc.message('r1', told);
     }
+    // A second message in the turn shows with the first, as its answer.
+    const more = { ...told, toolCallId: 'm2', details: { toUser: { text: 'More.' } } };
+    rpc.message('a1b', { ...call, content: [{ type: 'toolCall', id: 'm2', name: 'message_user', arguments: { text: 'More.' } }] });
+    rpc.emit({ type: 'tool_execution_start', toolCallId: 'm2', toolName: 'message_user', args: { text: 'More.' } });
+    rpc.emit({ type: 'tool_execution_end', toolCallId: 'm2', toolName: 'message_user', result: { content: more.content, details: more.details }, isError: false });
+    rpc.message('r2', more);
     rpc.emit({ type: 'message_start', message: { role: 'assistant', content: [] } });
     rpc.message('a2', { role: 'assistant', content: [{ type: 'text', text: 'Closing note' }], stopReason: 'stop', timestamp: Date.now() });
     rpc.emit({ type: 'agent_settled' });
     await client.notification('turn/completed');
     const live = client.records.filter(record => record.method === 'item/completed' && record.params.item.type === 'agentMessage').map(record => [record.params.item.text, record.params.item.phase]);
-    assert.deepEqual(live, joined ? [['Closing note', 'commentary']] : [['It is done.', 'final_answer'], ['Closing note', 'commentary']], `joined: ${joined}`);
+    const both = ['It is done.\n\nMore.', 'final_answer'];
+    assert.deepEqual(live, joined ? [both, ['Closing note', 'commentary']] : [['It is done.', 'final_answer'], both, ['Closing note', 'commentary']], `joined: ${joined}`);
   }
 });

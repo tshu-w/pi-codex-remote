@@ -97,4 +97,29 @@ export function completedTextPhase(message, index, lastText) {
  */
 export const toUserText = (name, details, isError) => name === 'message_user' && !isError && typeof details?.toUser?.text === 'string' ? details.toUser.text : undefined;
 
+/**
+ * Whether a session speaks to the user through `message_user`, as the messages it sees say: as the tools Pi last recorded in
+ * its system messages have it, or, in a session where Pi records none, once a `message_user` result said something. A session
+ * that does shows only what it said as a turn's answer, and the rest of its text as commentary, also in a turn that said nothing.
+ */
+export function messageUserLoadout(messages = []) {
+  let tools;
+  let told = false;
+  const loadout = {
+    see(message) {
+      if (message?.role === 'system' && (message.toolsAdded || message.toolsRemoved)) {
+        tools ??= new Set();
+        for (const tool of message.toolsRemoved ?? []) tools.delete(tool.name);
+        for (const tool of message.toolsAdded ?? []) tools.add(tool.name);
+      } else if (message?.role === 'toolResult' && toUserText(message.toolName, message.details, message.isError) !== undefined) told = true;
+    },
+    get capable() { return tools ? tools.has('message_user') : told; },
+  };
+  for (const message of messages) loadout.see(message);
+  return loadout;
+}
+
+/** What a turn has said to the user so far, its texts a paragraph each, which its latest answer shows whole. */
+export const toldSoFar = (told, text) => told === undefined ? text : `${told}\n\n${text}`;
+
 export const agentItem = (id, text = '', phase = null) => ({ type: 'agentMessage', id, text, phase, delivery: null, memoryCitation: null });

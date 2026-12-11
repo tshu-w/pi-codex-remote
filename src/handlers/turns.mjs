@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { commandOutputDelta, noticeItems, toolItem, updateToolItem } from '../items.mjs';
-import { seconds, invalid, invalidRequest, applyEffort, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, toUserText } from '../codex.mjs';
+import { seconds, invalid, invalidRequest, applyEffort, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, messageUserLoadout, toldSoFar, toUserText } from '../codex.mjs';
 import { summaryAnswers, turnView } from '../pages.mjs';
-import { runningAgents, sessionAgents } from '../history.mjs';
+import { activeBranch, runningAgents, sessionAgents } from '../history.mjs';
 
 export const turnsHandlers = {
   async 'turn/start'(params, emit) { return { turn: await this.startTurn(params, emit) }; },
@@ -170,6 +170,11 @@ export const turnsMethods = {
 
   // Pi's entries only grow while its session stays the same, so each read asks for those after the last one known.
   // Reads of one Pi are serialized, so each extends the entries the previous one returned.
+  // A text's phase while it streams: commentary in a session that answers through message_user.
+  textPhase(rpc, block) {
+    return rpc.loadout?.capable ? 'commentary' : textPhase(block);
+  },
+
   rpcEntries(rpc) {
     const read = (this.entryReads.get(rpc) ?? Promise.resolve()).catch(() => {}).then(async () => {
       const known = rpc.knownEntries;
@@ -182,11 +187,13 @@ export const turnsMethods = {
       if (!tail) {
         const result = await rpc.request('get_entries');
         rpc.knownEntries = result.entries;
+        rpc.loadout = messageUserLoadout(activeBranch(result.entries, result.leafId).map(entry => entry.type === 'message' ? entry.message : undefined));
         return result;
       }
       const result = { entries: tail.entries.length ? known.concat(tail.entries) : known, leafId: tail.leafId };
       rpc.messageEndsAt.set(result, rpc.messageEndsAt.get(tail));
       rpc.knownEntries = result.entries;
+      rpc.loadout = messageUserLoadout(activeBranch(result.entries, result.leafId).map(entry => entry.type === 'message' ? entry.message : undefined));
       return result;
     });
     this.entryReads.set(rpc, read);
@@ -324,8 +331,8 @@ export const turnsMethods = {
         active.completed.add(user.itemId);
       }
       if (entry.message?.role === 'assistant') active.messages.push(new Map());
-      // What the turn already said to the user makes the rest of its text commentary.
-      if (entry.message?.role === 'toolResult' && toUserText(entry.message.toolName, entry.message.details, entry.message.isError) !== undefined) active.told = true;
+      // What the turn already said to the user, which its next answer shows too.
+      if (entry.message?.role === 'toolResult' && toUserText(entry.message.toolName, entry.message.details, entry.message.isError) !== undefined) active.told = toldSoFar(active.told, toUserText(entry.message.toolName, entry.message.details, entry.message.isError));
       if (entry.type === 'custom_message' && entry.display) (active.notices ??= []).push({ id: mapping?.itemId ?? entry.id });
     }
     active.observedUsers = active.users.length;
@@ -441,6 +448,8 @@ export const turnsMethods = {
       if (active) this.notify(rpc.id, 'warning', { threadId: rpc.id, message: `Pi dialog cancelled: ${event.title ?? event.method}. Codex Remote dialog approvals are not supported.` });
       return;
     }
+    // The tools a run records as it starts.
+    if (event.type === 'message_end' && event.message.role === 'system') (rpc.loadout ??= messageUserLoadout()).see(event.message);
     if (event.type === 'process_exit') {
       this.loaded.delete(rpc.id);
       this.setRunningAgents(rpc.id, new Set());
@@ -544,10 +553,10 @@ export const turnsMethods = {
       let item = active.blocks.get(update.contentIndex);
       if (!item) {
         const id = `${active.turn.id}:assistant:${Math.max(0, active.messageIndex)}:${update.contentIndex}`;
-        item = this.startItem(active, thinking ? { type: 'reasoning', id, content: [], summary: [''] } : agentItem(id, '', textPhase(update.partial?.content?.[update.contentIndex])));
+        item = this.startItem(active, thinking ? { type: 'reasoning', id, content: [], summary: [''] } : agentItem(id, '', this.textPhase(rpc, update.partial?.content?.[update.contentIndex])));
         active.blocks.set(update.contentIndex, item);
       }
-      if (!thinking) item.phase = textPhase(update.partial?.content?.[update.contentIndex]);
+      if (!thinking) item.phase = this.textPhase(rpc, update.partial?.content?.[update.contentIndex]);
       if (update.type.endsWith('_delta')) {
         if (thinking) item.summary[0] += update.delta;
         else item.text += update.delta;
@@ -564,13 +573,13 @@ export const turnsMethods = {
         let item = active.blocks.get(index);
         if (!item) {
           const id = `${active.turn.id}:assistant:${Math.max(0, active.messageIndex)}:${index}`;
-          item = this.startItem(active, content.type === 'text' ? agentItem(id, '', textPhase(content)) : { type: 'reasoning', id, content: [], summary: [''] });
+          item = this.startItem(active, content.type === 'text' ? agentItem(id, '', this.textPhase(rpc, content)) : { type: 'reasoning', id, content: [], summary: [''] });
           active.blocks.set(index, item);
         }
         if (content.type === 'text') {
           item.text = content.text;
           // After what the turn said to the user through message_user, the rest of its text is commentary.
-          item.phase = active.told ? 'commentary' : completedTextPhase(message, index, lastText);
+          item.phase = rpc.loadout?.capable ? 'commentary' : completedTextPhase(message, index, lastText);
         }
         else item.summary[0] = content.thinking;
         this.completeItem(active, item);
@@ -592,8 +601,9 @@ export const turnsMethods = {
       (active.toolStartedAt ??= new Map()).set(item.id, Date.now());
     } else if (event.type === 'tool_execution_end' && toUserText(event.toolName, event.result?.details, event.isError) !== undefined) {
       // What a main Agent said to the user, as the turn's answer, in place of its call.
-      this.completeItem(active, this.startItem(active, agentItem(event.toolCallId, toUserText(event.toolName, event.result.details, event.isError), 'final_answer')));
-      active.told = true;
+      active.told = toldSoFar(active.told, toUserText(event.toolName, event.result.details, event.isError));
+      this.completeItem(active, this.startItem(active, agentItem(event.toolCallId, active.told, 'final_answer')));
+      (rpc.loadout ??= messageUserLoadout()).see({ role: 'toolResult', toolName: event.toolName, details: event.result.details, isError: event.isError });
     } else if (event.type === 'tool_execution_update' && event.toolName === 'message_user') {
       return;
     } else if (event.type === 'tool_execution_update' || event.type === 'tool_execution_end') {

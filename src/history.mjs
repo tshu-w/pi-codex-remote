@@ -3,7 +3,7 @@ import { readFileSync, realpathSync, watch } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { noticeItems, toolItem, updateToolItem } from './items.mjs';
-import { agentItem, completedTextPhase, toUserText } from './codex.mjs';
+import { agentItem, completedTextPhase, messageUserLoadout, toldSoFar, toUserText } from './codex.mjs';
 
 function boundedCache(maxEntries, maxBytes) {
   const entries = new Map();
@@ -139,7 +139,7 @@ async function loadHistory(sessionFile, metadata) {
   return { history, cacheable };
 }
 
-function activeBranch(entries, leafId = entries.at(-1)?.id) {
+export function activeBranch(entries, leafId = entries.at(-1)?.id) {
   const byId = new Map(entries.map(entry => [entry.id, entry]));
   const branch = [];
   const seen = new Set();
@@ -303,13 +303,17 @@ export function projectHistory(entries, options = {}) {
   let ended = false;
   let answered = false;
   let notices = false;
-  // Whether the turn said something to the user through message_user, which makes the rest of its text commentary.
-  let told = false;
+  const loadout = messageUserLoadout(branch.slice(0, start).map(entry => entry.type === 'message' ? entry.message : undefined));
+  // What the turn said to the user through message_user so far.
+  let told;
   for (let index = start; index < branch.length; index++) {
     const entry = branch[index];
     const message = entry.type === 'message' ? entry.message : undefined;
     const role = message?.role;
-    if (role === 'system') continue;
+    if (role === 'system') {
+      loadout.see(message);
+      continue;
+    }
     const visibleCustom = entry.type === 'custom_message' && entry.display;
     const notice = visibleCustom || (role === 'custom' && message.display !== false);
     if (!message && !visibleCustom && entry.type !== 'compaction' && entry.type !== 'branch_summary') continue;
@@ -328,7 +332,7 @@ export function projectHistory(entries, options = {}) {
       if (turn?.items.length) turns.push(turn);
       start = index;
       tools.clear();
-      told = false;
+      told = undefined;
       turn = {
         id: entry.id, items: [], itemsView: 'full', status: 'completed', error: null,
         startedAt: Math.floor(Date.parse(entry.timestamp) / 1000), completedAt: null, durationMs: null,
@@ -340,7 +344,7 @@ export function projectHistory(entries, options = {}) {
       const lastText = (message.content ?? []).findLastIndex(block => block.type === 'text');
       for (const [index, block] of (message.content ?? []).entries()) {
         const id = `${entry.id}:${index}`;
-        if (block.type === 'text') turn.items.push(agentItem(id, block.text, told ? 'commentary' : completedTextPhase(message, index, lastText)));
+        if (block.type === 'text') turn.items.push(agentItem(id, block.text, loadout.capable ? 'commentary' : completedTextPhase(message, index, lastText)));
         else if (block.type === 'thinking') turn.items.push({ type: 'reasoning', id, content: [], summary: [block.thinking] });
         // Its call shows as what it said, once it succeeds.
         else if (block.type === 'toolCall' && block.name === 'message_user') inputs.set(block.id, { name: block.name, args: block.arguments });
@@ -361,8 +365,9 @@ export function projectHistory(entries, options = {}) {
       answered = ended;
       notices = false;
     } else if (role === 'toolResult' && toUserText(message.toolName, message.details, message.isError) !== undefined) {
-      turn.items.push(agentItem(message.toolCallId, toUserText(message.toolName, message.details, message.isError), 'final_answer'));
-      told = true;
+      told = toldSoFar(told, toUserText(message.toolName, message.details, message.isError));
+      turn.items.push(agentItem(message.toolCallId, told, 'final_answer'));
+      loadout.see(message);
     } else if (role === 'toolResult') {
       let item = tools.get(message.toolCallId);
       if (!item) {
