@@ -37,6 +37,7 @@ class HostedRpc {
     // Pi answers after the events already in flight, as through pi-agents' relay.
     await tick();
     if (type === 'get_state') return structuredClone(this.state);
+    if (type === 'get_commands') return { commands: this.commands ?? [] };
     if (type === 'get_entries') {
       // As Pi: the entries after `since`, and the leaf, which navigating the tree moves.
       const index = params.since === undefined ? -1 : this.entries.findIndex(entry => entry.id === params.since);
@@ -958,7 +959,32 @@ test('message_user answers follow the order Pi records results, a joined turn ke
     const { rpc, client, id } = await setup(t);
     const { turn } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'go' }] });
     rpc.state.isStreaming = false;
-    await client.raw('turn/steer', { threadId: id, expectedTurnId: turn.id, input: [{ type: 'text', text: '/compact' }] });
-    assert.ok(rpc.requests.includes('steer') && rpc.requests.filter(type => type === 'prompt').length === 1, rpc.requests.join(','));
+    rpc.commands = [{ name: 'note', source: 'extension' }];
+    await client.raw('turn/steer', { threadId: id, expectedTurnId: turn.id, input: [{ type: 'text', text: '/note this' }] });
+    assert.deepEqual(rpc.requests.filter(type => ['steer', 'prompt'].includes(type)), ['prompt', 'steer']);
+    // Text that only starts with a slash, as a path, runs as any other.
+    await client.raw('turn/steer', { threadId: id, expectedTurnId: turn.id, input: [{ type: 'text', text: '/tmp/report' }] });
+    assert.deepEqual(rpc.requests.filter(type => ['steer', 'prompt'].includes(type)), ['prompt', 'steer', 'prompt']);
   }
+});
+
+test('joining a host mid-turn after a Codex steer keeps what the turn said before the steer', async t => {
+  const result = (cid, text) => ({ role: 'toolResult', toolCallId: cid, toolName: 'message_user', content: [{ type: 'text', text: 'Message sent.' }], details: { toUser: { text } }, isError: false, timestamp: Date.now() });
+  const call = cid => ({ role: 'assistant', content: [{ type: 'toolCall', id: cid, name: 'message_user', arguments: {} }], stopReason: 'toolUse', timestamp: Date.now() });
+  const entries = { u1: { turnId: 't1', clientId: 'c-start', itemId: 'u1' }, u2: { turnId: 't1', clientId: 'c-late', itemId: 'u2', steer: true } };
+  const { rpc, client } = await setup(t, { meta: { archives: {}, entries, parents: {} }, running: rpc => {
+    rpc.message('u1', { role: 'user', content: 'Report', timestamp: Date.now() });
+    rpc.message('a1', call('m1'));
+    rpc.message('r1', result('m1', 'First.'));
+    rpc.message('a2', { role: 'assistant', content: [{ type: 'text', text: 'Closing' }], stopReason: 'stop', timestamp: Date.now() });
+    rpc.message('u2', { role: 'user', content: 'And?', timestamp: Date.now() });
+    rpc.message('a3', call('m2'));
+    rpc.message('r2', result('m2', 'Second.'));
+  } });
+  rpc.message('a4', call('m3'));
+  rpc.message('r3', result('m3', 'Third.'));
+  rpc.emit({ type: 'agent_settled' });
+  await client.notification('turn/completed');
+  const live = client.records.filter(record => record.method === 'item/completed' && record.params.item.type === 'agentMessage').map(record => record.params.item.text);
+  assert.deepEqual(live, ['First.\n\nSecond.\n\nThird.']);
 });

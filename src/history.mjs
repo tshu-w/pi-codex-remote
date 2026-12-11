@@ -304,8 +304,9 @@ export function projectHistory(entries, options = {}) {
   let answered = false;
   let notices = false;
   const loadout = messageUserLoadout(branch.slice(0, start).map(entry => entry.type === 'message' ? entry.message : undefined));
-  // What the turn said to the user through message_user so far.
-  let told;
+  // What the turn said to the user through message_user so far, and as its last turn started, where a later read resumes.
+  let told = resume ? previous.told : undefined;
+  let startTold = told;
   for (let index = start; index < branch.length; index++) {
     const entry = branch[index];
     const message = entry.type === 'message' ? entry.message : undefined;
@@ -334,6 +335,7 @@ export function projectHistory(entries, options = {}) {
       tools.clear();
       // A Codex steer's turn continues the one it steered.
       if (!(role === 'user' && entryMappings[entry.id]?.steer)) told = undefined;
+      startTold = told;
       turn = {
         id: entry.id, items: [], itemsView: 'full', status: 'completed', error: null,
         startedAt: Math.floor(Date.parse(entry.timestamp) / 1000), completedAt: null, durationMs: null,
@@ -392,5 +394,5 @@ export function projectHistory(entries, options = {}) {
   }
   const frozen = turns.length;
   if (turn?.items.length) turns.push(turn);
-  return { turns, branch, start, frozen, inputs, answers, agents: agents.length };
+  return { turns, branch, start, frozen, inputs, answers, agents: agents.length, told: startTold };
 }

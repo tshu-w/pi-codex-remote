@@ -32,7 +32,9 @@ export const turnsHandlers = {
         // starts the run it waits for once Pi settles.
         await active.rpc.refresh();
         // An extension command, which a steer refuses, stays a steer.
-        const response = active.rpc.state.isStreaming || prompt.message.startsWith('/') ? await active.rpc.request('steer', prompt) : await active.rpc.request('prompt', { ...prompt, streamingBehavior: 'steer' });
+        const command = /^\/(\S+)/.exec(prompt.message)?.[1];
+        const extension = command !== undefined && (await active.rpc.request('get_commands')).commands.some(each => each.source === 'extension' && each.name === command);
+        const response = active.rpc.state.isStreaming || extension ? await active.rpc.request('steer', prompt) : await active.rpc.request('prompt', { ...prompt, streamingBehavior: 'steer' });
         if (response?.disposition === 'handled' && active.imageRejection) {
           const message = active.imageRejection;
           active.imageRejection = undefined;
@@ -323,7 +325,8 @@ export const turnsMethods = {
     const { entries, leafId } = await this.rpcEntries(rpc);
     this.rememberAgents(rpc, entries);
     if (!rpc.state.isStreaming || this.active.has(rpc.id)) return;
-    const native = this.history.projectTurns(entries, { leafId }).at(-1);
+    const projected = this.history.projectTurns(entries, { leafId, entryMappings: this.meta.entries });
+    const native = projected.at(-1);
     const first = native ? entries.findIndex(entry => entry.id === native.id) : entries.length;
     const active = this.startOperationTurn(rpc, undefined, native ? this.meta.entries[native.id]?.turnId ?? native.id : undefined);
     Object.assign(active, { external: true, priorEntries: new Set(entries.slice(0, first).map(entry => entry.id)) });
@@ -339,7 +342,10 @@ export const turnsMethods = {
     }
     // What the turn already said to the user, its answers in its branch, which the next shows too.
     const said = new Set(entries.flatMap(entry => entry.message?.role === 'toolResult' && toUserText(entry.message.toolName, entry.message.details, entry.message.isError) !== undefined ? [entry.message.toolCallId] : []));
-    for (const item of native?.items.filter(item => item.type === 'agentMessage' && said.has(item.id)) ?? []) {
+    // Of each part of the turn, as a Codex steer after its answer splits it in history.
+    const turnOf = turn => this.meta.entries[turn.id]?.turnId ?? turn.id;
+    const parts = native ? projected.filter(turn => turnOf(turn) === turnOf(native)) : [];
+    for (const item of parts.flatMap(turn => turn.items).filter(item => item.type === 'agentMessage' && said.has(item.id))) {
       active.turn.items.push(item);
       active.completed.add(item.id);
       active.told = item.text;
@@ -616,6 +622,7 @@ export const turnsMethods = {
       active.told = toldSoFar(active.told, toUserText(event.message.toolName, event.message.details, event.message.isError));
       this.completeItem(active, this.startItem(active, agentItem(event.message.toolCallId, active.told, 'final_answer')));
       (rpc.loadout ??= messageUserLoadout()).see(event.message);
+      rpc.loadoutEvents = (rpc.loadoutEvents ?? 0) + 1;
     } else if ((event.type === 'tool_execution_end' && toUserText(event.toolName, event.result?.details, event.isError) !== undefined) || (event.type === 'tool_execution_update' && event.toolName === 'message_user')) {
       return;
     } else if (event.type === 'tool_execution_update' || event.type === 'tool_execution_end') {

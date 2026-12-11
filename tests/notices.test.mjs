@@ -3,7 +3,7 @@ import "./isolated.mjs";
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { projectTurns, runningAgents } from '../src/history.mjs';
+import { projectHistory, projectTurns, runningAgents } from '../src/history.mjs';
 import { model, setup, waitFor } from './harness.mjs';
 
 const timestamp = new Date(0).toISOString();
@@ -395,4 +395,16 @@ test("a Codex steer after a closing answer keeps what the turn said through mess
   const turns = projectTurns(chain([user('u1', 'Report'), ...told('m1', 'First'), assistant('a1', 'stop', [text('Closing')]), user('u2', 'And?'), ...told('m2', 'Second'), assistant('a2', 'stop', [text('Done')])]),
     { entryMappings: { u2: { turnId: 'u1', steer: true } } });
   assert.equal(turns.flatMap(turn => turn.items).find(item => item.id === 'm2').text, 'First\n\nSecond');
+});
+
+test("a history read again after a Codex steer keeps what the turn said before it", () => {
+  const told = (id, value) => [
+    assistant(`a-${id}`, 'toolUse', [{ type: 'toolCall', id, name: 'message_user', arguments: { text: value } }]),
+    { type: 'message', id: `r-${id}`, timestamp, message: { role: 'toolResult', toolCallId: id, toolName: 'message_user', content: [text('Message sent.')], details: { toUser: { text: value } }, isError: false } },
+  ];
+  const options = { entryMappings: { u2: { turnId: 'u1', steer: true } } };
+  const before = chain([user('u1', 'Report'), ...told('m1', 'First'), assistant('a1', 'stop', [text('Closing')]), user('u2', 'And?')]);
+  const all = chain([...before, ...told('m2', 'Second')]);
+  const previous = projectHistory(before, options);
+  assert.equal(projectHistory(all, { ...options, previous }).turns.flatMap(turn => turn.items).find(item => item.id === 'm2').text, 'First\n\nSecond');
 });
