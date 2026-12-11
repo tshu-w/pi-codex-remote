@@ -21,6 +21,10 @@ export default function (pi) {
     customType: 'pi-agents', display: true, content: `<agent-result name="${name}" id="0${name}" status="completed">\ndone\n</agent-result>`,
     details: { delivery: 'steer', results: [{ name, id: `0${name}`, status: 'completed', body: 'done' }] },
   }) });
+  // Like an extension that finishes work as Pi settles, a reply to "settle-slow" keeps Pi settling for 1.5 seconds.
+  let slowSettle = false;
+  pi.on('agent_settled', async () => { if (slowSettle) { slowSettle = false; await new Promise(resolve => setTimeout(resolve, 1500)); } });
+  pi.on('input', event => { if (event.text === 'settle-slow') slowSettle = true; });
   // Children outlive this Pi process, which Remote releases after each turn.
   const childrenFile = process.env.FIXTURE_CALLS + '.children.json';
   const children = new Map(existsSync(childrenFile) ? JSON.parse(readFileSync(childrenFile, 'utf8')) : []);
@@ -41,6 +45,11 @@ export default function (pi) {
       await ctx.executeTool('mcp__fixture__lookup', {});
       return { content: [{ type: 'text', text: 'nested done' }] };
     },
+  });
+  // As pi-agents' main Agent speaks to the user.
+  pi.registerTool({ name: 'message_user', label: 'Message user', description: 'Fixture message_user',
+    parameters: { type: 'object', properties: { text: { type: 'string' } } },
+    async execute(_id, args) { return { content: [{ type: 'text', text: 'Message sent.' }], details: { toUser: { text: args.text } } }; },
   });
   // pi-agents registers the real tool when its hosts are tested.
   if (!process.env.FIXTURE_HOSTED) pi.registerTool({ name: 'agent', label: 'Fixture agent', description: 'Offline pi-agents contract fixture',
@@ -115,13 +124,14 @@ export default function (pi) {
           const result = context.messages.slice(last + 1).find(value => value.role === 'toolResult');
           const [tool, ...rest] = prompt.split(' ');
           push({ type: 'start', partial: message });
-          if (['read', 'write', 'edit', 'bash', 'grep', 'find', 'ls', 'mcp__fixture__lookup', 'program', 'agent'].includes(tool) && !result) {
+          if (['read', 'write', 'edit', 'bash', 'grep', 'find', 'ls', 'mcp__fixture__lookup', 'program', 'agent', 'message_user'].includes(tool) && !result) {
             const args = tool === 'agent' ? JSON.parse(rest.join(' ')) : tool === 'bash' ? { command: rest.join(' ') }
               : tool === 'write' ? { path: rest[0], content: rest.slice(1).join(' ') || 'written' }
               : tool === 'edit' ? { path: rest[0], edits: [{ oldText: 'written', newText: 'edited' }] }
               : tool === 'grep' ? { pattern: rest[0], path: '.' }
               : tool === 'find' ? { pattern: rest[0], path: '.' }
               : tool === 'program' ? { action: 'run', code: rest.join(' ') }
+              : tool === 'message_user' ? { text: rest.join(' ') }
               : ['read', 'ls'].includes(tool) ? { path: rest[0] || '.' } : {};
             const call = { type: 'toolCall', id: 'fixture-' + Date.now(), name: tool, arguments: args };
             message.content.push({ type: 'text', text: 'Working on it.', ...(unsigned ? {} : { textSignature: JSON.stringify({ v: 1, id: 'fixture-comment', phase: 'commentary' }) }) });

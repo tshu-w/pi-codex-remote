@@ -890,3 +890,30 @@ test('a steer still waiting for the inputs of a turn that input after the answer
   rpc.emit({ type: 'agent_settled' });
   await client.notification('turn/completed', params => params.turn.id !== turn.id);
 });
+
+test('after message_user, a terminal turn\'s closing text is commentary live, also when Remote joined after the call', async t => {
+  const told = { role: 'toolResult', toolCallId: 'm1', toolName: 'message_user', content: [{ type: 'text', text: 'Message sent.' }], details: { toUser: { text: 'It is done.' } }, isError: false, timestamp: Date.now() };
+  const call = { role: 'assistant', content: [{ type: 'toolCall', id: 'm1', name: 'message_user', arguments: { text: 'It is done.' } }], stopReason: 'toolUse', timestamp: Date.now() };
+  for (const joined of [false, true]) {
+    const { rpc, client } = await setup(t, joined ? { running: rpc => {
+      rpc.message('u1', { role: 'user', content: 'from terminal', timestamp: Date.now() });
+      rpc.message('a1', call);
+      rpc.message('r1', told);
+    } } : {});
+    if (!joined) {
+      rpc.emit({ type: 'agent_start' });
+      rpc.message('u1', { role: 'user', content: 'from terminal', timestamp: Date.now() });
+      await client.notification('turn/started');
+      rpc.message('a1', call);
+      rpc.emit({ type: 'tool_execution_start', toolCallId: 'm1', toolName: 'message_user', args: { text: 'It is done.' } });
+      rpc.emit({ type: 'tool_execution_end', toolCallId: 'm1', toolName: 'message_user', result: { content: told.content, details: told.details }, isError: false });
+      rpc.message('r1', told);
+    }
+    rpc.emit({ type: 'message_start', message: { role: 'assistant', content: [] } });
+    rpc.message('a2', { role: 'assistant', content: [{ type: 'text', text: 'Closing note' }], stopReason: 'stop', timestamp: Date.now() });
+    rpc.emit({ type: 'agent_settled' });
+    await client.notification('turn/completed');
+    const live = client.records.filter(record => record.method === 'item/completed' && record.params.item.type === 'agentMessage').map(record => [record.params.item.text, record.params.item.phase]);
+    assert.deepEqual(live, joined ? [['Closing note', 'commentary']] : [['It is done.', 'final_answer'], ['Closing note', 'commentary']], `joined: ${joined}`);
+  }
+});

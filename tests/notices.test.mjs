@@ -2,6 +2,7 @@ import "./isolated.mjs";
 // Steered input and notices from extensions such as pi-exec and pi-agents, in history and live.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { projectTurns, runningAgents } from '../src/history.mjs';
 import { model, setup, waitFor } from './harness.mjs';
 
@@ -327,4 +328,33 @@ test("what a main Agent said through message_user is the turn's answer, and the 
   const [plain] = projectTurns(chain([user('u1', 'Do it'), ...told('m2', 'Nope', true), assistant('a2', 'stop', [text('Answer')])]));
   assert.deepEqual(plain.items.filter(item => item.type === 'agentMessage').map(item => [item.id, item.phase]), [['a-m2:0', 'commentary'], ['a2:0', 'final_answer']]);
   assert.ok(plain.items.some(item => item.id === 'm2' && item.type !== 'agentMessage'));
+});
+
+test("live, what message_user said is the turn's answer and the text after it commentary, as in history", { timeout: 60000 }, async t => {
+  const f = await setup(t);
+  const { client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  const { turn } = await client.request('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'message_user It is done.' }] });
+  await client.notification('turn/completed', params => params.turn.id === turn.id);
+  const live = client.records.filter(record => record.method === 'item/completed' && record.params.turnId === turn.id && record.params.item.type !== 'userMessage').map(record => record.params.item);
+  assert.deepEqual(live.map(item => [item.type, item.text, item.phase]), [
+    ['agentMessage', 'Working on it.', 'commentary'], ['agentMessage', 'It is done.', 'final_answer'], ['agentMessage', 'done:message_user', 'commentary'],
+  ]);
+  const history = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full' })).data.find(value => value.id === turn.id);
+  assert.deepEqual(history.items.filter(item => item.type !== 'userMessage').map(item => [item.id, item.phase]), live.map(item => [item.id, item.phase]));
+});
+
+test('input steered while Pi settles runs once, right after it settles', { timeout: 60000 }, async t => {
+  const f = await setup(t);
+  const { client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  const { turn } = await client.request('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'settle-slow' }] });
+  await client.notification('item/completed', params => params.turnId === turn.id && params.item.text === 'echo:settle-slow');
+  await delay(300);
+  await client.request('turn/steer', { threadId: thread.id, expectedTurnId: turn.id, input: [{ type: 'text', text: 'next' }] });
+  await client.notification('item/completed', params => params.item.type === 'agentMessage' && /\|next$/.test(params.item.text));
+  assert.deepEqual((await f.calls()).map(call => call.prompt), ['settle-slow', 'next']);
+  await client.notification('turn/completed', params => params.turn.id === turn.id);
+  const turns = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full' })).data;
+  assert.deepEqual(turns.map(value => [value.status, value.items.filter(item => item.type === 'userMessage').map(item => item.content[0].text)]), [['completed', ['settle-slow', 'next']]]);
 });

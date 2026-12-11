@@ -28,7 +28,10 @@ export const turnsHandlers = {
       if (active.interrupted || active.finished || active.split) throw invalidRequest('no active turn to steer');
       active.users.push(user);
       try {
-        const response = await active.rpc.request('steer', prompt);
+        // A Pi that is settling, as its extensions finish, would keep a steer queued until another run; a prompt
+        // starts the run it waits for once Pi settles.
+        await active.rpc.refresh();
+        const response = active.rpc.state.isStreaming ? await active.rpc.request('steer', prompt) : await active.rpc.request('prompt', { ...prompt, streamingBehavior: 'steer' });
         if (response?.disposition === 'handled' && active.imageRejection) {
           const message = active.imageRejection;
           active.imageRejection = undefined;
@@ -321,6 +324,8 @@ export const turnsMethods = {
         active.completed.add(user.itemId);
       }
       if (entry.message?.role === 'assistant') active.messages.push(new Map());
+      // What the turn already said to the user makes the rest of its text commentary.
+      if (entry.message?.role === 'toolResult' && toUserText(entry.message.toolName, entry.message.details, entry.message.isError) !== undefined) active.told = true;
       if (entry.type === 'custom_message' && entry.display) (active.notices ??= []).push({ id: mapping?.itemId ?? entry.id });
     }
     active.observedUsers = active.users.length;
