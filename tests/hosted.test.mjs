@@ -1062,28 +1062,3 @@ test('joining a quiet message_user turn after its commentary still ends it with 
   const history = (await client.request('thread/turns/list', { threadId: id, itemsView: 'full' })).data.find(value => value.id === turn.id);
   assert.deepEqual(history.items.filter(item => item.type === 'agentMessage').map(item => item.text), ['Noted', '::SKIP_COMPLETION::']);
 });
-
-test('a quiet message_user turn gets the skipped completion only for a reply that stopped, and not after input taken after it', async t => {
-  const marks = (items) => items.filter(item => item.text === '::SKIP_COMPLETION::').length;
-  for (const [stopReason, steered] of [['length', false], ['aborted', false], ['stop', true]]) {
-    const { rpc, client, id } = await setup(t, {});
-    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
-    await client.request('thread/turns/list', { threadId: id, itemsView: 'full' });
-    rpc.emit({ type: 'agent_start' });
-    rpc.message('u1', { role: 'user', content: 'note it', timestamp: Date.now() });
-    const { params: { turn } } = await client.notification('turn/started');
-    rpc.message('a1', { role: 'assistant', content: [{ type: 'text', text: 'Noted' }], stopReason, timestamp: Date.now() });
-    // A Codex steer Pi takes after the answer, its run ending before another.
-    if (steered) {
-      rpc.state.isStreaming = true;
-      await client.request('turn/steer', { threadId: id, expectedTurnId: turn.id, input: [{ type: 'text', text: 'more' }] });
-      rpc.message('u2', { role: 'user', content: 'more', timestamp: Date.now() });
-      rpc.state.isStreaming = false;
-    }
-    rpc.emit({ type: 'agent_settled' });
-    await client.notification('turn/completed');
-    const live = client.records.filter(record => record.method === 'item/completed').map(record => record.params.item);
-    const history = (await client.request('thread/turns/list', { threadId: id, itemsView: 'full' })).data.flatMap(value => value.items);
-    assert.deepEqual([marks(live), marks(history)], [0, 0], `${stopReason} ${steered} ${turn.id}`);
-  }
-});

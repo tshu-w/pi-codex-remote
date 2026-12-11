@@ -357,7 +357,6 @@ export const turnsMethods = {
     active.messageIndex = active.messages.length - 1;
     const answer = entries.slice(first).findLast(entry => entry.message?.role === 'assistant');
     active.answered = Boolean(answer) && !['toolUse', 'pending'].includes(answer.message.stopReason);
-    active.quiet = answer?.message.stopReason === 'stop' && rpc.loadout?.capable;
   },
 
   // Ends a turn whose run goes on, and continues the run in a new turn from the input that just arrived.
@@ -502,7 +501,7 @@ export const turnsMethods = {
     // Input Pi takes after an answer, e.g. an Agent's result or a queued message, starts a new turn as its history shows.
     // A Codex steer stays in the turn turn/steer returned.
     if (active.answered && !active.kind && event.type === 'message_end') {
-      if (event.message.role === 'user' && active.users[active.observedUsers ?? 0]?.steer) active.answered = active.quiet = false;
+      if (event.message.role === 'user' && active.users[active.observedUsers ?? 0]?.steer) active.answered = false;
       else if (event.message.role === 'user' || (event.message.role === 'custom' && event.message.display)) active = this.nextTurn(active);
     }
     if (event.type === 'entry_appended' && event.entry.type === 'compaction') {
@@ -608,8 +607,6 @@ export const turnsMethods = {
       }
       active.messages.push(new Map(active.blocks));
       active.answered = !['toolUse', 'pending'].includes(message.stopReason);
-      // Whether it answered in a session that speaks through message_user then, as history records it.
-      active.quiet = message.stopReason === 'stop' && rpc.loadout?.capable;
       active.error = message.stopReason === 'error' ? message.errorMessage || 'Pi model request failed' : undefined;
       active.modelError = message.stopReason === 'error';
       active.interrupted ||= message.stopReason === 'aborted';
@@ -715,7 +712,7 @@ export const turnsMethods = {
   finishNotification(active, split = false) {
     if (active.finished || (active.split && !split)) return;
     // A turn of a session that speaks through message_user and said nothing that way, as history ends it.
-    if (!active.kind && active.answered && active.quiet && !active.interrupted && !active.error && quietTurn([...(active.joinedItems ?? []), ...active.turn.items])) {
+    if (!active.kind && active.answered && !active.interrupted && !active.error && active.rpc.loadout?.capable && quietTurn([...(active.joinedItems ?? []), ...active.turn.items])) {
       this.completeItem(active, this.startItem(active, skippedAnswer(active.turn.id)));
     }
     active.finished = true;
