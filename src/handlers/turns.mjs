@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { commandOutputDelta, noticeItems, toolItem, updateToolItem } from '../items.mjs';
-import { seconds, invalid, invalidRequest, applyEffort, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, messageUserLoadout, toldSoFar, toUserText } from '../codex.mjs';
+import { seconds, invalid, invalidRequest, applyEffort, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, messageUserLoadout, quietTurn, skippedAnswer, toldSoFar, toUserText } from '../codex.mjs';
 import { summaryAnswers, turnView } from '../pages.mjs';
 import { activeBranch, runningAgents, sessionAgents } from '../history.mjs';
 
@@ -240,7 +240,7 @@ export const turnsMethods = {
       if (active.priorEntries.has(entry.id)) continue;
       if (entry.type === 'custom_message' && entry.display) {
         const notice = active.notices?.[noticeIndex++];
-        if (notice) map(entry.id, { itemId: notice.id, turnId: active.turn.id });
+        if (notice) map(entry.id, { itemId: notice.id, turnId: active.storedTurnId ?? active.turn.id });
         for (const id of notice?.ids ?? []) if (id !== notice.id) map(entry.id + id.slice(notice.id.length), { itemId: id });
       }
       if (entry.type !== 'message') continue;
@@ -248,13 +248,14 @@ export const turnsMethods = {
         const user = active.users[userIndex] ??= { clientId: null };
         userIndex++;
         user.itemId ??= entry.id;
-        map(entry.id, { turnId: active.turn.id, clientId: user.clientId, itemId: user.itemId, ...(user.steer ? { steer: true } : {}) });
+        // A joined turn keeps the ID it was stored with, whatever ID it has on the wire.
+        map(entry.id, { turnId: active.storedTurnId ?? active.turn.id, clientId: user.clientId, itemId: user.itemId, ...(user.steer ? { steer: true } : {}) });
       }
       else if (entry.message.role === 'assistant') {
         for (const [index, item] of active.messages[messageIndex++] ?? []) map(`${entry.id}:${index}`, { itemId: item.id });
       } else if (entry.message.role === 'bashExecution') {
         const shell = active.shells?.[shellIndex++];
-        if (shell) map(entry.id, active.kind === 'shell' ? { itemId: shell.id, turnId: active.turn.id } : { itemId: shell.id });
+        if (shell) map(entry.id, active.kind === 'shell' ? { itemId: shell.id, turnId: active.storedTurnId ?? active.turn.id } : { itemId: shell.id });
       }
     }
     return changed;
@@ -325,10 +326,19 @@ export const turnsMethods = {
     const { entries, leafId } = await this.rpcEntries(rpc);
     this.rememberAgents(rpc, entries);
     if (!rpc.state.isStreaming || this.active.has(rpc.id)) return;
-    const projected = this.history.projectTurns(entries, { leafId, entryMappings: this.meta.entries });
+    const history = this.history.projectHistory(entries, { leafId, entryMappings: this.meta.entries });
+    const projected = history.turns;
     const native = projected.at(-1);
     const first = native ? entries.findIndex(entry => entry.id === native.id) : entries.length;
-    const active = this.startOperationTurn(rpc, undefined, native ? this.meta.entries[native.id]?.turnId ?? native.id : undefined);
+    // Its ID as Protocol.turns gives it: input Pi took after an answer starts a turn of its own.
+    const mapped = turn => this.meta.entries[turn.id]?.turnId ?? turn.id;
+    let turnId, lastMapped;
+    for (const turn of projected) {
+      turnId = mapped(turn) !== lastMapped ? mapped(turn) : history.answers.has(turn.id) ? turn.id : turnId;
+      lastMapped = mapped(turn);
+    }
+    const active = this.startOperationTurn(rpc, undefined, native ? turnId : undefined);
+    if (native) active.storedTurnId = mapped(native);
     Object.assign(active, { external: true, priorEntries: new Set(entries.slice(0, first).map(entry => entry.id)) });
     for (const entry of entries.slice(first)) {
       const mapping = this.meta.entries[entry.id];
@@ -346,6 +356,8 @@ export const turnsMethods = {
     const parts = native ? [native] : [];
     const turnOf = turn => this.meta.entries[turn.id]?.turnId ?? turn.id;
     for (let index = projected.length - 2; index >= 0 && this.meta.entries[parts[0].id]?.steer && turnOf(projected[index]) === turnOf(parts[0]); index--) parts.unshift(projected[index]);
+    // What it wrote before, which decides how it ends.
+    active.joinedItems = parts.flatMap(turn => turn.items);
     for (const item of parts.flatMap(turn => turn.items).filter(item => item.type === 'agentMessage' && said.has(item.id))) {
       active.turn.items.push(item);
       active.completed.add(item.id);
@@ -355,6 +367,8 @@ export const turnsMethods = {
     active.messageIndex = active.messages.length - 1;
     const answer = entries.slice(first).findLast(entry => entry.message?.role === 'assistant');
     active.answered = Boolean(answer) && !['toolUse', 'pending'].includes(answer.message.stopReason);
+    // As history recorded it when the reply ended.
+    active.quiet = native ? history.quiet.get(native) : false;
   },
 
   // Ends a turn whose run goes on, and continues the run in a new turn from the input that just arrived.
@@ -434,7 +448,7 @@ export const turnsMethods = {
     const entry = entries.findLast(entry => entry.type === 'compaction' && !active.priorEntries?.has(entry.id) && !this.meta.entries[entry.id]?.itemId && entry.summary === result.summary && entry.firstKeptEntryId === result.firstKeptEntryId);
     if (!entry) return false;
     this.meta.entries[entry.id] = {
-      itemId: item.id, turnId: active.turn.id,
+      itemId: item.id, turnId: active.storedTurnId ?? active.turn.id,
       ...(active.kind === 'compaction' ? { compactionTurn: true } : {}),
     };
     return true;
@@ -499,13 +513,13 @@ export const turnsMethods = {
     // Input Pi takes after an answer, e.g. an Agent's result or a queued message, starts a new turn as its history shows.
     // A Codex steer stays in the turn turn/steer returned.
     if (active.answered && !active.kind && event.type === 'message_end') {
-      if (event.message.role === 'user' && active.users[active.observedUsers ?? 0]?.steer) active.answered = false;
+      if (event.message.role === 'user' && active.users[active.observedUsers ?? 0]?.steer) active.answered = active.quiet = false;
       else if (event.message.role === 'user' || (event.message.role === 'custom' && event.message.display)) active = this.nextTurn(active);
     }
     if (event.type === 'entry_appended' && event.entry.type === 'compaction') {
       const { entry } = event;
       if (active.completed.has(entry.id)) return;
-      this.meta.entries[entry.id] = { itemId: entry.id, turnId: active.turn.id };
+      this.meta.entries[entry.id] = { itemId: entry.id, turnId: active.storedTurnId ?? active.turn.id };
       this.completeItem(active, this.startItem(active, { type: 'contextCompaction', id: entry.id }));
       return;
     }
@@ -605,6 +619,8 @@ export const turnsMethods = {
       }
       active.messages.push(new Map(active.blocks));
       active.answered = !['toolUse', 'pending'].includes(message.stopReason);
+      // Whether it answered in a session that speaks through message_user then, as history records it.
+      active.quiet = message.stopReason === 'stop' && rpc.loadout?.capable;
       active.error = message.stopReason === 'error' ? message.errorMessage || 'Pi model request failed' : undefined;
       active.modelError = message.stopReason === 'error';
       active.interrupted ||= message.stopReason === 'aborted';
@@ -709,6 +725,10 @@ export const turnsMethods = {
 
   finishNotification(active, split = false) {
     if (active.finished || (active.split && !split)) return;
+    // A turn of a session that speaks through message_user and said nothing that way, as history ends it.
+    if (!active.kind && active.answered && active.quiet && !active.interrupted && !active.error && quietTurn([...(active.joinedItems ?? []), ...active.turn.items])) {
+      this.completeItem(active, this.startItem(active, skippedAnswer(active.turn.id)));
+    }
     active.finished = true;
     active.turn.status = active.interrupted ? 'interrupted' : active.error ? 'failed' : 'completed';
     active.turn.error = active.turn.status === 'failed' ? { message: active.error, additionalDetails: null, codexErrorInfo: null } : null;

@@ -119,6 +119,15 @@ export function messageUserLoadout(messages = []) {
   return loadout;
 }
 
+/** Whether a turn's items wrote something but answered nothing. */
+export const quietTurn = items => items.some(item => item.type === 'agentMessage') && !items.some(item => item.type === 'agentMessage' && item.phase === 'final_answer');
+
+/**
+ * A turn of a session that speaks through `message_user`, which said nothing that way, ends with an empty final answer, as
+ * a Codex model's that answers with nothing: the app takes it as the turn's answer and folds the rest before it.
+ */
+export const skippedAnswer = turnId => agentItem(`${turnId}:answer`, '', 'final_answer');
+
 /** What a turn has said to the user so far, its texts a paragraph each, which its latest answer shows whole. */
 export const toldSoFar = (told, text) => told === undefined ? text : `${told}\n\n${text}`;
 

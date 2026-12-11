@@ -303,6 +303,7 @@ export function projectHistory(entries, options = {}) {
   let ended = false;
   let answered = false;
   let notices = false;
+  const quiet = resume ? previous.quiet : new WeakMap();
   const loadout = messageUserLoadout(branch.slice(0, start).map(entry => entry.type === 'message' ? entry.message : undefined));
   // What the turn said to the user through message_user so far, and as its last turn started, where a later read resumes.
   let told = resume ? previous.told : undefined;
@@ -330,19 +331,21 @@ export function projectHistory(entries, options = {}) {
       ended = role !== 'user' && !notice;
       answered = false;
       notices = notice;
+      // A Codex steer's turn continues the one it steered.
+      const continued = role === 'user' && entryMappings[entry.id]?.steer && entryMappings[entry.id].turnId === (entryMappings[turn?.id]?.turnId ?? turn?.id);
       if (turn?.items.length) turns.push(turn);
       start = index;
       tools.clear();
-      // A Codex steer's turn continues the one it steered.
       // Not where a read again resumes, which carries what the turn said.
-      const resumed = resume && index === previous.start;
-      if (!resumed && !(role === 'user' && entryMappings[entry.id]?.steer && entryMappings[entry.id].turnId === (entryMappings[turn?.id]?.turnId ?? turn?.id))) told = undefined;
+      if (!(resume && index === previous.start) && !continued) told = undefined;
       startTold = told;
       turn = {
         id: entry.id, items: [], itemsView: 'full', status: 'completed', error: null,
         startedAt: Math.floor(Date.parse(entry.timestamp) / 1000), completedAt: null, durationMs: null,
       };
     }
+    // Input the run takes after an answer makes it answer again.
+    if (role === 'user') quiet.set(turn, false);
     if (role === 'user') {
       turn.items.push({ type: 'userMessage', id: entry.id, clientId: clientIds[entry.id] ?? message.clientId ?? null, content: userContent(message.content, imageMapper) });
     } else if (role === 'assistant') {
@@ -368,6 +371,8 @@ export function projectHistory(entries, options = {}) {
       else { turn.status = 'completed'; turn.error = null; }
       ended = !['toolUse', 'pending'].includes(message.stopReason);
       answered = ended;
+      // Whether its run answered, in a session that speaks through message_user then, which Protocol.turns reads.
+      quiet.set(turn, message.stopReason === 'stop' && loadout.capable);
       notices = false;
     } else if (role === 'toolResult' && toUserText(message.toolName, message.details, message.isError) !== undefined) {
       told = toldSoFar(told, toUserText(message.toolName, message.details, message.isError));
@@ -396,5 +401,5 @@ export function projectHistory(entries, options = {}) {
   }
   const frozen = turns.length;
   if (turn?.items.length) turns.push(turn);
-  return { turns, branch, start, frozen, inputs, answers, agents: agents.length, told: startTold };
+  return { turns, branch, start, frozen, inputs, answers, agents: agents.length, told: startTold, quiet };
 }

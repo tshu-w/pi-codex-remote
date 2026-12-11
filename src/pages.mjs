@@ -49,7 +49,8 @@ export function historyPage(values, params, getId, context, filter = () => true)
   return { data, nextCursor: hasMore ? historyCursor(getId(data.at(-1)), false, context) : null, backwardsCursor: data.length ? historyCursor(getId(data[0]), true, context) : null };
 }
 export function summaryAnswers(items) {
-  const answers = items.filter(item => item.type === 'agentMessage' && item.phase === 'final_answer');
+  // As Codex: answers with text.
+  const answers = items.filter(item => item.type === 'agentMessage' && item.phase === 'final_answer' && item.text.trim());
   if (answers.length) return answers;
   // As Codex: without a final answer, a message without a phase, as an older model's, and never work in progress.
   const lastMessage = items.findLast(item => item.type === 'agentMessage' && item.phase == null);
