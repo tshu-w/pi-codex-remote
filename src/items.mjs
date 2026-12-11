@@ -151,11 +151,17 @@ export function updateToolItem(item, result, { complete = false, isError = false
 
 // Extension notices such as pi-exec's `<bash-result>` and pi-agents' `<agent-result>` are tagged text for
 // the model; as Markdown their tags render as HTML blocks, so they read as a header and their body.
-// The note pi-agents adds for the model to an input that wakes a main Agent, which the user does not see.
-const withoutNote = (customType, text) => customType !== 'pi-agents' ? text : text.replace(/\n\n\[User last wrote at [^\]\n]*\]$/, '');
+// The notes pi-agents adds for the model after a message, as its `details.notes` lists them, which the user does not see;
+// in a message recorded before it listed them, its note on when the user last wrote.
+const withoutNote = (customType, text, details) => {
+  if (customType !== 'pi-agents') return text;
+  if (!Array.isArray(details?.notes)) return text.replace(/\n\n\[User last wrote at [^\]\n]*\]$/, '');
+  for (const note of [...details.notes].reverse()) if (typeof note === 'string' && text.endsWith(`\n\n${note}`)) text = text.slice(0, -note.length - 2);
+  return text;
+};
 
 export function noticeText({ customType, content, details }) {
-  const text = withoutNote(customType, typeof content === 'string' ? content : (content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n'));
+  const text = withoutNote(customType, typeof content === 'string' ? content : (content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n'), details);
   const fenced = (value, language = '') => {
     const fence = '`'.repeat(Math.max(3, ...[...value.matchAll(/`+/g)].map(([run]) => run.length + 1)));
     return `${fence}${language}\n${value}\n${fence}`;
@@ -181,7 +187,7 @@ const succeeded = status => status === 'succeeded' || status === 'completed';
 
 export function noticeItems(id, message, { cwd = '', agents = [] } = {}) {
   const { customType, details } = message;
-  const text = withoutNote(customType, typeof message.content === 'string' ? message.content : toolOutput(message));
+  const text = withoutNote(customType, typeof message.content === 'string' ? message.content : toolOutput(message), details);
   if (customType === 'bash-result' && typeof details?.command === 'string') {
     const output = /\nOutput:\n\n([\s\S]*)\n<\/bash-result>$/.exec(text)?.[1] ?? text;
     const code = succeeded(details.status) ? 0 : Number(/\n\nCommand exited with code (\d+)\n*$/.exec(output)?.[1]);
@@ -193,7 +199,7 @@ export function noticeItems(id, message, { cwd = '', agents = [] } = {}) {
     }];
   }
   // As Codex keeps messages between Agents in the model's context only, one another Agent sent shows nothing.
-  if (customType === 'pi-agents' && /^<agent-message [^>\n]*>\n[\s\S]*\n<\/agent-message>$/.test(text)) return [];
+  if (customType === 'pi-agents' && (details?.sender ? !details.results?.length : /^<agent-message [^>\n]*>\n[\s\S]*\n<\/agent-message>$/.test(text))) return [];
   const results = customType === 'pi-agents' && Array.isArray(details?.results) ? details.results : [];
   if (results.length && results.every(result => result && typeof result.id === 'string' && typeof result.body === 'string' && result.name === undefined) && /^<program-result [^>\n]*>\n/.test(text)) {
     return results.map((result, index) => ({
