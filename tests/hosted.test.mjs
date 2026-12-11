@@ -924,3 +924,41 @@ test('after message_user, a terminal turn\'s closing text is commentary live, al
     assert.deepEqual(live, joined ? [both, ['Closing note', 'commentary']] : [['It is done.', 'final_answer'], both, ['Closing note', 'commentary']], `joined: ${joined}`);
   }
 });
+
+test('message_user answers follow the order Pi records results, a joined turn keeps its earlier answer, and a command steered while Pi settles stays a steer', async t => {
+  const result = (cid, text) => ({ role: 'toolResult', toolCallId: cid, toolName: 'message_user', content: [{ type: 'text', text: 'Message sent.' }], details: { toUser: { text } }, isError: false, timestamp: Date.now() });
+  const calls = { role: 'assistant', content: ['m1', 'm2'].map(id => ({ type: 'toolCall', id, name: 'message_user', arguments: { text: id } })), stopReason: 'toolUse', timestamp: Date.now() };
+  {
+    const { rpc, client } = await setup(t);
+    rpc.emit({ type: 'agent_start' });
+    rpc.message('u1', { role: 'user', content: 'from terminal', timestamp: Date.now() });
+    await client.notification('turn/started');
+    rpc.message('a1', calls);
+    // The second call ends first; Pi records the results in call order.
+    for (const id of ['m2', 'm1']) rpc.emit({ type: 'tool_execution_end', toolCallId: id, toolName: 'message_user', result: { content: [], details: { toUser: { text: id } } }, isError: false });
+    rpc.message('r1', result('m1', 'First.'));
+    rpc.message('r2', result('m2', 'Second.'));
+    rpc.emit({ type: 'agent_settled' });
+    await client.notification('turn/completed');
+    const live = client.records.filter(record => record.method === 'item/completed' && record.params.item.type === 'agentMessage').map(record => record.params.item.text);
+    assert.deepEqual(live, ['First.', 'First.\n\nSecond.']);
+  }
+  {
+    const { rpc, client } = await setup(t, { running: rpc => {
+      rpc.message('u1', { role: 'user', content: 'from terminal', timestamp: Date.now() });
+      rpc.message('a1', { ...calls, content: calls.content.slice(0, 1) });
+      rpc.message('r1', result('m1', 'First.'));
+    } });
+    rpc.message('a2', { role: 'assistant', content: [{ type: 'text', text: 'Closing note' }], stopReason: 'stop', timestamp: Date.now() });
+    rpc.emit({ type: 'agent_settled' });
+    const { turn } = (await client.notification('turn/completed')).params;
+    assert.deepEqual(turn.items.map(item => item.text), ['First.']);
+  }
+  {
+    const { rpc, client, id } = await setup(t);
+    const { turn } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'go' }] });
+    rpc.state.isStreaming = false;
+    await client.raw('turn/steer', { threadId: id, expectedTurnId: turn.id, input: [{ type: 'text', text: '/compact' }] });
+    assert.ok(rpc.requests.includes('steer') && rpc.requests.filter(type => type === 'prompt').length === 1, rpc.requests.join(','));
+  }
+});

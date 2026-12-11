@@ -31,7 +31,8 @@ export const turnsHandlers = {
         // A Pi that is settling, as its extensions finish, would keep a steer queued until another run; a prompt
         // starts the run it waits for once Pi settles.
         await active.rpc.refresh();
-        const response = active.rpc.state.isStreaming ? await active.rpc.request('steer', prompt) : await active.rpc.request('prompt', { ...prompt, streamingBehavior: 'steer' });
+        // An extension command, which a steer refuses, stays a steer.
+        const response = active.rpc.state.isStreaming || prompt.message.startsWith('/') ? await active.rpc.request('steer', prompt) : await active.rpc.request('prompt', { ...prompt, streamingBehavior: 'steer' });
         if (response?.disposition === 'handled' && active.imageRejection) {
           const message = active.imageRejection;
           active.imageRejection = undefined;
@@ -177,6 +178,9 @@ export const turnsMethods = {
 
   rpcEntries(rpc) {
     const read = (this.entryReads.get(rpc) ?? Promise.resolve()).catch(() => {}).then(async () => {
+      // Tools a run records while the entries are read are newer than them.
+      const events = rpc.loadoutEvents;
+      const install = entries => { if (rpc.loadoutEvents === events) rpc.loadout = messageUserLoadout(entries.map(entry => entry.type === 'message' ? entry.message : undefined)); };
       const known = rpc.knownEntries;
       const since = known?.at(-1)?.id;
       const tail = since === undefined ? undefined : await rpc.request('get_entries', { since }).catch(error => {
@@ -187,13 +191,13 @@ export const turnsMethods = {
       if (!tail) {
         const result = await rpc.request('get_entries');
         rpc.knownEntries = result.entries;
-        rpc.loadout = messageUserLoadout(activeBranch(result.entries, result.leafId).map(entry => entry.type === 'message' ? entry.message : undefined));
+        install(activeBranch(result.entries, result.leafId));
         return result;
       }
       const result = { entries: tail.entries.length ? known.concat(tail.entries) : known, leafId: tail.leafId };
       rpc.messageEndsAt.set(result, rpc.messageEndsAt.get(tail));
       rpc.knownEntries = result.entries;
-      rpc.loadout = messageUserLoadout(activeBranch(result.entries, result.leafId).map(entry => entry.type === 'message' ? entry.message : undefined));
+      install(activeBranch(result.entries, result.leafId));
       return result;
     });
     this.entryReads.set(rpc, read);
@@ -331,9 +335,14 @@ export const turnsMethods = {
         active.completed.add(user.itemId);
       }
       if (entry.message?.role === 'assistant') active.messages.push(new Map());
-      // What the turn already said to the user, which its next answer shows too.
-      if (entry.message?.role === 'toolResult' && toUserText(entry.message.toolName, entry.message.details, entry.message.isError) !== undefined) active.told = toldSoFar(active.told, toUserText(entry.message.toolName, entry.message.details, entry.message.isError));
       if (entry.type === 'custom_message' && entry.display) (active.notices ??= []).push({ id: mapping?.itemId ?? entry.id });
+    }
+    // What the turn already said to the user, its answers in its branch, which the next shows too.
+    const said = new Set(entries.flatMap(entry => entry.message?.role === 'toolResult' && toUserText(entry.message.toolName, entry.message.details, entry.message.isError) !== undefined ? [entry.message.toolCallId] : []));
+    for (const item of native?.items.filter(item => item.type === 'agentMessage' && said.has(item.id)) ?? []) {
+      active.turn.items.push(item);
+      active.completed.add(item.id);
+      active.told = item.text;
     }
     active.observedUsers = active.users.length;
     active.messageIndex = active.messages.length - 1;
@@ -449,7 +458,10 @@ export const turnsMethods = {
       return;
     }
     // The tools a run records as it starts.
-    if (event.type === 'message_end' && event.message.role === 'system') (rpc.loadout ??= messageUserLoadout()).see(event.message);
+    if (event.type === 'message_end' && event.message.role === 'system') {
+      (rpc.loadout ??= messageUserLoadout()).see(event.message);
+      rpc.loadoutEvents = (rpc.loadoutEvents ?? 0) + 1;
+    }
     if (event.type === 'process_exit') {
       this.loaded.delete(rpc.id);
       this.setRunningAgents(rpc.id, new Set());
@@ -599,12 +611,12 @@ export const turnsMethods = {
       active.tools.set(event.toolCallId, item);
       (active.toolInputs ??= new Map()).set(item.id, { name: event.toolName, args: event.args });
       (active.toolStartedAt ??= new Map()).set(item.id, Date.now());
-    } else if (event.type === 'tool_execution_end' && toUserText(event.toolName, event.result?.details, event.isError) !== undefined) {
-      // What a main Agent said to the user, as the turn's answer, in place of its call.
-      active.told = toldSoFar(active.told, toUserText(event.toolName, event.result.details, event.isError));
-      this.completeItem(active, this.startItem(active, agentItem(event.toolCallId, active.told, 'final_answer')));
-      (rpc.loadout ??= messageUserLoadout()).see({ role: 'toolResult', toolName: event.toolName, details: event.result.details, isError: event.isError });
-    } else if (event.type === 'tool_execution_update' && event.toolName === 'message_user') {
+    } else if (event.type === 'message_end' && event.message.role === 'toolResult' && toUserText(event.message.toolName, event.message.details, event.message.isError) !== undefined) {
+      // What a main Agent said to the user, as the turn's answer, in place of its call, in the order Pi records results.
+      active.told = toldSoFar(active.told, toUserText(event.message.toolName, event.message.details, event.message.isError));
+      this.completeItem(active, this.startItem(active, agentItem(event.message.toolCallId, active.told, 'final_answer')));
+      (rpc.loadout ??= messageUserLoadout()).see(event.message);
+    } else if ((event.type === 'tool_execution_end' && toUserText(event.toolName, event.result?.details, event.isError) !== undefined) || (event.type === 'tool_execution_update' && event.toolName === 'message_user')) {
       return;
     } else if (event.type === 'tool_execution_update' || event.type === 'tool_execution_end') {
       const item = active.tools.get(event.toolCallId);

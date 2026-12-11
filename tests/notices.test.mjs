@@ -386,3 +386,13 @@ test('input steered while Pi settles runs once, right after it settles', { timeo
   const turns = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full' })).data;
   assert.deepEqual(turns.map(value => [value.status, value.items.filter(item => item.type === 'userMessage').map(item => item.content[0].text)]), [['completed', ['settle-slow', 'next']]]);
 });
+
+test("a Codex steer after a closing answer keeps what the turn said through message_user", () => {
+  const told = (id, value) => [
+    assistant(`a-${id}`, 'toolUse', [{ type: 'toolCall', id, name: 'message_user', arguments: { text: value } }]),
+    { type: 'message', id: `r-${id}`, timestamp, message: { role: 'toolResult', toolCallId: id, toolName: 'message_user', content: [text('Message sent.')], details: { toUser: { text: value } }, isError: false } },
+  ];
+  const turns = projectTurns(chain([user('u1', 'Report'), ...told('m1', 'First'), assistant('a1', 'stop', [text('Closing')]), user('u2', 'And?'), ...told('m2', 'Second'), assistant('a2', 'stop', [text('Done')])]),
+    { entryMappings: { u2: { turnId: 'u1', steer: true } } });
+  assert.equal(turns.flatMap(turn => turn.items).find(item => item.id === 'm2').text, 'First\n\nSecond');
+});

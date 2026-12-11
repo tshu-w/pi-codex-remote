@@ -332,7 +332,8 @@ export function projectHistory(entries, options = {}) {
       if (turn?.items.length) turns.push(turn);
       start = index;
       tools.clear();
-      told = undefined;
+      // A Codex steer's turn continues the one it steered.
+      if (!(role === 'user' && entryMappings[entry.id]?.steer)) told = undefined;
       turn = {
         id: entry.id, items: [], itemsView: 'full', status: 'completed', error: null,
         startedAt: Math.floor(Date.parse(entry.timestamp) / 1000), completedAt: null, durationMs: null,
