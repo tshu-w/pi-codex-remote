@@ -334,7 +334,9 @@ export function projectHistory(entries, options = {}) {
       start = index;
       tools.clear();
       // A Codex steer's turn continues the one it steered.
-      if (!(role === 'user' && entryMappings[entry.id]?.steer && entryMappings[entry.id].turnId === (entryMappings[turn?.id]?.turnId ?? turn?.id))) told = undefined;
+      // Not where a read again resumes, which carries what the turn said.
+      const resumed = resume && index === previous.start;
+      if (!resumed && !(role === 'user' && entryMappings[entry.id]?.steer && entryMappings[entry.id].turnId === (entryMappings[turn?.id]?.turnId ?? turn?.id))) told = undefined;
       startTold = told;
       turn = {
         id: entry.id, items: [], itemsView: 'full', status: 'completed', error: null,

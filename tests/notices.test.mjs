@@ -408,3 +408,17 @@ test("a history read again after a Codex steer keeps what the turn said before i
   const previous = projectHistory(before, options);
   assert.equal(projectHistory(all, { ...options, previous }).turns.flatMap(turn => turn.items).find(item => item.id === 'm2').text, 'First\n\nSecond');
 });
+
+test("a history read again at each step after a Codex steer matches one read once", () => {
+  const told = (id, value) => [
+    assistant(`a-${id}`, 'toolUse', [{ type: 'toolCall', id, name: 'message_user', arguments: { text: value } }]),
+    { type: 'message', id: `r-${id}`, timestamp, message: { role: 'toolResult', toolCallId: id, toolName: 'message_user', content: [text('Message sent.')], details: { toUser: { text: value } }, isError: false } },
+  ];
+  const options = { entryMappings: { u1: { turnId: 't1' }, u2: { turnId: 't1', steer: true } } };
+  const all = chain([user('u1', 'Report'), ...told('m1', 'First'), assistant('a1', 'stop', [text('Closing')]), user('u2', 'And?'), ...told('m2', 'Second'), assistant('a2', 'stop', [text('Done')])]);
+  let previous;
+  for (let length = 1; length <= all.length; length++) previous = projectHistory(all.slice(0, length), { ...options, previous });
+  const answer = projection => projection.turns.flatMap(turn => turn.items).find(item => item.id === 'm2').text;
+  assert.equal(answer(previous), answer(projectHistory(all, options)));
+  assert.equal(answer(previous), 'First\n\nSecond');
+});
