@@ -432,7 +432,7 @@ test("a message from another Agent recorded before details listed its sender and
     assistant('a2', 'stop', [text('Noted')]),
   ]));
   const shown = turns.at(-1).items;
-  assert.deepEqual(shown.map(item => [item.type, item.text, item.phase ?? null]), [['agentMessage', 'Noted', 'commentary'], ['agentMessage', '::SKIP_COMPLETION::', 'final_answer']]);
+  assert.deepEqual(shown.map(item => [item.type, item.text, item.phase ?? null]), [['agentMessage', 'Noted', 'commentary']]);
   assert.ok(!JSON.stringify(turns).includes('User last wrote'));
 });
 

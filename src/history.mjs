@@ -3,7 +3,7 @@ import { readFileSync, realpathSync, watch } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { noticeItems, toolItem, updateToolItem } from './items.mjs';
-import { agentItem, completedTextPhase, messageUserLoadout, skippedAnswer, toldSoFar, toUserText } from './codex.mjs';
+import { agentItem, completedTextPhase, messageUserLoadout, toldSoFar, toUserText } from './codex.mjs';
 
 function boundedCache(maxEntries, maxBytes) {
   const entries = new Map();
@@ -303,14 +303,11 @@ export function projectHistory(entries, options = {}) {
   let ended = false;
   let answered = false;
   let notices = false;
+  const quiet = resume ? previous.quiet : new WeakMap();
   const loadout = messageUserLoadout(branch.slice(0, start).map(entry => entry.type === 'message' ? entry.message : undefined));
   // What the turn said to the user through message_user so far, and as its last turn started, where a later read resumes.
   let told = resume ? previous.told : undefined;
   let startTold = told;
-  // A turn of a session that speaks through message_user and said nothing that way.
-  const skip = () => {
-    if (loadout.capable && told === undefined && turn?.items.some(item => item.type === 'agentMessage')) turn.items.push(skippedAnswer(entryMappings[turn.id]?.turnId ?? turn.id));
-  };
   for (let index = start; index < branch.length; index++) {
     const entry = branch[index];
     const message = entry.type === 'message' ? entry.message : undefined;
@@ -336,7 +333,6 @@ export function projectHistory(entries, options = {}) {
       notices = notice;
       // A Codex steer's turn continues the one it steered.
       const continued = role === 'user' && entryMappings[entry.id]?.steer && entryMappings[entry.id].turnId === (entryMappings[turn?.id]?.turnId ?? turn?.id);
-      if (!continued) skip();
       if (turn?.items.length) turns.push(turn);
       start = index;
       tools.clear();
@@ -373,6 +369,8 @@ export function projectHistory(entries, options = {}) {
       else { turn.status = 'completed'; turn.error = null; }
       ended = !['toolUse', 'pending'].includes(message.stopReason);
       answered = ended;
+      // Whether its run answered, in a session that speaks through message_user then, which Protocol.turns reads.
+      quiet.set(turn, message.stopReason === 'stop' && loadout.capable);
       notices = false;
     } else if (role === 'toolResult' && toUserText(message.toolName, message.details, message.isError) !== undefined) {
       told = toldSoFar(told, toUserText(message.toolName, message.details, message.isError));
@@ -400,8 +398,6 @@ export function projectHistory(entries, options = {}) {
     turn.durationMs = (turn.completedAt - turn.startedAt) * 1000;
   }
   const frozen = turns.length;
-  // The last turn once its run answered.
-  if (answered) skip();
   if (turn?.items.length) turns.push(turn);
-  return { turns, branch, start, frozen, inputs, answers, agents: agents.length, told: startTold };
+  return { turns, branch, start, frozen, inputs, answers, agents: agents.length, told: startTold, quiet };
 }
