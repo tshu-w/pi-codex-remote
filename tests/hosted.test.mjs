@@ -1087,3 +1087,19 @@ test('a quiet message_user turn gets the skipped completion only for a reply tha
     assert.deepEqual([marks(live), marks(history)], [0, 0], `${stopReason} ${steered} ${turn.id}`);
   }
 });
+
+test('joining a quiet message_user turn takes whether it was quiet from when its reply ended', async t => {
+  const { rpc, client, id } = await setup(t, { running: rpc => {
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    rpc.message('u1', { role: 'user', content: 'from terminal', timestamp: Date.now() });
+    rpc.message('a1', { role: 'assistant', content: [{ type: 'text', text: 'Noted' }], stopReason: 'stop', timestamp: Date.now() });
+    rpc.message('s2', { role: 'system', content: '', toolsRemoved: [{ name: 'message_user' }], timestamp: 0 });
+  } });
+  await client.request('thread/read', { threadId: id });
+  rpc.state.isStreaming = false;
+  rpc.emit({ type: 'agent_settled' });
+  const { turn } = (await client.notification('turn/completed')).params;
+  const live = client.records.filter(record => record.method === 'item/completed' && record.params.turnId === turn.id).map(record => record.params.item.text);
+  const history = (await client.request('thread/turns/list', { threadId: id, itemsView: 'full' })).data.find(value => value.id === turn.id);
+  assert.deepEqual([live, history.items.filter(item => item.type === 'agentMessage').map(item => item.text)], [['::SKIP_COMPLETION::'], ['Noted', '::SKIP_COMPLETION::']]);
+});
