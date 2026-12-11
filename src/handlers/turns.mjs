@@ -32,7 +32,7 @@ export const turnsHandlers = {
         // starts the run it waits for once Pi settles.
         await active.rpc.refresh();
         // An extension command, which a steer refuses, stays a steer.
-        const command = /^\/(\S+)/.exec(prompt.message)?.[1];
+        const command = prompt.message.startsWith('/') ? prompt.message.slice(1).split(' ')[0] : undefined;
         const extension = command !== undefined && (await active.rpc.request('get_commands')).commands.some(each => each.source === 'extension' && each.name === command);
         const response = active.rpc.state.isStreaming || extension ? await active.rpc.request('steer', prompt) : await active.rpc.request('prompt', { ...prompt, streamingBehavior: 'steer' });
         if (response?.disposition === 'handled' && active.imageRejection) {
@@ -343,8 +343,8 @@ export const turnsMethods = {
     // What the turn already said to the user, its answers in its branch, which the next shows too.
     const said = new Set(entries.flatMap(entry => entry.message?.role === 'toolResult' && toUserText(entry.message.toolName, entry.message.details, entry.message.isError) !== undefined ? [entry.message.toolCallId] : []));
     // Of each part of the turn, as a Codex steer after its answer splits it in history.
-    const turnOf = turn => this.meta.entries[turn.id]?.turnId ?? turn.id;
-    const parts = native ? projected.filter(turn => turnOf(turn) === turnOf(native)) : [];
+    const parts = native ? [native] : [];
+    for (let index = projected.length - 2; index >= 0 && this.meta.entries[parts[0].id]?.steer; index--) parts.unshift(projected[index]);
     for (const item of parts.flatMap(turn => turn.items).filter(item => item.type === 'agentMessage' && said.has(item.id))) {
       active.turn.items.push(item);
       active.completed.add(item.id);
