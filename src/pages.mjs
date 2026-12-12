@@ -59,3 +59,23 @@ export function turnView(turn, itemsView = 'summary') {
   const firstUser = turn.items.find(i => i.type === 'userMessage');
   return { ...turn, itemsView, items: [...new Map([firstUser, ...summaryAnswers(turn.items)].filter(Boolean).map(i => [i.id, i])).values()] };
 }
+
+/** Whether a turn answered: it has a final answer with text. */
+export const answered = items => items.some(i => i.type === 'agentMessage' && i.phase === 'final_answer' && i.text.trim());
+
+/**
+ * A finished turn of a session that speaks through message_user, which no user started and which answered nothing, shows as
+ * part of the latest turn before it that answered, as it did live; without one, as a turn of its own. `quiet` marks the turns
+ * whose run stopped in such a session; the turn that runs is never folded.
+ */
+export function foldQuietTurns(turns, quiet, activeId) {
+  const shown = [];
+  let target;
+  for (const turn of turns) {
+    const fold = target && quiet.get(turn) && turn.id !== activeId && turn.status === 'completed' && !turn.items.some(i => i.type === 'userMessage') && !answered(turn.items);
+    if (fold) { target.items = [...target.items, ...turn.items]; continue; }
+    shown.push(turn);
+    if (answered(turn.items)) target = turn;
+  }
+  return shown;
+}

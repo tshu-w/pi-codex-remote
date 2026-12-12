@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { commandOutputDelta, noticeItems, toolItem, updateToolItem } from '../items.mjs';
 import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, messageUserLoadout, toldSoFar, toUserText } from '../codex.mjs';
-import { summaryAnswers, turnView } from '../pages.mjs';
+import { answered, summaryAnswers, turnView } from '../pages.mjs';
 import { activeBranch, runningAgents, sessionAgents } from '../history.mjs';
 
 function normalizeTurnParams(p) {
@@ -95,19 +95,36 @@ export const turnsHandlers = {
 };
 
 export const turnsMethods = {
-  startOperationTurn(rpc, kind, turnId = randomUUID(), { users = [], notify = true } = {}) {
+  startOperationTurn(rpc, kind, turnId = randomUUID(), { users = [], notify = true, defer = false } = {}) {
     const active = {
       kind, rpc, messageIndex: -1, tools: new Map(), blocks: new Map(), messages: [], users, started: new Set(), completed: new Set(),
       startedAt: Date.now(), acceptance: Promise.resolve(true), inputs: Promise.resolve(),
       turn: { id: turnId, items: [], itemsView: 'full', status: 'inProgress', error: null, startedAt: seconds(Date.now()), completedAt: null, durationMs: null },
     };
     this.active.set(rpc.id, active);
+    // In a session that speaks through message_user, a turn no user started shows once it answers or the user joins it; if
+    // it answers nothing, its items show in the latest turn that answered (finish).
+    if (defer && rpc.loadout?.capable) active.deferred = [];
     this.turnHolds.get(rpc.id)?.turns.push({ id: turnId });
     if (notify) {
       this.notify(rpc.id, 'thread/status/changed', { threadId: rpc.id, status: { type: 'active', activeFlags: [] } });
       this.notify(rpc.id, 'turn/started', { threadId: rpc.id, turn: { ...active.turn, items: [], itemsView: 'notLoaded' } });
     }
     return active;
+  },
+
+  /** Shows a waiting turn: what it sent so far, in order. */
+  showTurn(active) {
+    const events = active.deferred;
+    if (!events) return;
+    active.deferred = undefined;
+    for (const [method, params] of events) this.notify(active.rpc.id, method, params);
+  },
+
+  /** The latest turn that answered, where a waiting turn that answered nothing shows. */
+  async quietTarget(active) {
+    if (!active.deferred || active.interrupted || active.error || !active.quiet || active.told !== undefined || active.turn.items.some(i => i.type === 'userMessage')) return;
+    return (await this.turns(active.rpc.id)).findLast(t => t.id !== active.turn.id && answered(t.items))?.id;
   },
 
   finishSafe(active) { void this.finish(active).catch(e => { active.error = e.message; this.finishNotification(active); }); },
@@ -118,6 +135,13 @@ export const turnsMethods = {
     const effort = executionSettings(p), prompt = inputPrompt(p.input, this.attachments, emit);
     if (p.model) modelIdentity(p.model);
     if (emit) this.subscribe(p.threadId, emit);
+    // A turn waiting to show takes the user's input as its own, and shows.
+    const waiting = this.active.get(p.threadId);
+    if (waiting?.deferred) {
+      this.showTurn(waiting);
+      await turnsHandlers['turn/steer'].call(this, { threadId: p.threadId, expectedTurnId: waiting.turn.id, input: p.input, clientUserMessageId: p.clientUserMessageId }, emit);
+      return structuredClone(turnView(waiting.turn, 'notLoaded'));
+    }
     if (this.active.has(p.threadId)) throw invalid('Thread is already running. Use turn/steer.');
     const external = !this.meta.owned?.[p.threadId];
     const rpc = external ? await this.takeover(p, effort, prompt) : await this.rpc(p.threadId);
@@ -221,7 +245,7 @@ export const turnsMethods = {
   },
 
   startExternalTurn(rpc, ended = 0) {
-    const active = Object.assign(this.startOperationTurn(rpc), { external: true });
+    const active = Object.assign(this.startOperationTurn(rpc, undefined, undefined, { defer: true }), { external: true });
     this.readPriorEntries(active, ended);
     return active;
   },
@@ -243,7 +267,8 @@ export const turnsMethods = {
     if (!rpc.state.isStreaming || this.active.has(rpc.id)) return;
     const projected = this.history.projectTurns(entries, { leafId, entryMappings: this.meta.entries });
     const native = projected.at(-1), first = native ? entries.findIndex(e => e.id === native.id) : entries.length;
-    const active = Object.assign(this.startOperationTurn(rpc, undefined, native ? this.meta.entries[native.id]?.turnId ?? native.id : undefined), { external: true, priorEntries: new Set(entries.slice(0, first).map(e => e.id)) });
+    const own = entries.slice(first), mine = e => e.message?.role === 'user' || (e.message?.role === 'toolResult' && toUserText(e.message.toolName, e.message.details, e.message.isError) !== undefined);
+    const active = Object.assign(this.startOperationTurn(rpc, undefined, native ? this.meta.entries[native.id]?.turnId ?? native.id : undefined, { defer: !own.some(mine) }), { external: true, priorEntries: new Set(entries.slice(0, first).map(e => e.id)) });
     for (const e of entries.slice(first)) {
       const m = this.meta.entries[e.id];
       if (e.message?.role === 'user') { const u = { clientId: m?.clientId ?? null, itemId: m?.itemId ?? e.id, steer: m?.steer }; active.users.push(u); active.completed.add(u.itemId); }
@@ -257,6 +282,7 @@ export const turnsMethods = {
     active.observedUsers = active.users.length; active.messageIndex = active.messages.length - 1;
     const answer = entries.slice(first).findLast(e => e.message?.role === 'assistant');
     active.answered = Boolean(answer) && !['toolUse', 'pending'].includes(answer.message.stopReason);
+    active.quiet = answer?.message.stopReason === 'stop' && rpc.loadout?.capable;
   },
 
   nextTurn(active) {
@@ -265,6 +291,7 @@ export const turnsMethods = {
     if (!this.turnHolds.has(id)) this.turnHolds.set(id, { turns: [{ id: active.turn.id }], pending: [] });
     void (async () => {
       try { let prev; do { prev = active.inputs; await prev; } while (prev !== active.inputs); } catch (e) { active.error = e.message; }
+      active.foldInto = await this.quietTarget(active).catch(() => undefined);
       this.finishNotification(active, true);
     })();
     const next = Object.assign(this.startExternalTurn(active.rpc, 1), { users, external: active.external });
@@ -373,6 +400,8 @@ export const turnsMethods = {
     if (event.type === 'message_end') {
       const msg = event.message;
       if (msg.role === 'user') {
+        this.showTurn(active);
+        active.quiet = false;
         const idx = active.observedUsers ?? 0; active.observedUsers = idx + 1;
         const user = (active.users[idx] ??= { clientId: null });
         user.itemId ??= randomUUID();
@@ -395,10 +424,12 @@ export const turnsMethods = {
         }
         active.messages.push(new Map(active.blocks));
         active.answered = !['toolUse', 'pending'].includes(msg.stopReason);
+        active.quiet = msg.stopReason === 'stop' && rpc.loadout?.capable;
         active.error = msg.stopReason === 'error' ? msg.errorMessage || 'Pi model request failed' : undefined;
         active.modelError = msg.stopReason === 'error';
         active.interrupted ||= msg.stopReason === 'aborted';
       } else if (msg.role === 'toolResult' && toUserText(msg.toolName, msg.details, msg.isError) !== undefined) {
+        this.showTurn(active);
         active.told = toldSoFar(active.told, toUserText(msg.toolName, msg.details, msg.isError));
         this.emitItem(active, agentItem(msg.toolCallId, active.told, 'final_answer'));
         seeLoadout(msg);
@@ -476,8 +507,22 @@ export const turnsMethods = {
       } while (!busy() && inputs !== active.inputs);
       if (active.rpc.state.isStreaming) return;
       if (busy()) { active.finishAfterCompaction = true; return; }
+      active.foldInto = await this.quietTarget(active);
+      if (active.rpc.state.isStreaming) return;
       this.finishNotification(active);
     })().finally(() => { active.finishing = undefined; }));
+  },
+
+  /** Shows a finished turn that answered nothing as part of the latest turn that answered, without a turn of its own. */
+  foldTurn(active) {
+    const { id } = active.rpc, events = active.deferred;
+    active.deferred = undefined; active.finished = true;
+    if (this.active.get(id) === active) this.active.delete(id);
+    for (const [method, params] of events) if (method.startsWith('item/')) this.notify(id, method, { ...params, turnId: active.foldInto });
+    if (!this.active.has(id)) this.notify(id, 'thread/status/changed', { threadId: id, status: { type: this.loaded.has(id) ? 'idle' : 'notLoaded' } });
+    this.releaseTurn(active);
+    this.queueFinished(active);
+    void this.releaseIdle();
   },
 
   releaseTurn(active) {
@@ -493,6 +538,8 @@ export const turnsMethods = {
 
   finishNotification(active, split = false) {
     if (active.finished || (active.split && !split)) return;
+    if (active.foldInto && active.deferred) return this.foldTurn(active);
+    this.showTurn(active);
     active.finished = true;
     active.turn.status = active.interrupted ? 'interrupted' : active.error ? 'failed' : 'completed';
     active.turn.error = active.turn.status === 'failed' ? { message: active.error, additionalDetails: null, codexErrorInfo: null } : null;

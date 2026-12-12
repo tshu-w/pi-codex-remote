@@ -65,7 +65,7 @@ export const historyHandlers = {
     await this.thread(params.threadId);
     const turns = await this.turns(params.threadId), occurrences = [], needle = params.searchTerm.toLowerCase();
     for (const turn of turns) {
-      const final = turn.items.findLast(i => i.type === 'agentMessage');
+      const final = turn.items.findLast(i => i.type === 'agentMessage' && i.phase === 'final_answer') ?? turn.items.findLast(i => i.type === 'agentMessage');
       for (const item of turn.items) {
         const text = item.type === 'userMessage' ? item.content.filter(b => b.type === 'text').map(b => b.text).join('') : item === final ? markdownText(item.text) : '';
         for (const [idx, [s, e]] of matches(text, needle).entries()) {

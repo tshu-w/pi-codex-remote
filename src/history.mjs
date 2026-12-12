@@ -255,6 +255,8 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
   const loadout = resume && previous.loadout ? previous.loadout.clone() : messageUserLoadout();
   let startLoadout = loadout.clone();
   let told = resume ? previous.told : undefined, startTold = told;
+  // Turns whose run answered with a stop while the session spoke through message_user, which Protocol.turns may fold.
+  const quiet = resume ? previous.quiet : new WeakMap();
   const turnOf = id => entryMappings[id]?.turnId ?? id;
 
   for (let i = start; i < branch.length; i++) {
@@ -291,6 +293,7 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
       if (msg.stopReason === 'error') { turn.status = 'failed'; turn.error = { message: msg.errorMessage || 'Pi model request failed', codexErrorInfo: null, additionalDetails: null }; }
       else { turn.status = msg.stopReason === 'aborted' ? 'interrupted' : ['toolUse', 'pending'].includes(msg.stopReason) ? 'inProgress' : 'completed'; if (turn.status === 'completed') turn.error = null; }
       ended = answered = !['toolUse', 'pending'].includes(msg.stopReason); notices = false;
+      quiet.set(turn, msg.stopReason === 'stop' && loadout.capable);
     } else if (role === 'toolResult' && toUserText(msg.toolName, msg.details, msg.isError) !== undefined) {
       told = toldSoFar(told, toUserText(msg.toolName, msg.details, msg.isError));
       turn.items.push(agentItem(msg.toolCallId, told, 'final_answer'));
@@ -308,5 +311,5 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
   }
   const frozen = turns.length;
   if (turn?.items.length) turns.push(turn);
-  return { turns, branch, start, frozen, inputs, answers, agents: agents.length, agentsList: agents, told: startTold, loadout: startLoadout, linear };
+  return { turns, branch, start, frozen, inputs, answers, agents: agents.length, agentsList: agents, told: startTold, loadout: startLoadout, linear, quiet };
 }

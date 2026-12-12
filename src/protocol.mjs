@@ -6,7 +6,7 @@ import { Attachments } from './attachments.mjs';
 import { ImagePreviews } from './image-previews.mjs';
 import { schemaViolation } from './schema.mjs';
 import { seconds, modelKey, invalid, defaultPolicy, selectModel, applyEffort, modelIdentity } from './codex.mjs';
-import { historyCursor } from './pages.mjs';
+import { foldQuietTurns, historyCursor } from './pages.mjs';
 import { configHandlers } from './handlers/config.mjs';
 import { execHandlers } from './handlers/exec.mjs';
 import { filesHandlers } from './handlers/files.mjs';
@@ -87,6 +87,9 @@ export class Protocol {
   safeEmit(emit, message) { try { emit(message); } catch { this.disconnect(emit); } }
 
   notify(threadId, method, params) {
+    // A turn of a session that speaks through message_user, which no user started, waits to show until it answers.
+    const waiting = this.active.get(threadId);
+    if (waiting?.deferred && (params.turnId ?? params.turn?.id) === waiting.turn.id) return waiting.deferred.push([method, structuredClone(params)]);
     const hold = this.turnHolds.get(threadId);
     if (hold && (hold.turns.find(t => t.id === (params.turnId ?? params.turn?.id)) ?? hold.turns.at(-1)) !== hold.turns[0]) return hold.pending.push([method, structuredClone(params)]);
     const listeners = threadId == null ? new Set([...this.notificationFilters.keys(), ...[...this.subscribers.values()].flatMap(s => [...s])]) : this.subscribers.get(threadId) ?? [];
@@ -245,10 +248,14 @@ export class Protocol {
     const cur = prev?.metaRevision === this.metaRevision ? prev : undefined, sameEntries = cur?.entries?.deref() === entries;
     const projection = sameEntries && cur.leafId === leafId ? cur.projection
       : this.history.projectHistory(entries, { leafId, entryMappings: this.meta.entries, cwd: rpc?.cwd ?? this.catalog.get(threadId)?.cwd, senderThreadId: threadId, previous: cur?.projection });
-    let merged = cur?.projection === projection && cur.activeId === active?.turn.id ? cur.merged : undefined;
+    const deferred = Boolean(active?.deferred);
+    let merged = cur?.projection === projection && cur.activeId === active?.turn.id && cur.deferred === deferred ? cur.merged : undefined;
     if (!merged) {
       merged = []; let lastMapped;
+      const quiet = new WeakMap();
       for (const p of projection.turns) {
+        // A turn still waiting to show, as live.
+        if (deferred && active.priorEntries && !active.priorEntries.has(p.id)) continue;
         const items = p.items.map(item => {
           const m = this.meta.entries[item.id], clientId = item.type === 'userMessage' && m?.clientId ? m.clientId : item.clientId;
           return (m?.itemId ?? item.id) === item.id && clientId === item.clientId ? item : { ...item, id: m?.itemId ?? item.id, ...(item.type === 'userMessage' ? { clientId } : {}) };
@@ -258,13 +265,15 @@ export class Protocol {
         lastMapped = mapped;
         const status = p.status === 'inProgress' && id !== active?.turn.id ? 'interrupted' : p.status;
         last?.id === id ? Object.assign(last, { items: [...last.items, ...items], status, error: p.error, completedAt: p.completedAt }) : merged.push({ ...p, id, items, status });
+        if (projection.quiet?.has(p)) quiet.set(merged.at(-1), projection.quiet.get(p));
       }
+      merged = foldQuietTurns(merged, quiet, active?.turn.id);
     }
     this.projections.delete(threadId);
-    this.projections.set(threadId, { projection, entries: sameEntries ? cur.entries : new WeakRef(entries), leafId, metaRevision: this.metaRevision, activeId: active?.turn.id, merged });
+    this.projections.set(threadId, { projection, entries: sameEntries ? cur.entries : new WeakRef(entries), leafId, metaRevision: this.metaRevision, activeId: active?.turn.id, deferred, merged });
     if (this.projections.size > 16) this.projections.delete(this.projections.keys().next().value);
     merged = [...merged];
-    if (active) {
+    if (active && !deferred) {
       const idx = merged.findIndex(t => t.id === active.turn.id);
       const items = new Map([...(merged[idx]?.items ?? []), ...active.turn.items].map(i => [i.id, i]));
       const live = structuredClone({ ...merged[idx], ...active.turn, items: [...items.values()], status: 'inProgress', error: null, completedAt: null, durationMs: null });

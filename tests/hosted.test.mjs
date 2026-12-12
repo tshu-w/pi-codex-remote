@@ -992,3 +992,159 @@ test('archiving needs a thread ID, and looks again for a session a scan in progr
   assert.equal((await client.raw('thread/archive', { threadId: late })).error?.message, 'Sub-agent threads are read-only in Codex Remote.');
   await scanning;
 });
+
+// A session that speaks through message_user: turns no user started that answer nothing show in the latest turn that answered.
+async function quietSession(t, options) {
+  const s = await setup(t, options);
+  const { rpc, client, id } = s;
+  if (!options?.running) rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+  let n = 0;
+  const settle = async () => { rpc.emit({ type: 'agent_settled' }); await waitFor(() => !s.protocol.active.has(id) && s.protocol.active.get(id)?.finishing === undefined, 'settled'); await tick(); await tick(); };
+  // A turn the user started in Pi's terminal, which answers through message_user.
+  s.answered = async text => {
+    const k = ++n;
+    rpc.emit({ type: 'agent_start' });
+    rpc.user(`u${k}`, `ask ${k}`);
+    rpc.message(`c${k}`, messageUserCall(`m${k}`, text));
+    rpc.message(`r${k}`, messageUserResult(`m${k}`, text));
+    rpc.answer(`a${k}`, `record ${k}`);
+    await settle();
+  };
+  // A turn an Agent's message woke, which only writes a record and reads a file.
+  s.quiet = async (record, { stopReason = 'stop', answer } = {}) => {
+    const k = ++n;
+    rpc.emit({ type: 'agent_start' });
+    rpc.notice(`n${k}`, { customType: 'pi-agents', content: `<agent-message name="w" id="0w">\nwork ${k}\n</agent-message>`, details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+    rpc.emit({ type: 'tool_execution_start', toolCallId: `t${k}`, toolName: 'bash', args: { command: 'true' } });
+    rpc.message(`b${k}`, { role: 'assistant', content: [{ type: 'text', text: `${record} before` }, { type: 'toolCall', id: `t${k}`, name: 'bash', arguments: { command: 'true' } }], stopReason: 'toolUse', timestamp: Date.now() });
+    rpc.emit({ type: 'tool_execution_end', toolCallId: `t${k}`, toolName: 'bash', result: { content: [{ type: 'text', text: 'ok' }] }, isError: false });
+    rpc.message(`tr${k}`, { role: 'toolResult', toolCallId: `t${k}`, toolName: 'bash', content: [{ type: 'text', text: 'ok' }], isError: false, timestamp: Date.now() });
+    if (answer) { rpc.message(`qc${k}`, messageUserCall(`qm${k}`, answer)); rpc.message(`qr${k}`, messageUserResult(`qm${k}`, answer)); }
+    rpc.message(`q${k}`, { role: 'assistant', content: [{ type: 'text', text: record }], stopReason, ...(stopReason === 'error' ? { errorMessage: 'boom' } : {}), timestamp: Date.now() });
+    await settle();
+  };
+  // What the client got: turns started and completed, and each item's text or type with the turn it went to.
+  s.live = () => client.records.flatMap(r => r.method === 'turn/started' ? [['started', r.params.turn.id]] : r.method === 'turn/completed' ? [['completed', r.params.turn.id]]
+    : r.method === 'item/completed' ? [[r.params.turnId, r.params.item.text ?? r.params.item.type]] : []);
+  s.history = async (itemsView = 'full') => (await client.request('thread/turns/list', { threadId: id, itemsView, sortDirection: 'asc' })).data.map(turn => [turn.id, turn.items.map(i => i.text ?? i.type)]);
+  // What live showed, turn by turn, as history shows it.
+  s.shown = () => {
+    const turns = new Map();
+    for (const [turnId, value] of s.live()) if (!['started', 'completed'].includes(turnId)) (turns.get(turnId) ?? turns.set(turnId, []).get(turnId)).push(value);
+    return [...turns];
+  };
+  return s;
+}
+
+test('a quiet turn shows in the latest turn that answered, live and read again, and a later answer shows as its own turn', async t => {
+  const s = await quietSession(t);
+  await s.answered('First.');
+  const before = await s.history();
+  await s.quiet('noted');
+  await s.answered('Second.');
+  const live = s.live(), turns = live.filter(([kind]) => kind === 'started').map(([, id]) => id);
+  assert.equal(turns.length, 2, JSON.stringify(live));
+  assert.equal(live.filter(([kind]) => kind === 'completed').length, 2);
+  // Its record and tool went to the first turn, after it completed.
+  assert.ok(live.some(([turnId, value]) => turnId === turns[0] && value === 'noted'));
+  assert.ok(live.some(([turnId, value]) => turnId === turns[0] && value === 'commandExecution'));
+  const history = await s.history();
+  assert.deepEqual(history, s.shown());
+  // A read made before it, resumed incrementally, gets it too.
+  assert.deepEqual(before.map(([id]) => id), [turns[0]]);
+  // The summary of the turn it joined keeps only its answer.
+  assert.deepEqual((await s.history('summary')).map(([, items]) => items), [['userMessage', 'First.'], ['userMessage', 'Second.']]);
+});
+
+test('quiet turns in a row show in the same answered turn, and one before any answer shows as its own turn', async t => {
+  const s = await quietSession(t);
+  await s.quiet('opening');
+  await s.answered('First.');
+  await s.quiet('one');
+  await s.quiet('two');
+  const live = s.live(), turns = live.filter(([kind]) => kind === 'started').map(([, id]) => id);
+  assert.equal(turns.length, 2, JSON.stringify(live));
+  const history = await s.history();
+  assert.deepEqual(history, s.shown());
+  assert.deepEqual(history.map(([, items]) => items.filter(i => ['opening', 'one', 'two'].includes(i))), [['opening'], ['one', 'two']]);
+});
+
+test('a quiet turn that comes to answer, fails or is interrupted shows as its own turn, with nothing in the turn before', async t => {
+  for (const options of [{ answer: 'Late answer.' }, { stopReason: 'error' }, { stopReason: 'aborted' }]) {
+    const s = await quietSession(t);
+    await s.answered('First.');
+    const firstItems = (await s.history())[0][1];
+    await s.quiet('noted', options);
+    const live = s.live();
+    assert.equal(live.filter(([kind]) => kind === 'started').length, 2, JSON.stringify(options));
+    const history = await s.history();
+    assert.deepEqual(history[0][1], firstItems, JSON.stringify(options));
+    assert.deepEqual(history, s.shown());
+  }
+});
+
+test('a session without message_user shows every turn as before', async t => {
+  const s = await setup(t);
+  const { rpc, client } = s;
+  rpc.emit({ type: 'agent_start' });
+  // Shown at once, before it answers.
+  await waitFor(() => client.records.some(r => r.method === 'turn/started'), 'turn started');
+  rpc.notice('n1', { customType: 'note', content: 'hello' });
+  rpc.answer('a1', 'noted');
+  rpc.emit({ type: 'agent_settled' });
+  await client.notification('turn/completed');
+});
+
+test('a waiting turn the user writes to shows, with the input in it, and live matches history', async t => {
+  const s = await quietSession(t);
+  const { rpc, client, id } = s;
+  await s.answered('First.');
+  rpc.emit({ type: 'agent_start' });
+  rpc.notice('n9', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+  rpc.answer('b9', 'working');
+  assert.equal(s.live().filter(([kind]) => kind === 'started').length, 1);
+  rpc.onRequest = type => { if (type === 'steer') rpc.user('u9', 'and this'); };
+  const { turn } = await client.request('turn/start', { threadId: id, clientUserMessageId: 'c9', input: [{ type: 'text', text: 'and this' }] });
+  assert.equal(s.live().filter(([kind]) => kind === 'started').at(-1)[1], turn.id);
+  rpc.answer('a9', 'done');
+  rpc.emit({ type: 'agent_settled' });
+  await client.notification('turn/completed', p => p.turn.id === turn.id);
+  await waitFor(() => !s.protocol.active.has(id), 'settled');
+  const history = await s.history();
+  assert.equal(history.length, 2);
+  assert.ok(history[1][1].includes('userMessage'));
+  assert.deepEqual(history, s.shown());
+});
+
+test('a quiet turn keeps the time of the turn it shows in, and reads after a reconnect match', async t => {
+  const s = await quietSession(t);
+  await s.answered('First.');
+  const [turn] = (await s.client.request('thread/turns/list', { threadId: s.id, itemsView: 'full' })).data;
+  await new Promise(r => setTimeout(r, 1100));
+  await s.quiet('noted');
+  const [after] = (await s.client.request('thread/turns/list', { threadId: s.id, itemsView: 'full' })).data;
+  assert.deepEqual([after.startedAt, after.completedAt, after.durationMs], [turn.startedAt, turn.completedAt, turn.durationMs]);
+  // A client that connects again reads the same.
+  const again = phone(s.protocol);
+  const resumed = await again.request('thread/resume', { threadId: s.id });
+  assert.deepEqual(resumed.thread.turns.map(t => [t.id, t.items.map(i => i.text ?? i.type)]), await s.history());
+});
+
+test('joining a host while a quiet turn runs waits for it, and it shows in the turn that answered', async t => {
+  const s = await quietSession(t, { running: rpc => {
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    rpc.user('u1', 'ask');
+    rpc.message('c1', messageUserCall('m1', 'First.'));
+    rpc.message('r1', messageUserResult('m1', 'First.'));
+    rpc.answer('a1', 'record');
+    rpc.notice('n2', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+  } });
+  const { rpc } = s;
+  rpc.answer('a2', 'noted');
+  rpc.emit({ type: 'agent_settled' });
+  await waitFor(() => !s.protocol.active.has(s.id), 'settled');
+  assert.equal(s.live().filter(([kind]) => kind === 'started').length, 0);
+  const history = await s.history();
+  assert.equal(history.length, 1);
+  assert.ok(history[0][1].includes('noted'));
+});
