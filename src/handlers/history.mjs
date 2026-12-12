@@ -83,7 +83,7 @@ export const historyHandlers = {
     const occurrences = [];
     const needle = params.searchTerm.toLowerCase();
     for (const turn of turns) {
-      const final = turn.items.findLast(item => item.type === 'agentMessage' && item.text.trim());
+      const final = turn.items.findLast(item => item.type === 'agentMessage');
       for (const item of turn.items) {
         const text = item.type === 'userMessage'
           ? item.content.filter(block => block.type === 'text').map(block => block.text).join('')

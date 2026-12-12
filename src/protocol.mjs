@@ -5,7 +5,7 @@ import * as sessionTrash from './trash.mjs';
 import { Attachments } from './attachments.mjs';
 import { ImagePreviews } from './image-previews.mjs';
 import { schemaViolation } from './schema.mjs';
-import { seconds, modelKey, invalid, quietTurn, skippedAnswer } from './codex.mjs';
+import { seconds, modelKey, invalid } from './codex.mjs';
 import { historyCursor } from './pages.mjs';
 import { configHandlers } from './handlers/config.mjs';
 import { execHandlers } from './handlers/exec.mjs';
@@ -324,12 +324,9 @@ export class Protocol {
         const id = mapped !== lastMapped ? mapped : projection.answers.has(projected.id) ? projected.id : last.id;
         lastMapped = mapped;
         const status = projected.status === 'inProgress' && id !== active?.turn.id ? 'interrupted' : projected.status;
-        const quiet = projection.quiet?.get(projected);
-        if (last?.id === id) Object.assign(last, { items: [...last.items, ...items], status, error: projected.error, completedAt: projected.completedAt }, quiet === undefined ? {} : { quiet });
-        else merged.push({ ...projected, id, items, status, ...(quiet === undefined ? {} : { quiet }) });
+        if (last?.id === id) Object.assign(last, { items: [...last.items, ...items], status, error: projected.error, completedAt: projected.completedAt });
+        else merged.push({ ...projected, id, items, status });
       }
-      // A finished turn of a session that speaks through message_user, which said nothing that way, ends as it did live.
-      merged = merged.map(({ quiet, ...turn }) => quiet && turn.id !== active?.turn.id && turn.status === 'completed' && quietTurn(turn.items) ? { ...turn, items: [...turn.items, skippedAnswer(turn.id)] } : turn);
     }
     // Avoid keeping off-branch entries alive after the history snapshot is evicted.
     const source = sameEntries ? current.entries : new WeakRef(entries);
