@@ -1229,3 +1229,69 @@ test('a compaction that starts while a quiet turn looks for where to show comple
   await waitFor(() => !protocol.active.has(id), 'finished');
   assert.ok(client.records.some(r => r.method === 'item/completed' && r.params.item.type === 'contextCompaction'), JSON.stringify(s.live()));
 });
+
+test('joining a run an Agent message woke after an answer joins that run, not the answered turn', async t => {
+  const s = await quietSession(t, { running: rpc => {
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    rpc.user('u1', 'ask');
+    rpc.message('c1', messageUserCall('m1', 'Old answer'));
+    rpc.message('r1', messageUserResult('m1', 'Old answer'));
+    rpc.answer('a1', 'record');
+    rpc.notice('n2', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+  } });
+  const { rpc } = s;
+  rpc.message('c2', messageUserCall('m2', 'New answer'));
+  rpc.message('r2', messageUserResult('m2', 'New answer'));
+  rpc.answer('a2', 'record 2');
+  rpc.emit({ type: 'agent_settled' });
+  await waitFor(() => !s.protocol.active.has(s.id), 'settled');
+  const history = await s.history();
+  assert.deepEqual(history.map(([, items]) => items.filter(i => /answer/.test(i))), [['Old answer'], ['New answer']]);
+  assert.ok(!s.live().some(([turnId, value]) => turnId === history[0][0] && /New answer/.test(value)), JSON.stringify(s.live()));
+});
+
+test('joining a quiet turn while its tool runs shows the tool when it ends', async t => {
+  const s = await quietSession(t, { running: rpc => {
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    rpc.user('u1', 'ask');
+    rpc.message('c1', messageUserCall('m1', 'First.'));
+    rpc.message('r1', messageUserResult('m1', 'First.'));
+    rpc.answer('a1', 'record');
+    rpc.notice('n2', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+    rpc.message('b2', { role: 'assistant', content: [{ type: 'toolCall', id: 't2', name: 'bash', arguments: { command: 'true' } }], stopReason: 'toolUse', timestamp: Date.now() });
+  } });
+  const { rpc, client } = s;
+  rpc.emit({ type: 'tool_execution_end', toolCallId: 't2', toolName: 'bash', result: { content: [{ type: 'text', text: 'ok' }] }, isError: false });
+  rpc.message('tr2', { role: 'toolResult', toolCallId: 't2', toolName: 'bash', content: [{ type: 'text', text: 'ok' }], isError: false, timestamp: Date.now() });
+  rpc.answer('a2', 'noted');
+  rpc.emit({ type: 'agent_settled' });
+  await waitFor(() => !s.protocol.active.has(s.id), 'settled');
+  const tools = client.records.filter(r => r.method === 'item/completed' && r.params.item.type === 'commandExecution').map(r => r.params.item);
+  assert.deepEqual(tools.map(i => [i.status, i.aggregatedOutput]), [['completed', 'ok']]);
+});
+
+test('an item of a waiting turn stays with it after another turn starts', async t => {
+  const s = await quietSession(t);
+  const { rpc, protocol, client, id } = s;
+  await s.answered('First.');
+  rpc.emit({ type: 'agent_start' });
+  rpc.notice('n7', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+  const waiting = protocol.active.get(id);
+  protocol.active.set(id, { rpc, turn: { id: 'other' } });
+  const before = client.records.length;
+  protocol.notify(id, 'item/completed', { threadId: id, turnId: waiting.turn.id, item: { type: 'agentMessage', id: 'late', text: 'late', phase: 'commentary', memoryCitation: null }, completedAtMs: 0 });
+  assert.equal(client.records.length, before);
+  assert.ok(waiting.deferred.some(([, params]) => params.item?.id === 'late'));
+  protocol.active.set(id, waiting);
+});
+
+test('input for a waiting turn may not change its workspace or model', async t => {
+  const s = await quietSession(t);
+  const { rpc, client, id } = s;
+  await s.answered('First.');
+  rpc.emit({ type: 'agent_start' });
+  rpc.notice('n7', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+  assert.equal((await client.raw('turn/start', { threadId: id, cwd: '/elsewhere', input: [{ type: 'text', text: 'x' }] })).error?.code, -32602);
+  assert.equal((await client.raw('turn/start', { threadId: id, model: 'other/model', input: [{ type: 'text', text: 'x' }] })).error?.code, -32602);
+  assert.ok(!rpc.requests.includes('steer') && !rpc.requests.includes('set_model'));
+});

@@ -33,7 +33,7 @@ export class Protocol {
       history: { ...history, projectTurns: (e, o) => history.projectTurns(e, previewed(o)), projectHistory: (e, o) => history.projectHistory(e, previewed(o)) },
       loaded: new Map(), opening: new Map(), catalog: new Map(), diskIds: new Set(), probes: new Map(),
       inputEligibility: new Map(), subscribers: new Map(), notificationFilters: new Map(), notificationBarriers: new Map(),
-      turnHolds: new Map(), mutating: new Set(), mutationQueues: new Map(), active: new Map(), execProcesses: new Map(),
+      turnHolds: new Map(), waiting: new Map(), mutating: new Set(), mutationQueues: new Map(), active: new Map(), execProcesses: new Map(),
       searches: new Map(), meta: { archives: {}, entries: {}, parents: {} }, runningAgents: new Map(), entryReads: new WeakMap(),
       projections: new Map(), metaRevision: 0, saving: Promise.resolve(), lastUsed: new Map(), inUse: new Map(),
       probeUsed: new Map(), releases: new Map(),
@@ -88,8 +88,8 @@ export class Protocol {
 
   notify(threadId, method, params, slot = params.turnId ?? params.turn?.id) {
     // A turn of a session that speaks through message_user, which no user started, waits to show until it answers.
-    const waiting = this.active.get(threadId);
-    if (waiting?.deferred && (params.turnId ?? params.turn?.id) === waiting.turn.id) return waiting.deferred.push([method, structuredClone(params)]);
+    const waiting = this.waiting.get(params.turnId ?? params.turn?.id);
+    if (waiting?.deferred && waiting.rpc.id === threadId) return waiting.deferred.push([method, structuredClone(params)]);
     const hold = this.turnHolds.get(threadId);
     if (hold && (hold.turns.find(t => t.id === slot) ?? hold.turns.at(-1)) !== hold.turns[0]) return hold.pending.push([method, structuredClone(params)]);
     const listeners = threadId == null ? new Set([...this.notificationFilters.keys(), ...[...this.subscribers.values()].flatMap(s => [...s])]) : this.subscribers.get(threadId) ?? [];

@@ -104,7 +104,7 @@ export const turnsMethods = {
     this.active.set(rpc.id, active);
     // In a session that speaks through message_user, a turn no user started shows once it answers or the user joins it; if
     // it answers nothing, its items show in the latest turn that answered (finish).
-    if (defer && rpc.loadout?.capable) active.deferred = [];
+    if (defer && rpc.loadout?.capable) { active.deferred = []; this.waiting.set(turnId, active); }
     this.turnHolds.get(rpc.id)?.turns.push({ id: turnId });
     if (notify) {
       this.notify(rpc.id, 'thread/status/changed', { threadId: rpc.id, status: { type: 'active', activeFlags: [] } });
@@ -117,16 +117,17 @@ export const turnsMethods = {
   showTurn(active) {
     const events = active.deferred;
     if (!events) return;
-    active.deferred = undefined;
+    active.deferred = undefined; this.waiting.delete(active.turn.id);
     for (const [method, params] of events) this.notify(active.rpc.id, method, params);
   },
 
   /** The latest turn that answered, where a waiting turn that answered nothing shows. */
   async quietTarget(active) {
     if (!active.deferred || active.interrupted || active.error || !active.quiet || active.told !== undefined || active.turn.items.some(i => i.type === 'userMessage')) return;
-    // Not a turn that came after it.
+    const turns = await this.turns(active.rpc.id);
+    // Not a turn that came after it, as of now.
     const after = new Set(); for (let t = active; t; t = t.next) after.add(t.turn.id);
-    return (await this.turns(active.rpc.id)).findLast(t => !after.has(t.id) && answered(t.items))?.id;
+    return turns.findLast(t => !after.has(t.id) && answered(t.items))?.id;
   },
 
   finishSafe(active) { void this.finish(active).catch(e => { active.error = e.message; this.finishNotification(active); }); },
@@ -142,6 +143,8 @@ export const turnsMethods = {
     // One that is ending ends first, as it may fold or show.
     while (waiting?.deferred && waiting.finishing) { await waiting.finishing.catch(() => {}); waiting = this.active.get(p.threadId); }
     if (waiting?.deferred) {
+      workspaceSettings(p, waiting.rpc.cwd); providerSettings(p, waiting.rpc);
+      await this.applyRpcSettings(waiting.rpc, p.model, effort, { checkActive: true });
       await turnsHandlers['turn/steer'].call(this, { threadId: p.threadId, expectedTurnId: waiting.turn.id, input: p.input, clientUserMessageId: p.clientUserMessageId }, emit);
       this.showTurn(waiting);
       return structuredClone(turnView(waiting.turn, 'notLoaded'));
@@ -269,10 +272,12 @@ export const turnsMethods = {
     const { entries, leafId } = await this.rpcEntries(rpc);
     this.rememberAgents(rpc, entries);
     if (!rpc.state.isStreaming || this.active.has(rpc.id)) return;
-    const projected = this.history.projectTurns(entries, { leafId, entryMappings: this.meta.entries });
-    const native = projected.at(-1), first = native ? entries.findIndex(e => e.id === native.id) : entries.length;
+    const history = this.history.projectHistory(entries, { leafId, entryMappings: this.meta.entries, cwd: rpc.cwd, senderThreadId: rpc.id });
+    const projected = history.turns, start = history.branch[history.start];
+    // The turn that runs starts where history's last turn does, which may show nothing yet, as after an Agent's message.
+    const native = projected.at(-1)?.id === start?.id ? projected.at(-1) : undefined, first = start ? entries.findIndex(e => e.id === start.id) : entries.length;
     const own = entries.slice(first), mine = e => e.message?.role === 'user' || (e.message?.role === 'toolResult' && toUserText(e.message.toolName, e.message.details, e.message.isError) !== undefined);
-    const active = Object.assign(this.startOperationTurn(rpc, undefined, native ? this.meta.entries[native.id]?.turnId ?? native.id : undefined, { defer: !own.some(mine) }), { external: true, priorEntries: new Set(entries.slice(0, first).map(e => e.id)) });
+    const active = Object.assign(this.startOperationTurn(rpc, undefined, start ? this.meta.entries[start.id]?.turnId ?? start.id : undefined, { defer: !own.some(mine) }), { external: true, priorEntries: new Set(entries.slice(0, first).map(e => e.id)) });
     for (const e of entries.slice(first)) {
       const m = this.meta.entries[e.id];
       if (e.message?.role === 'user') { const u = { clientId: m?.clientId ?? null, itemId: m?.itemId ?? e.id, steer: m?.steer }; active.users.push(u); active.completed.add(u.itemId); }
@@ -288,7 +293,12 @@ export const turnsMethods = {
     active.answered = Boolean(answer) && !['toolUse', 'pending'].includes(answer.message.stopReason);
     active.quiet = answer?.message.stopReason === 'stop' && rpc.loadout?.capable;
     // What it did before Remote joined, which shows with the rest of it.
-    if (active.deferred) for (const item of native?.items ?? []) if (!active.started.has(item.id)) this.emitItem(active, item);
+    if (active.deferred) for (const item of native?.items ?? []) {
+      if (active.started.has(item.id)) continue;
+      if (item.status !== 'inProgress') { this.emitItem(active, item); continue; }
+      // A tool still running ends with its own event.
+      this.startItem(active, item); active.tools.set(item.id, item);
+    }
   },
 
   nextTurn(active) {
@@ -524,7 +534,7 @@ export const turnsMethods = {
   /** Shows a finished turn that answered nothing as part of the latest turn that answered, without a turn of its own. */
   foldTurn(active) {
     const { id } = active.rpc, events = active.deferred;
-    active.deferred = undefined; active.finished = true;
+    active.deferred = undefined; active.finished = true; this.waiting.delete(active.turn.id);
     if (this.active.get(id) === active) this.active.delete(id);
     for (const [method, params] of events) if (method.startsWith('item/')) this.notify(id, method, { ...params, turnId: active.foldInto }, active.turn.id);
     if (!this.active.has(id)) this.notify(id, 'thread/status/changed', { threadId: id, status: { type: this.loaded.has(id) ? 'idle' : 'notLoaded' } });
@@ -546,7 +556,7 @@ export const turnsMethods = {
 
   finishNotification(active, split = false) {
     if (active.finished || (active.split && !split)) return;
-    if (active.foldInto && active.deferred) return this.foldTurn(active);
+    if (active.foldInto && active.deferred && !active.interrupted && !active.error) return this.foldTurn(active);
     this.showTurn(active);
     active.finished = true;
     active.turn.status = active.interrupted ? 'interrupted' : active.error ? 'failed' : 'completed';
