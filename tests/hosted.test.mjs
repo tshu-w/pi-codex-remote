@@ -971,3 +971,24 @@ test('joining a host mid-turn takes no answer from an earlier turn that shares i
     assert.deepEqual(await runMidTurnMessageUser(t, { u1: { turnId: 't1', itemId: 'u1' }, u2 }, 'Next'), ['Second.\n\nThird.']);
   }
 });
+
+test('archiving a thread whose session is gone succeeds, so the app drops it', async t => {
+  const { client } = await setup(t);
+  const gone = '01a1a514-0000-7000-8000-0000000000ff';
+  assert.deepEqual(await client.request('thread/archive', { threadId: gone }), {});
+  await client.notification('thread/archived', params => params.threadId === gone);
+});
+
+test('archiving needs a thread ID, and looks again for a session a scan in progress missed', async t => {
+  const { client, protocol } = await setup(t);
+  assert.equal((await client.raw('thread/archive', {})).error.code, -32602);
+  // A scan that started before the session was written misses it; the archive looks again and finds it.
+  const late = '01a1a514-0000-7000-8000-0000000000fe';
+  const list = protocol.history.listSessions;
+  let scans = 0;
+  protocol.history.listSessions = async (...args) => { const found = await list(...args); return ++scans > 1 ? [...found, { ...found[0], id: late, isSubAgent: true }] : found; };
+  protocol.catalogStale = true;
+  const scanning = protocol.discover();
+  assert.equal((await client.raw('thread/archive', { threadId: late })).error?.message, 'Sub-agent threads are read-only in Codex Remote.');
+  await scanning;
+});

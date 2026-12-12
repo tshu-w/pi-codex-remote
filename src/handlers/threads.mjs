@@ -407,7 +407,13 @@ export const threadsMethods = {
   },
 
   async archive(threadId) {
-    await this.discover(); await this.thread(threadId);
+    reqStr(threadId, 'threadId');
+    await this.discover();
+    // A scan that read the sessions before its file was written may miss it: one more, started after.
+    if (!this.catalog.has(threadId)) { await this.discovery?.catch(() => {}); await this.discover(); }
+    // A thread whose session is gone, as one deleted outside Remote, is as good as archived: the app drops it.
+    if (!this.catalog.has(threadId)) return {};
+    await this.thread(threadId);
     const r = this.catalog.get(threadId);
     if (r?.isSubAgent) throw invalid('Sub-agent threads are read-only in Codex Remote.');
     if (this.isArchived(threadId)) return {};
