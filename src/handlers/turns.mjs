@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { commandOutputDelta, noticeItems, toolItem, updateToolItem } from '../items.mjs';
 import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, messageUserLoadout, toldSoFar, toUserText } from '../codex.mjs';
-import { answered, summaryAnswers, turnView } from '../pages.mjs';
+import { quietHost, summaryAnswers, turnView } from '../pages.mjs';
 import { activeBranch, runningAgents, sessionAgents } from '../history.mjs';
 
 function normalizeTurnParams(p) {
@@ -121,12 +121,13 @@ export const turnsMethods = {
     for (const [method, params] of events) this.notify(active.rpc.id, method, params);
   },
 
-  /** The latest turn that answered, where a waiting turn that answered nothing shows. */
+  /** The preceding visible turn that can hold a waiting turn that answered nothing. */
   async quietTarget(active) {
     if (!active.deferred || active.interrupted || active.error || !active.quiet || active.told !== undefined || active.turn.items.some(i => i.type === 'userMessage')) return;
     // As history had it before the turn, whatever came after it since.
     const first = (await this.rpcEntries(active.rpc)).entries.find(e => active.priorEntries && !active.priorEntries.has(e.id));
-    return first && (await this.turnsBefore(active.rpc.id, first.id)).findLast(t => answered(t.items))?.id;
+    const prev = first && (await this.turnsBefore(active.rpc.id, first.id)).at(-1);
+    return quietHost(prev) ? prev.id : undefined;
   },
 
   finishSafe(active) { void this.finish(active).catch(e => { active.error = e.message; this.finishNotification(active); }); },

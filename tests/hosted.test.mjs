@@ -1010,6 +1010,14 @@ async function quietSession(t, options) {
     rpc.answer(`a${k}`, `record ${k}`);
     await settle();
   };
+  // A turn the user started in Pi's terminal that finished without calling message_user.
+  s.userComment = async text => {
+    const k = ++n;
+    rpc.emit({ type: 'agent_start' });
+    rpc.user(`u${k}`, `ask ${k}`);
+    rpc.answer(`a${k}`, text);
+    await settle();
+  };
   // A turn an Agent's message woke, which only writes a record and reads a file.
   s.quiet = async (record, { stopReason = 'stop', answer } = {}) => {
     const k = ++n;
@@ -1067,6 +1075,22 @@ test('quiet turns in a row show in the same answered turn, and one before any an
   const history = await s.history();
   assert.deepEqual(history, s.shown());
   assert.deepEqual(history.map(([, items]) => items.filter(i => ['opening', 'one', 'two'].includes(i))), [['opening'], ['one', 'two']]);
+});
+
+test('a quiet turn after a user turn without message_user shows in that user turn, and never jumps back across a failed turn', async t => {
+  const s = await quietSession(t);
+  await s.answered('First.');
+  await s.userComment('plain reply');
+  await s.quiet('after user');
+  await s.quiet('failed', { stopReason: 'error' });
+  await s.quiet('after fail');
+  const history = await s.history();
+  assert.deepEqual(history, s.shown());
+  assert.equal(history.length, 4);
+  assert.ok(!history[0][1].includes('after user') && !history[0][1].includes('after fail'));
+  assert.ok(history[1][1].includes('plain reply') && history[1][1].includes('after user'));
+  assert.ok(history[2][1].includes('failed') && !history[2][1].includes('after fail'));
+  assert.ok(history[3][1].includes('after fail'));
 });
 
 test('a quiet turn that comes to answer, fails or is interrupted shows as its own turn, with nothing in the turn before', async t => {

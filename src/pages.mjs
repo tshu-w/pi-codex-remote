@@ -63,19 +63,21 @@ export function turnView(turn, itemsView = 'summary') {
 /** Whether a turn answered: it has a final answer with text. */
 export const answered = items => items.some(i => i.type === 'agentMessage' && i.phase === 'final_answer' && i.text.trim());
 
+/** Whether a visible turn can hold following quiet turns. */
+export const quietHost = turn => turn?.status === 'completed' && (answered(turn.items) || turn.items.some(i => i.type === 'userMessage'));
+
 /**
  * A finished turn of a session that speaks through message_user, which no user started and which answered nothing, shows as
- * part of the latest turn before it that answered, as it did live; without one, as a turn of its own. `quiet` marks the turns
- * whose run stopped in such a session; the turn that runs is never folded.
+ * part of the immediately preceding visible turn when that turn completed and answered or was started by the user; otherwise
+ * as a turn of its own. `quiet` marks the turns whose run stopped in such a session; the turn that runs is never folded.
  */
 export function foldQuietTurns(turns, quiet, activeId) {
   const shown = [];
-  let target;
   for (const turn of turns) {
-    const fold = target && quiet.get(turn) && turn.id !== activeId && turn.status === 'completed' && !turn.items.some(i => i.type === 'userMessage') && !answered(turn.items);
-    if (fold) { target.items = [...target.items, ...turn.items]; continue; }
+    const host = shown.at(-1);
+    const fold = quietHost(host) && quiet.get(turn) && turn.id !== activeId && turn.status === 'completed' && !turn.items.some(i => i.type === 'userMessage') && !answered(turn.items);
+    if (fold) { host.items = [...host.items, ...turn.items]; continue; }
     shown.push(turn);
-    if (answered(turn.items)) target = turn;
   }
   return shown;
 }
