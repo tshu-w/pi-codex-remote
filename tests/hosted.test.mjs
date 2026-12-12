@@ -1148,3 +1148,84 @@ test('joining a host while a quiet turn runs waits for it, and it shows in the t
   assert.equal(history.length, 1);
   assert.ok(history[0][1].includes('noted'));
 });
+
+test('a quiet turn a notice split from the run shows in the turn before it, not the one after that answers', async t => {
+  const s = await quietSession(t);
+  const { rpc, client } = s;
+  await s.answered('First.');
+  const [first] = (await s.history()).map(([id]) => id);
+  rpc.emit({ type: 'agent_start' });
+  rpc.notice('n7', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+  rpc.answer('q7', 'noted');
+  // A notice the run takes after that answer starts the next turn, which answers.
+  rpc.notice('n8', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nmore\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+  rpc.message('c8', messageUserCall('m8', 'Second.'));
+  rpc.message('r8', messageUserResult('m8', 'Second.'));
+  rpc.answer('a8', 'record 8');
+  rpc.emit({ type: 'agent_settled' });
+  await waitFor(() => client.records.filter(r => r.method === 'turn/completed').length === 2 && !s.protocol.active.has(s.id), 'settled');
+  const live = s.live();
+  const noted = live.findIndex(([, value]) => value === 'noted');
+  assert.equal(live[noted][0], first);
+  // It shows before the next turn starts.
+  assert.ok(noted < live.findLastIndex(([kind]) => kind === 'started'), JSON.stringify(live));
+  assert.deepEqual(await s.history(), s.shown());
+});
+
+test('joining a quiet turn after it ran a tool shows that tool live in the turn that answered', async t => {
+  const s = await quietSession(t, { running: rpc => {
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    rpc.user('u1', 'ask');
+    rpc.message('c1', messageUserCall('m1', 'First.'));
+    rpc.message('r1', messageUserResult('m1', 'First.'));
+    rpc.answer('a1', 'record');
+    rpc.notice('n2', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+    rpc.message('b2', { role: 'assistant', content: [{ type: 'toolCall', id: 't2', name: 'bash', arguments: { command: 'true' } }], stopReason: 'toolUse', timestamp: Date.now() });
+    rpc.message('tr2', { role: 'toolResult', toolCallId: 't2', toolName: 'bash', content: [{ type: 'text', text: 'ok' }], isError: false, timestamp: Date.now() });
+  } });
+  const { rpc } = s;
+  rpc.answer('a2', 'noted');
+  rpc.emit({ type: 'agent_settled' });
+  await waitFor(() => !s.protocol.active.has(s.id), 'settled');
+  assert.deepEqual(s.shown().map(([, items]) => items), [['commandExecution', 'noted']]);
+  const history = await s.history();
+  assert.deepEqual(history[0][1].slice(-2), ['commandExecution', 'noted']);
+});
+
+test('input the user sends while a quiet turn ends waits for it, then starts its own turn', async t => {
+  const s = await quietSession(t);
+  const { rpc, client, id } = s;
+  await s.answered('First.');
+  rpc.emit({ type: 'agent_start' });
+  rpc.notice('n7', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+  rpc.answer('q7', 'noted');
+  rpc.emit({ type: 'agent_settled' });
+  const { turn } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'next' }] });
+  const live = s.live();
+  assert.equal(live.filter(([kind]) => kind === 'started').length, 2, JSON.stringify(live));
+  assert.notEqual(live.find(([, value]) => value === 'noted')[0], turn.id);
+});
+
+test('a compaction that starts while a quiet turn looks for where to show completes in it', async t => {
+  const s = await quietSession(t);
+  const { rpc, client, protocol, id } = s;
+  await s.answered('First.');
+  rpc.emit({ type: 'agent_start' });
+  rpc.notice('n7', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+  rpc.answer('q7', 'noted');
+  let started = false;
+  rpc.onRequest = type => {
+    if (type !== 'get_entries' || started || !new Error().stack.includes('quietTarget')) return;
+    started = true;
+    rpc.state.isCompacting = true;
+    rpc.emit({ type: 'compaction_start' });
+  };
+  rpc.emit({ type: 'agent_settled' });
+  await waitFor(() => started, 'compaction started');
+  await tick(); await tick();
+  const entry = rpc.append({ type: 'compaction', id: 'cmp7', summary: 'S', firstKeptEntryId: 'q7', tokensBefore: 1 });
+  rpc.state.isCompacting = false;
+  rpc.emit({ type: 'compaction_end', result: { summary: entry.summary, firstKeptEntryId: entry.firstKeptEntryId, tokensBefore: 1 } });
+  await waitFor(() => !protocol.active.has(id), 'finished');
+  assert.ok(client.records.some(r => r.method === 'item/completed' && r.params.item.type === 'contextCompaction'), JSON.stringify(s.live()));
+});

@@ -86,12 +86,12 @@ export class Protocol {
 
   safeEmit(emit, message) { try { emit(message); } catch { this.disconnect(emit); } }
 
-  notify(threadId, method, params) {
+  notify(threadId, method, params, slot = params.turnId ?? params.turn?.id) {
     // A turn of a session that speaks through message_user, which no user started, waits to show until it answers.
     const waiting = this.active.get(threadId);
     if (waiting?.deferred && (params.turnId ?? params.turn?.id) === waiting.turn.id) return waiting.deferred.push([method, structuredClone(params)]);
     const hold = this.turnHolds.get(threadId);
-    if (hold && (hold.turns.find(t => t.id === (params.turnId ?? params.turn?.id)) ?? hold.turns.at(-1)) !== hold.turns[0]) return hold.pending.push([method, structuredClone(params)]);
+    if (hold && (hold.turns.find(t => t.id === slot) ?? hold.turns.at(-1)) !== hold.turns[0]) return hold.pending.push([method, structuredClone(params)]);
     const listeners = threadId == null ? new Set([...this.notificationFilters.keys(), ...[...this.subscribers.values()].flatMap(s => [...s])]) : this.subscribers.get(threadId) ?? [];
     const barrier = this.notificationBarriers.get(threadId);
     checkSchema({ method, params });

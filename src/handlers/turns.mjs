@@ -124,7 +124,9 @@ export const turnsMethods = {
   /** The latest turn that answered, where a waiting turn that answered nothing shows. */
   async quietTarget(active) {
     if (!active.deferred || active.interrupted || active.error || !active.quiet || active.told !== undefined || active.turn.items.some(i => i.type === 'userMessage')) return;
-    return (await this.turns(active.rpc.id)).findLast(t => t.id !== active.turn.id && answered(t.items))?.id;
+    // Not a turn that came after it.
+    const after = new Set(); for (let t = active; t; t = t.next) after.add(t.turn.id);
+    return (await this.turns(active.rpc.id)).findLast(t => !after.has(t.id) && answered(t.items))?.id;
   },
 
   finishSafe(active) { void this.finish(active).catch(e => { active.error = e.message; this.finishNotification(active); }); },
@@ -136,10 +138,12 @@ export const turnsMethods = {
     if (p.model) modelIdentity(p.model);
     if (emit) this.subscribe(p.threadId, emit);
     // A turn waiting to show takes the user's input as its own, and shows.
-    const waiting = this.active.get(p.threadId);
+    let waiting = this.active.get(p.threadId);
+    // One that is ending ends first, as it may fold or show.
+    while (waiting?.deferred && waiting.finishing) { await waiting.finishing.catch(() => {}); waiting = this.active.get(p.threadId); }
     if (waiting?.deferred) {
-      this.showTurn(waiting);
       await turnsHandlers['turn/steer'].call(this, { threadId: p.threadId, expectedTurnId: waiting.turn.id, input: p.input, clientUserMessageId: p.clientUserMessageId }, emit);
+      this.showTurn(waiting);
       return structuredClone(turnView(waiting.turn, 'notLoaded'));
     }
     if (this.active.has(p.threadId)) throw invalid('Thread is already running. Use turn/steer.');
@@ -283,6 +287,8 @@ export const turnsMethods = {
     const answer = entries.slice(first).findLast(e => e.message?.role === 'assistant');
     active.answered = Boolean(answer) && !['toolUse', 'pending'].includes(answer.message.stopReason);
     active.quiet = answer?.message.stopReason === 'stop' && rpc.loadout?.capable;
+    // What it did before Remote joined, which shows with the rest of it.
+    if (active.deferred) for (const item of native?.items ?? []) if (!active.started.has(item.id)) this.emitItem(active, item);
   },
 
   nextTurn(active) {
@@ -504,11 +510,13 @@ export const turnsMethods = {
           this.recordUsers(active, (await this.rpcEntries(active.rpc)).entries);
           await this.saveMetadata();
         }
+        if (!busy() && inputs === active.inputs && active.deferred) {
+          active.foldInto = await this.quietTarget(active);
+          await active.rpc.refresh();
+        }
       } while (!busy() && inputs !== active.inputs);
       if (active.rpc.state.isStreaming) return;
       if (busy()) { active.finishAfterCompaction = true; return; }
-      active.foldInto = await this.quietTarget(active);
-      if (active.rpc.state.isStreaming) return;
       this.finishNotification(active);
     })().finally(() => { active.finishing = undefined; }));
   },
@@ -518,7 +526,7 @@ export const turnsMethods = {
     const { id } = active.rpc, events = active.deferred;
     active.deferred = undefined; active.finished = true;
     if (this.active.get(id) === active) this.active.delete(id);
-    for (const [method, params] of events) if (method.startsWith('item/')) this.notify(id, method, { ...params, turnId: active.foldInto });
+    for (const [method, params] of events) if (method.startsWith('item/')) this.notify(id, method, { ...params, turnId: active.foldInto }, active.turn.id);
     if (!this.active.has(id)) this.notify(id, 'thread/status/changed', { threadId: id, status: { type: this.loaded.has(id) ? 'idle' : 'notLoaded' } });
     this.releaseTurn(active);
     this.queueFinished(active);
