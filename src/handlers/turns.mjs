@@ -124,10 +124,9 @@ export const turnsMethods = {
   /** The latest turn that answered, where a waiting turn that answered nothing shows. */
   async quietTarget(active) {
     if (!active.deferred || active.interrupted || active.error || !active.quiet || active.told !== undefined || active.turn.items.some(i => i.type === 'userMessage')) return;
-    const turns = await this.turns(active.rpc.id);
-    // Not a turn that came after it, as of now.
-    const after = new Set(); for (let t = active; t; t = t.next) after.add(t.turn.id);
-    return turns.findLast(t => !after.has(t.id) && answered(t.items))?.id;
+    // As history had it before the turn, whatever came after it since.
+    const first = (await this.rpcEntries(active.rpc)).entries.find(e => active.priorEntries && !active.priorEntries.has(e.id));
+    return first && (await this.turnsBefore(active.rpc.id, first.id)).findLast(t => answered(t.items))?.id;
   },
 
   finishSafe(active) { void this.finish(active).catch(e => { active.error = e.message; this.finishNotification(active); }); },
@@ -296,8 +295,10 @@ export const turnsMethods = {
     if (active.deferred) for (const item of native?.items ?? []) {
       if (active.started.has(item.id)) continue;
       if (item.status !== 'inProgress') { this.emitItem(active, item); continue; }
-      // A tool still running ends with its own event.
+      // A tool still running ends with its own event, with the call it was made with.
       this.startItem(active, item); active.tools.set(item.id, item);
+      const call = entries.flatMap(e => e.message?.role === 'assistant' ? e.message.content ?? [] : []).find(b => b.type === 'toolCall' && b.id === item.id);
+      if (call) (active.toolInputs ??= new Map()).set(item.id, { name: call.name, args: call.arguments });
     }
   },
 

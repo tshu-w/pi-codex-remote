@@ -238,6 +238,35 @@ export class Protocol {
     return history;
   }
 
+/** Pi's turns as Codex shows them: those of a Remote turn as one, and quiet ones in the turn that answered before them. */
+  mergeTurns(projection, active) {
+    const deferred = Boolean(active?.deferred);
+    let merged = [], lastMapped;
+    const quiet = new WeakMap();
+    for (const p of projection.turns) {
+      // A turn still waiting to show, as live.
+      if (deferred && active.priorEntries && !active.priorEntries.has(p.id)) continue;
+      const items = p.items.map(item => {
+        const m = this.meta.entries[item.id], clientId = item.type === 'userMessage' && m?.clientId ? m.clientId : item.clientId;
+        return (m?.itemId ?? item.id) === item.id && clientId === item.clientId ? item : { ...item, id: m?.itemId ?? item.id, ...(item.type === 'userMessage' ? { clientId } : {}) };
+      });
+      const last = merged.at(-1), mapped = this.meta.entries[p.id]?.turnId ?? p.id;
+      const id = mapped !== lastMapped ? mapped : projection.answers.has(p.id) ? p.id : last.id;
+      lastMapped = mapped;
+      const status = p.status === 'inProgress' && id !== active?.turn.id ? 'interrupted' : p.status;
+      last?.id === id ? Object.assign(last, { items: [...last.items, ...items], status, error: p.error, completedAt: p.completedAt }) : merged.push({ ...p, id, items, status });
+      if (projection.quiet?.has(p)) quiet.set(merged.at(-1), projection.quiet.get(p));
+    }
+    return foldQuietTurns(merged, quiet, active?.turn.id);
+  }
+
+  /** The turns before entry `before`, as they showed then. */
+  async turnsBefore(threadId, before) {
+    const rpc = this.loaded.get(threadId), { entries } = await this.entries(threadId), cut = entries.findIndex(e => e.id === before);
+    if (cut < 0) return [];
+    return this.mergeTurns(this.history.projectHistory(entries.slice(0, cut), { leafId: entries[cut].parentId, entryMappings: this.meta.entries, cwd: rpc?.cwd ?? this.catalog.get(threadId)?.cwd, senderThreadId: threadId }));
+  }
+
   async turns(threadId) {
     const rpc = this.loaded.get(threadId), { entries, leafId } = await this.entries(threadId);
     if (rpc) this.rememberAgents(rpc, entries);
@@ -250,25 +279,7 @@ export class Protocol {
       : this.history.projectHistory(entries, { leafId, entryMappings: this.meta.entries, cwd: rpc?.cwd ?? this.catalog.get(threadId)?.cwd, senderThreadId: threadId, previous: cur?.projection });
     const deferred = Boolean(active?.deferred);
     let merged = cur?.projection === projection && cur.activeId === active?.turn.id && cur.deferred === deferred ? cur.merged : undefined;
-    if (!merged) {
-      merged = []; let lastMapped;
-      const quiet = new WeakMap();
-      for (const p of projection.turns) {
-        // A turn still waiting to show, as live.
-        if (deferred && active.priorEntries && !active.priorEntries.has(p.id)) continue;
-        const items = p.items.map(item => {
-          const m = this.meta.entries[item.id], clientId = item.type === 'userMessage' && m?.clientId ? m.clientId : item.clientId;
-          return (m?.itemId ?? item.id) === item.id && clientId === item.clientId ? item : { ...item, id: m?.itemId ?? item.id, ...(item.type === 'userMessage' ? { clientId } : {}) };
-        });
-        const last = merged.at(-1), mapped = this.meta.entries[p.id]?.turnId ?? p.id;
-        const id = mapped !== lastMapped ? mapped : projection.answers.has(p.id) ? p.id : last.id;
-        lastMapped = mapped;
-        const status = p.status === 'inProgress' && id !== active?.turn.id ? 'interrupted' : p.status;
-        last?.id === id ? Object.assign(last, { items: [...last.items, ...items], status, error: p.error, completedAt: p.completedAt }) : merged.push({ ...p, id, items, status });
-        if (projection.quiet?.has(p)) quiet.set(merged.at(-1), projection.quiet.get(p));
-      }
-      merged = foldQuietTurns(merged, quiet, active?.turn.id);
-    }
+    merged ??= this.mergeTurns(projection, active);
     this.projections.delete(threadId);
     this.projections.set(threadId, { projection, entries: sameEntries ? cur.entries : new WeakRef(entries), leafId, metaRevision: this.metaRevision, activeId: active?.turn.id, deferred, merged });
     if (this.projections.size > 16) this.projections.delete(this.projections.keys().next().value);

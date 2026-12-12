@@ -1295,3 +1295,49 @@ test('input for a waiting turn may not change its workspace or model', async t =
   assert.equal((await client.raw('turn/start', { threadId: id, model: 'other/model', input: [{ type: 'text', text: 'x' }] })).error?.code, -32602);
   assert.ok(!rpc.requests.includes('steer') && !rpc.requests.includes('set_model'));
 });
+
+test('joining a quiet turn while it edits a file shows the edit as one when it ends', async t => {
+  const s = await quietSession(t, { running: rpc => {
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    rpc.user('u1', 'ask');
+    rpc.message('c1', messageUserCall('m1', 'First.'));
+    rpc.message('r1', messageUserResult('m1', 'First.'));
+    rpc.answer('a1', 'record');
+    rpc.notice('n2', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+    rpc.message('b2', { role: 'assistant', content: [{ type: 'toolCall', id: 't2', name: 'edit', arguments: { path: 'a.txt', edits: [{ oldText: 'a', newText: 'b' }] } }], stopReason: 'toolUse', timestamp: Date.now() });
+  } });
+  const { rpc, client } = s;
+  rpc.emit({ type: 'tool_execution_end', toolCallId: 't2', toolName: 'edit', result: { content: [{ type: 'text', text: 'Edited' }], details: { diff: '' } }, isError: false });
+  rpc.message('tr2', { role: 'toolResult', toolCallId: 't2', toolName: 'edit', content: [{ type: 'text', text: 'Edited' }], details: { diff: '' }, isError: false, timestamp: Date.now() });
+  rpc.answer('a2', 'noted');
+  rpc.emit({ type: 'agent_settled' });
+  await waitFor(() => !s.protocol.active.has(s.id), 'settled');
+  const live = client.records.filter(r => r.method === 'item/completed' && r.params.item.id === 't2').map(r => r.params.item.type);
+  const history = (await client.request('thread/turns/list', { threadId: s.id, itemsView: 'full' })).data.flatMap(turn => turn.items).filter(i => i.id === 't2').map(i => i.type);
+  assert.deepEqual(live, history);
+});
+
+test('a quiet turn shows in the turn before it even when the next run answers before it ends', async t => {
+  const s = await quietSession(t);
+  const { rpc, protocol, id } = s;
+  await s.answered('First.');
+  const [first] = (await s.history()).map(([turnId]) => turnId);
+  rpc.emit({ type: 'agent_start' });
+  rpc.notice('n7', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+  rpc.answer('q7', 'noted');
+  // While it looks for where to show, the next run is taken in and answers.
+  let added = false;
+  rpc.onRequest = type => {
+    if (type !== 'get_entries' || added || !new Error().stack.includes('quietTarget')) return;
+    added = true;
+    rpc.notice('n8', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nmore\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+    rpc.message('c8', messageUserCall('m8', 'Second.'));
+    rpc.message('r8', messageUserResult('m8', 'Second.'));
+    rpc.answer('a8', 'record 8');
+  };
+  rpc.emit({ type: 'agent_settled' });
+  await waitFor(() => added && !protocol.active.has(id), 'settled');
+  rpc.emit({ type: 'agent_settled' });
+  await waitFor(() => !protocol.active.has(id), 'settled again');
+  assert.equal(s.live().find(([, value]) => value === 'noted')[0], first, JSON.stringify(s.live()));
+});
