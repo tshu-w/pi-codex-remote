@@ -2,11 +2,11 @@ import { explore } from './bfs.mjs';
 
 // ============================================================================
 // Model 1A: src/remote.mjs — Frame Ack, Silent Stream Cleanup, Reconnect Replay,
-//           and closedStreams LRU Bound (sync commit: 4fa76ed)
+//           unorderedPending, and closedStreams LRU Bound (sync commit: 22e0513)
 // ============================================================================
 
 const STREAMS = ['c1\0s1', 'c2\0s1'];
-const MAX_CLOSED_STREAMS = 1; // src/remote.mjs:13 (scaled from 256; 2 streams triggers eviction)
+const MAX_CLOSED_STREAMS = 1; // src/remote.mjs:11 (scaled from 256; 2 streams triggers eviction)
 const MAX_MESSAGE = 4;        // src/remote.mjs:11 (scaled from 100 MiB)
 const MAX_SEQ = 2;
 
@@ -21,6 +21,7 @@ function cloneState1A(s) {
     connected: s.connected,
     pending: cloneMap(s.pending, (frames) => frames.map((f) => ({ ...f }))),
     pendingByStream: cloneMap(s.pendingByStream, (set) => new Set(set)),
+    unorderedPending: new Set(s.unorderedPending),
     pendingBytes: s.pendingBytes,
     sequences: new Map(s.sequences),
     incoming: new Map(s.incoming),
@@ -34,13 +35,23 @@ function cloneState1A(s) {
   };
 }
 
-function setPending(s, id, frames, mutateBug) {
+function putPending(s, id, frames, mutateBug) {
   for (const frame of s.pending.get(id) ?? []) {
-    if (mutateBug !== 'forgetSubtractOnReplace') s.pendingBytes -= frame.size;
+    if (!frames?.length || mutateBug !== 'forgetSubtractOnReplace') s.pendingBytes -= frame.size;
+  }
+  const key = id.slice(0, id.lastIndexOf('\0'));
+  if (!frames?.length) {
+    s.pending.delete(id);
+    const ids = s.pendingByStream.get(key);
+    ids?.delete(id);
+    if (ids?.size === 0) {
+      s.pendingByStream.delete(key);
+      s.unorderedPending.delete(key);
+    }
+    return;
   }
   s.pending.set(id, frames);
   for (const frame of frames) s.pendingBytes += frame.size;
-  const key = id.slice(0, id.lastIndexOf('\0'));
   if (!s.pendingByStream.has(key)) {
     s.pendingByStream.set(key, new Set());
     if (!s.streamSilent.has(key)) s.streamSilent.set(key, 0);
@@ -48,23 +59,17 @@ function setPending(s, id, frames, mutateBug) {
   s.pendingByStream.get(key).add(id);
 }
 
-function deletePending(s, id) {
-  for (const frame of s.pending.get(id) ?? []) s.pendingBytes -= frame.size;
-  s.pending.delete(id);
-  const key = id.slice(0, id.lastIndexOf('\0'));
-  const ids = s.pendingByStream.get(key);
-  ids?.delete(id);
-  if (ids?.size === 0) s.pendingByStream.delete(key);
-}
-
 function deleteStreamPending(s, key) {
-  for (const id of [...(s.pendingByStream.get(key) ?? [])]) deletePending(s, id);
+  for (const id of [...(s.pendingByStream.get(key) ?? [])]) putPending(s, id, null);
 }
 
 function pruneClosedStreams(s, mutateBug) {
   if (mutateBug === 'skipPruneClosedStreams') return;
   while (s.closedStreams.length > MAX_CLOSED_STREAMS) {
     const oldest = s.closedStreams.shift();
+    if (s.pendingByStream.has(oldest) && mutateBug !== 'skipUnorderedPendingOnEvict') {
+      s.unorderedPending.add(oldest);
+    }
     s.sequences.delete(oldest);
   }
 }
@@ -113,8 +118,9 @@ function serialize1A(s) {
     .join(';');
   const pbs = [...s.pendingByStream.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, set]) => `${k}=[${[...set].sort().join(',')}]`)
+    .map(([k, set]) => `${k}=[${[...set].join(',')}]`)
     .join(';');
+  const unord = [...s.unorderedPending].sort().join(',');
   const seqs = [...s.sequences.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}:${v}`).join(',');
   const inc = [...s.incoming.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}:${v}`).join(',');
   const cli = [...s.clients].sort().join(',');
@@ -122,7 +128,7 @@ function serialize1A(s) {
   const ss = [...s.streamSilent.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}:${v}`).join(',');
   const cs = [...s.clientSilent.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}:${v}`).join(',');
   const flags = `${s.replayMismatch ? 1 : 0}${s.ackScopeViolation ? 1 : 0}${s.expireScopeViolation ? 1 : 0}`;
-  return `${s.connected ? 1 : 0}|${s.pendingBytes}|${flags}|${pend}|${pbs}|${seqs}|${inc}|${cli}|${cls}|${ss}|${cs}`;
+  return `${s.connected ? 1 : 0}|${s.pendingBytes}|${flags}|${pend}|${pbs}|${unord}|${seqs}|${inc}|${cli}|${cls}|${ss}|${cs}`;
 }
 
 export function runRemoteBacklogModel({ mutateBug = null } = {}) {
@@ -130,6 +136,7 @@ export function runRemoteBacklogModel({ mutateBug = null } = {}) {
     connected: true,
     pending: new Map(),
     pendingByStream: new Map(),
+    unorderedPending: new Set(),
     pendingBytes: 0,
     sequences: new Map(),
     incoming: new Map(),
@@ -179,7 +186,7 @@ export function runRemoteBacklogModel({ mutateBug = null } = {}) {
           if (s.pendingBytes + addBytes > MAX_MESSAGE) continue;
           const next = cloneState1A(s);
           next.sequences.set(key, curSeq + 1);
-          setPending(next, `${key}\0${curSeq + 1}`, frames, mutateBug);
+          putPending(next, `${key}\0${curSeq + 1}`, frames, mutateBug);
           nexts.push({ action: `emitEvent(${key}, seq=${curSeq + 1}, ${kind})`, nextState: next });
         }
       }
@@ -207,14 +214,14 @@ export function runRemoteBacklogModel({ mutateBug = null } = {}) {
 
             for (const id of [...(next.pendingByStream.get(key) ?? [])]) {
               const frames = next.pending.get(id);
-              if (frames[0].seq_id > seq) continue;
-              if (segId === undefined || mutateBug === 'ackIgnoresSegmentId' || frames[0].seq_id < seq) {
-                deletePending(next, id);
-              } else {
-                const rest = frames.filter((f) => f.segment_id !== segId);
-                if (rest.length) setPending(next, id, rest, mutateBug);
-                else deletePending(next, id);
+              if (frames[0].seq_id > seq) {
+                if (next.unorderedPending.has(key)) continue;
+                break;
               }
+              const rest = segId === undefined || mutateBug === 'ackIgnoresSegmentId' || frames[0].seq_id < seq
+                ? null
+                : frames.filter((f) => f.segment_id !== segId);
+              putPending(next, id, rest, mutateBug);
             }
 
             if (!sameList(pendingFrameList(next.pending), expected)) {
@@ -395,7 +402,8 @@ export function runRemoteBacklogModel({ mutateBug = null } = {}) {
 // ============================================================================
 // Model 1B: src/remote.mjs — Shutdown Freeze (close() vs in-flight receive() & persist())
 //           Splits persist() into snapshot + commit and receive() into pre-persist + continuation.
-//           Reflects commit 4fa76ed: closing guard in receive() and saveDeliveryState().
+//           Reflects commit 22e0513: closing guard in receive() and saveDeliveryState(),
+//           and client_message relying on persist()/close() for saveDeliveryState().
 // ============================================================================
 
 const SHUTDOWN_STREAMS = ['c1\0s1', 'c2\0s1'];
@@ -536,10 +544,9 @@ export function runRemoteShutdownModel({ mutateBug = null } = {}) {
           next.clients.add(t.key);
           const highest = Math.max(t.seq, next.incoming.get(t.key) ?? -1);
           next.incoming.set(t.key, highest);
-          saveDeliveryState1B(next, mutateBug);
           schedulePersist1B(next);
           t.step = 'awaitScheduled';
-          nexts.push({ action: `receive(client_message, ${t.key}, seq=${t.seq}) -> saveDeliveryState + persist()`, nextState: next });
+          nexts.push({ action: `receive(client_message, ${t.key}, seq=${t.seq}) -> persist()`, nextState: next });
         }
       }
 

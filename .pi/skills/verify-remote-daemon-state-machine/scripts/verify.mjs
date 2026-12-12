@@ -19,7 +19,7 @@ function printResult(res) {
 
 let failed = false;
 
-console.log('--- FORMAL VERIFICATION (sync commit: c966dd0) ---');
+console.log('--- FORMAL VERIFICATION (sync commit: 22e0513) ---');
 const actualRuns = [
   runRemoteBacklogModel(),
   runRemoteShutdownModel(),
@@ -40,6 +40,7 @@ if (runMutations) {
     { run: () => runRemoteBacklogModel({ mutateBug: 'skipPruneClosedStreams' }), expect: 'Inv_ClosedStreamsBounded' },
     { run: () => runRemoteBacklogModel({ mutateBug: 'skipReconnectReplay' }), expect: 'Inv_ReconnectReplaysPending' },
     { run: () => runRemoteBacklogModel({ mutateBug: 'ackIgnoresSegmentId' }), expect: 'Inv_AckDeletionScope' },
+    { run: () => runRemoteBacklogModel({ mutateBug: 'skipUnorderedPendingOnEvict' }), expect: 'Inv_AckDeletionScope' },
     { run: () => runRemoteBacklogModel({ mutateBug: 'expireIgnoresClientHeard' }), expect: 'Inv_ExpireDeletionScope' },
     { run: () => runRemoteShutdownModel({ mutateBug: 'dropSaveDeliveryStateClosingGuard' }), expect: 'Inv_ShutdownFreezePreservesState' },
     { run: () => runRemoteShutdownModel({ mutateBug: 'dropReceiveClosingGuard' }), expect: 'Inv_NoHandleAfterClose' },

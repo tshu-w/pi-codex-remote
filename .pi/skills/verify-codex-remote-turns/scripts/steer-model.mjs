@@ -5,14 +5,14 @@ import { explore } from './bfs.mjs';
 // turn/interrupt, and a Pi run that takes steering input at its turn boundaries
 // (sync: see verify.mjs).
 //
-// Source: src/handlers/turns.mjs — turn/steer (9-55), turn/interrupt (79-102), startTurn
-// (106-166), reconcileEntries and recordUsers (211-258), event() for message_end user and
-// assistant and agent_settled (422-624), finish (626-652), finishNotification (668-689).
+// Source: src/handlers/turns.mjs — turn/steer (22-58), turn/interrupt (76-92), startTurn
+// (113-147), reconcileEntries and recordUsers (178-204), event() for message_end user and
+// assistant and agent_settled (311-464), finish (466-486), finishNotification (497-511).
 //
 // Steps: a Remote step is the synchronous code between two awaits; a Pi step is one stdout
 // record together with the synchronous event() it triggers. Two simplifications fold a
 // request and its response into one step: an rpcEntries() read with the code that uses it,
-// and Pi's receipt of a steer with turn/steer's synchronous send.
+// and Pi's receipt of a steer/prompt with turn/steer's synchronous send.
 // ============================================================================
 
 const CID = { P: 'c-start', S1: 'c-s1', S2: 'c-s2' };
@@ -21,11 +21,12 @@ const MAX_TOOL_USE = 1;
 
 const clone = (s) => JSON.parse(JSON.stringify(s));
 
-function initialState() {
+function initialState(steers = STEERS) {
   return {
     pi: {
       run: false, // rpc.state.isStreaming
       phase: null, // start | think | tool | answered | aborting | settling
+      promptSrc: null, // src of pending user prompt while phase === 'start'
       entries: [], // { id, role, src }
       queue: [], // undelivered steering input (rpc.state.pendingMessageCount)
       ends: 0, // rpc.messageEnds
@@ -46,7 +47,7 @@ function initialState() {
     },
     st: 'pre', // startTurn pc
     chain: [], // active.inputs: { k, pc }
-    steers: { S1: 'idle', S2: 'idle' },
+    steers: Object.fromEntries(steers.map((k) => [k, 'idle'])),
     intr: 'idle',
     live: [], // item/completed for user items, and { done } for turn/completed
     meta: {}, // this.meta.entries
@@ -146,11 +147,12 @@ function drop(n, k) {
   if (index >= 0) n.t.users.splice(index, 1);
 }
 
-export function runSteerModel({ mutateBug = null } = {}) {
+export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled = true } = {}) {
   const opts = { mutateBug };
+  const tag = [steers.length < STEERS.length ? `${steers.length} steer` : null, !startHandled ? 'prompt-only' : null].filter(Boolean).join(', ');
   return explore({
-    name: `turn-steer${mutateBug ? ` (mutation: ${mutateBug})` : ''}`,
-    initialState: initialState(),
+    name: `turn-steer${tag ? ` [${tag}]` : ''}${mutateBug ? ` (mutation: ${mutateBug})` : ''}`,
+    initialState: initialState(steers),
     serialize: (s) => JSON.stringify(s),
     transitions(s) {
       const out = [];
@@ -161,7 +163,7 @@ export function runSteerModel({ mutateBug = null } = {}) {
       };
       const { t, pi } = s;
 
-      // ---- startTurn (turns.mjs:106-166); turn/start holds the thread mutation until it returns.
+      // ---- startTurn (turns.mjs:113-147); turn/start holds the thread mutation until it returns.
       if (s.st === 'pre') step('turn/start: active.set(T1), users = [c-start]', (n) => {
         Object.assign(n.t, { exists: true });
         n.t.users.push({ k: 'P', steer: false, itemId: null });
@@ -170,9 +172,9 @@ export function runSteerModel({ mutateBug = null } = {}) {
       if (s.st === 'entries') {
         step('startTurn: rpcEntries() -> priorEntries; send prompt (Pi runs it)', (n) => {
           n.st = 'await';
-          Object.assign(n.pi, { run: true, phase: 'start' });
+          Object.assign(n.pi, { run: true, phase: 'start', promptSrc: 'P' });
         });
-        step('startTurn: rpcEntries() -> priorEntries; send prompt (Pi handles it as a command)', (n) => { n.st = 'awaitHandled'; });
+        if (startHandled) step('startTurn: rpcEntries() -> priorEntries; send prompt (Pi handles it as a command)', (n) => { n.st = 'awaitHandled'; });
       }
       if (s.st === 'await') step('startTurn: prompt response -> accept(true)', (n) => {
         n.t.accepted = true;
@@ -190,10 +192,10 @@ export function runSteerModel({ mutateBug = null } = {}) {
       });
       if (s.st === 'save') step('startTurn: saveMetadata() -> return turn', (n) => { n.st = 'done'; });
 
-      // ---- turn/steer handler guard (turns.mjs:9-25, 51), synchronous up to `active.inputs = ...`.
-      for (const k of STEERS) {
+      // ---- turn/steer handler guard (turns.mjs:22-38, 56), synchronous up to `active.inputs = ...`.
+      for (const k of steers) {
         if (s.steers[k] !== 'idle') continue;
-        if (STEERS.indexOf(k) > 0 && s.steers[STEERS[STEERS.indexOf(k) - 1]] === 'idle') continue;
+        if (steers.indexOf(k) > 0 && s.steers[steers[steers.indexOf(k) - 1]] === 'idle') continue;
         step(`turn/steer(${CID[k]})`, (n) => {
           const ok = n.t.exists && !n.t.finished && !n.t.interrupted && !n.t.fin && !n.t.split;
           if (!ok) { n.steers[k] = 'rejected'; return; }
@@ -202,23 +204,63 @@ export function runSteerModel({ mutateBug = null } = {}) {
         });
       }
 
-      // ---- steering chain bodies (turns.mjs:26-50). After acceptance, the interrupted/finished/split
-      // check, users.push(user), and rpc.request('steer') run in one synchronous stretch.
+      // ---- steering chain bodies (turns.mjs:39-56). After acceptance, the interrupted/finished/split
+      // check and users.push(user) run, then rpc.refresh() decides between steer and prompt(streamingBehavior:'steer').
       s.chain.forEach((c, i) => {
         const set = (n, pc) => { n.chain[i].pc = pc; };
         if (c.pc === 'wait' && chainDone(s, i) && t.accepted !== null) {
-          if (!t.accepted || (t.interrupted && mutateBug !== 'dropBothInterruptGuards') || t.finished || t.split) {
+          if (!t.accepted || t.interrupted || t.finished || t.split) {
             step(`steer(${CID[c.k]}): acceptance -> no active turn to steer`, (n) => { set(n, 'err'); n.steers[c.k] = 'err'; });
-          } else for (const disposition of ['queued', 'handled']) {
-            step(`steer(${CID[c.k]}): users.push -> rpc steer -> Pi ${disposition === 'queued' ? 'queues it' : 'handles it as a command'}`, (n) => {
+          } else {
+            step(`steer(${CID[c.k]}): users.push -> rpc.refresh()`, (n) => {
               if (mutateBug !== 'pushUserAfterResponse') n.t.users.push({ k: c.k, steer: mutateBug !== 'dropSteerFlag', itemId: null });
-              if (n.ghost.abortSent) n.ghost.steerAfterAbort = true;
-              if (disposition === 'queued') n.pi.queue.push(c.k);
-              n.chain[i].disp = disposition;
-              set(n, disposition === 'queued' ? 'respQueued' : 'respHandled');
+              set(n, 'preRefresh');
             });
           }
         }
+        if (c.pc === 'preRefresh') {
+          step(`steer(${CID[c.k]}): pre-send get_state (isStreaming=${s.pi.run})`, (n) => {
+            n.chain[i].wasStreaming = n.pi.run;
+            set(n, 'send');
+          });
+        }
+        if (c.pc === 'send') {
+          if (c.wasStreaming) {
+            for (const disposition of ['queued', 'handled']) {
+              step(`steer(${CID[c.k]}): rpc steer -> Pi ${disposition === 'queued' ? 'queues it' : 'handles it as a command'}`, (n) => {
+                if (n.ghost.abortSent) n.ghost.steerAfterAbort = true;
+                if (disposition === 'queued') n.pi.queue.push(c.k);
+                n.chain[i].disp = disposition;
+                set(n, disposition === 'queued' ? 'respQueued' : 'respHandled');
+              });
+            }
+          } else {
+            if (!s.pi.run) {
+              step(`steer(${CID[c.k]}): rpc prompt(steer) -> Pi runs it`, (n) => {
+                if (n.ghost.abortSent) n.ghost.steerAfterAbort = true;
+                Object.assign(n.pi, { run: true, phase: 'start', promptSrc: c.k });
+                n.chain[i].disp = 'prompted';
+                set(n, 'respPrompt');
+              });
+            } else {
+              step(`steer(${CID[c.k]}): rpc prompt(steer) -> Pi queues it`, (n) => {
+                if (n.ghost.abortSent) n.ghost.steerAfterAbort = true;
+                n.pi.queue.push(c.k);
+                n.chain[i].disp = 'queued';
+                set(n, 'respQueued');
+              });
+            }
+            step(`steer(${CID[c.k]}): rpc prompt/steer -> Pi handles it as a command`, (n) => {
+              if (n.ghost.abortSent) n.ghost.steerAfterAbort = true;
+              n.chain[i].disp = 'handled';
+              set(n, 'respHandled');
+            });
+          }
+        }
+        if (c.pc === 'respPrompt') step(`steer(${CID[c.k]}): prompt response`, (n) => {
+          if (mutateBug === 'pushUserAfterResponse') n.t.users.push({ k: c.k, steer: true, itemId: null });
+          set(n, 'ok'); n.steers[c.k] = 'ok';
+        });
         if (c.pc === 'respHandled') step(`steer(${CID[c.k]}): disposition handled -> drop()`, (n) => {
           drop(n, c.k);
           set(n, 'ok'); n.steers[c.k] = 'ok';
@@ -234,7 +276,7 @@ export function runSteerModel({ mutateBug = null } = {}) {
         });
       });
 
-      // ---- turn/interrupt (turns.mjs:79-102); waits for turn/start's thread mutation.
+      // ---- turn/interrupt (turns.mjs:76-92); waits for turn/start's thread mutation.
       if (s.intr === 'idle' && s.st === 'done') step('turn/interrupt(T1)', (n) => {
         if (!n.t.exists || n.t.finished) { n.intr = 'rejected'; return; }
         n.intr = 'pausing';
@@ -244,7 +286,7 @@ export function runSteerModel({ mutateBug = null } = {}) {
         n.t.stopping = 'wait';
         n.intr = { snap: n.chain.length };
       });
-      if (typeof s.intr === 'object' && t.stopping === 'wait' && (mutateBug === 'dropBothInterruptGuards' || chainDone(s, s.intr.snap))) {
+      if (typeof s.intr === 'object' && t.stopping === 'wait' && (mutateBug === 'dropInterruptInputsWait' || chainDone(s, s.intr.snap))) {
         step('turn/interrupt: await acceptance, inputs -> rpc abort', (n) => {
           n.ghost.abortSent = true;
           n.t.stopping = 'abort';
@@ -255,7 +297,7 @@ export function runSteerModel({ mutateBug = null } = {}) {
 
       // ---- Pi run: takes steering input after tool results and after an answer.
       if (pi.run) {
-        if (pi.phase === 'start') step('Pi: message_end user (prompt)', (n) => { piMessage(n, 'user', 'P', opts); n.pi.phase = 'think'; });
+        if (pi.phase === 'start') step(`Pi: message_end user (${pi.promptSrc === 'P' ? 'prompt' : `prompt-steer ${CID[pi.promptSrc]}`})`, (n) => { piMessage(n, 'user', n.pi.promptSrc, opts); n.pi.promptSrc = null; n.pi.phase = 'think'; });
         if (pi.phase === 'think') {
           if (pi.tools < MAX_TOOL_USE) step('Pi: message_end assistant (toolUse)', (n) => { onAssistant(n, 'toolUse'); n.pi.tools++; n.pi.phase = 'tool'; });
           step('Pi: message_end assistant (stop)', (n) => { onAssistant(n, 'stop'); n.pi.phase = 'answered'; });
@@ -371,7 +413,7 @@ export function runSteerModel({ mutateBug = null } = {}) {
         name: 'Inv_SteerResultHonest',
         check(s) {
           if (!s.t.finished || s.chain.some((c) => !['ok', 'err'].includes(c.pc))) return null;
-          for (const k of STEERS) {
+          for (const k of steers) {
             const taken = s.pi.entries.some((e) => e.src === k);
             if (s.steers[k] === 'err' && taken) return `turn/steer(${CID[k]}) failed, but Pi took the input`;
             const handled = s.chain.find((c) => c.k === k)?.disp === 'handled';

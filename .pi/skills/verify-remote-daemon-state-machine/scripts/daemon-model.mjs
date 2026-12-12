@@ -2,7 +2,7 @@ import { explore } from './bfs.mjs';
 
 // ============================================================================
 // Model 2A: src/daemon.mjs — Lock Acquisition, Serve, Handover, Auto-Start,
-//           Stop, and Signal Handling across 2 Daemon Processes (sync: c966dd0)
+//           Stop, and Signal Handling across 2 Daemon Processes (sync: 22e0513)
 // ============================================================================
 
 const SIGNAL_REGISTERED_PCS = new Set([
@@ -127,16 +127,21 @@ export function runDaemonHandoverModel({ mutateBug = null } = {}) {
           }
         }
 
-        // serve(): init, unlink stale socket, listen(p.socket) (src/daemon.mjs:224-261)
+        // serve(): init, pre-listen auto check, unlink stale socket, listen(p.socket) (src/daemon.mjs:183-199)
         if (p.pc === 'serving_init') {
           const next = cloneState2A(s);
-          if (next.socketListening && next.socketOwner !== null && next.socketOwner !== pid && isAlive(next.procs[next.socketOwner])) {
-            next.unlinkedOtherSocket = true;
+          if (p.auto && !next.enabled) {
+            next.procs[pid].pc = 'stopping';
+            nexts.push({ action: `D${pid}: serve -> pre-listen !enabled, calling stop()`, nextState: next });
+          } else {
+            if (next.socketListening && next.socketOwner !== null && next.socketOwner !== pid && isAlive(next.procs[next.socketOwner])) {
+              next.unlinkedOtherSocket = true;
+            }
+            next.socketOwner = pid;
+            next.socketListening = true;
+            next.procs[pid].pc = 'auto_check';
+            nexts.push({ action: `D${pid}: serve -> unlink(socket) + listen(socket)`, nextState: next });
           }
-          next.socketOwner = pid;
-          next.socketListening = true;
-          next.procs[pid].pc = 'auto_check';
-          nexts.push({ action: `D${pid}: serve -> unlink(socket) + listen(socket)`, nextState: next });
         }
 
         // serve(): if (auto && !existsSync(p.enabled)) { await stop(); return; } (src/daemon.mjs:263-266)
