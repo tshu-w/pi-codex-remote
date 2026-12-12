@@ -2,12 +2,12 @@ import "./isolated.mjs";
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import WebSocket from 'ws';
 import { REFUSED_RETRY_MS, Remote, STREAM_IDLE_MS } from '../src/remote.mjs';
+import { tempDir } from './harness.mjs';
 
 function remote(t, options = {}) {
   const instance = new Remote({ handle() {}, ...options });
@@ -16,6 +16,31 @@ function remote(t, options = {}) {
   t.after(() => { clearInterval(instance.sweep); return instance.dispatcher.destroy(); });
   return instance;
 }
+
+async function persistedRemote(t, prefix, { cleanup = true, ...options } = {}) {
+  const stateDir = await tempDir(t, prefix);
+  const instance = new Remote({ stateDir, handle() {}, ...options });
+  if (cleanup) t.after(() => { clearInterval(instance.sweep); return instance.dispatcher.destroy(); });
+  await instance.initialize();
+  return { stateDir, instance };
+}
+
+function fakeSocket(overrides = {}) {
+  return Object.assign(new EventEmitter(), {
+    readyState: 1, send() {}, ping() {},
+    close() { this.readyState = WebSocket.CLOSED; this.emit('close', 1000); },
+    terminate() { this.readyState = WebSocket.CLOSED; this.emit('close', 1006); },
+    ...overrides,
+  });
+}
+
+const endpointOf = url => url.split('/').slice(-2).join('/');
+const futureIso = (ms = 3600_000) => new Date(Date.now() + ms).toISOString();
+const enrollmentResponse = (tag, expiresAt = futureIso()) => ({
+  server_id: `srv-${tag}`, environment_id: `env-${tag}`,
+  remote_control_token: `tok-${tag}`, expires_at: expiresAt,
+});
+const cachedEnrollment = (tag, expiresAt = futureIso()) => ({ ...enrollmentResponse(tag, expiresAt), accountId: 'acct-1' });
 
 function chunk(stream, segment, part, count, size) {
   return {
@@ -214,9 +239,7 @@ test('cached chunk sizes follow partial and duplicate ACKs and reconnect replay'
   const instance = remote(t, {
     onStatus: event => statuses.push(event),
     socketFactory() {
-      const socket = Object.assign(new EventEmitter(), {
-        readyState: 1, send(text) { replayed.push(JSON.parse(text)); }, ping() {}, terminate() {},
-      });
+      const socket = fakeSocket({ send(text) { replayed.push(JSON.parse(text)); }, terminate() {} });
       queueMicrotask(() => { socket.emit('open'); queueMicrotask(() => socket.emit('close', 1006, Buffer.from('not for logging'))); });
       return socket;
     },
@@ -289,11 +312,7 @@ test('closed stream state keeps only the most recent streams', async t => {
 });
 
 test('state writes coalesce while preserving callers\' snapshot boundaries', async t => {
-  const stateDir = await mkdtemp(join(tmpdir(), 'codex-remote-state-'));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
-  const instance = new Remote({ stateDir, handle() {} });
-  t.after(() => instance.dispatcher.destroy());
-  await instance.initialize();
+  const { instance } = await persistedRemote(t, 'codex-remote-state-');
   const snapshots = [];
   let started;
   instance.state = { cursor: 'first', toJSON() {
@@ -320,13 +339,9 @@ test('state writes coalesce while preserving callers\' snapshot boundaries', asy
 });
 
 test('stopping Remote does not save its open streams as closed', async t => {
-  const stateDir = await mkdtemp(join(tmpdir(), 'codex-remote-state-'));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
-  const instance = new Remote({ stateDir, handle() {} });
-  await instance.initialize();
+  const { instance } = await persistedRemote(t, 'codex-remote-state-', { cleanup: false });
   await instance.receive({ type: 'client_message', client_id: 'client', stream_id: 'stream', seq_id: 1, message: { method: 'note' } });
-  let release;
-  const blocked = new Promise(resolve => { release = resolve; });
+  const { promise: blocked, resolve: release } = Promise.withResolvers();
   instance.saving = instance.saving.then(() => blocked);
   const queued = instance.emit('client', 'stream', { id: 1 });
   const closing = instance.close();
@@ -338,10 +353,9 @@ test('stopping Remote does not save its open streams as closed', async t => {
 });
 
 test('a failed state write does not stop later ones', async t => {
-  const stateDir = await mkdtemp(join(tmpdir(), 'codex-remote-state-'));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const stateDir = await tempDir(t, 'codex-remote-state-');
   const instance = new Remote({ stateDir, authPath: join(stateDir, 'auth.json'), handle() {} });
-  t.after(() => instance.dispatcher.destroy());
+  t.after(() => { clearInterval(instance.sweep); return instance.dispatcher.destroy(); });
   await instance.initialize();
   const file = instance.file;
   instance.file = join(stateDir, 'missing', 'remote.json');
@@ -356,12 +370,8 @@ test('a failed state write does not stop later ones', async t => {
 });
 
 test('silent backlog expiry, closed stream cap, send cost and write coalescing hold under concurrent traffic', async t => {
-  const stateDir = await mkdtemp(join(tmpdir(), 'codex-remote-contract-'));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
   let clock = 1_000;
-  const instance = new Remote({ stateDir, handle() {}, now: () => clock });
-  t.after(() => { clearInterval(instance.sweep); return instance.dispatcher.destroy(); });
-  await instance.initialize();
+  const { instance } = await persistedRemote(t, 'codex-remote-contract-', { now: () => clock });
 
   let writes = 0;
   Object.defineProperty(instance.state, 'toJSON', { value() { writes++; return { ...this }; } });
@@ -413,22 +423,13 @@ test('silent backlog expiry, closed stream cap, send cost and write coalescing h
 });
 
 test('in-flight receive during shutdown does not overwrite frozen delivery state', async t => {
-  const stateDir = await mkdtemp(join(tmpdir(), 'codex-remote-shutdown-'));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
   const handled = [];
   let socket;
-  const instance = new Remote({
-    stateDir,
+  const { instance } = await persistedRemote(t, 'codex-remote-shutdown-', {
+    cleanup: false,
     handle: async message => { handled.push(message.method); },
-    socketFactory: () => {
-      socket = Object.assign(new EventEmitter(), {
-        readyState: 1, send() {}, ping() {},
-        close() { this.emit('close'); }, terminate() { this.emit('close'); },
-      });
-      return socket;
-    },
+    socketFactory: () => { socket = fakeSocket(); return socket; },
   });
-  await instance.initialize();
   const connected = instance.connect({ remote_control_token: 'tok', server_id: 'srv' });
   socket.emit('open');
   socket.emit('message', Buffer.from(JSON.stringify({ type: 'client_message', client_id: 'c1', stream_id: 's1', seq_id: 0, message: { method: 'm1' } })));
@@ -450,6 +451,11 @@ async function writeAuth(dir, { accountId = 'acct-1', exp = Math.floor(Date.now(
   const authPath = join(dir, 'auth.json');
   await writeFile(authPath, JSON.stringify({ tokens: { access_token: `${header}.${payload}.sig`, account_id: accountId } }));
   return authPath;
+}
+
+async function authSetup(t, prefix) {
+  const dir = await tempDir(t, prefix);
+  return { dir, authPath: await writeAuth(dir) };
 }
 
 const jsonResponse = (status, body = {}) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
@@ -475,15 +481,13 @@ function createWaitHarness() {
 }
 
 test('general disconnects back off exponentially from 1s to 30s and reset after connecting', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'codex-remote-backoff-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const authPath = await writeAuth(dir);
+  const { dir, authPath } = await authSetup(t, 'codex-remote-backoff-');
   const { wait, nextWait } = createWaitHarness();
   let attempt = 0;
   const instance = remote(t, {
     authPath,
     wait,
-    fetchImpl: async url => {
+    fetchImpl: async () => {
       attempt++;
       if (attempt === 1) throw new Error('network down');
       if (attempt === 2) return jsonResponse(503);
@@ -493,10 +497,10 @@ test('general disconnects back off exponentially from 1s to 30s and reset after 
       }
       if (attempt === 4) return jsonResponse(502);
       if (attempt <= 7) return jsonResponse(500);
-      return jsonResponse(200, { server_id: 'srv-1', environment_id: 'env-1', remote_control_token: 'tok-1', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      return jsonResponse(200, enrollmentResponse('1'));
     },
     socketFactory: () => {
-      const socket = Object.assign(new EventEmitter(), { readyState: 1, send() {}, ping() {}, close() { this.emit('close'); }, terminate() { this.emit('close'); } });
+      const socket = fakeSocket();
       queueMicrotask(() => { socket.emit('open'); queueMicrotask(() => socket.emit('close', 1006)); });
       return socket;
     },
@@ -515,9 +519,7 @@ test('general disconnects back off exponentially from 1s to 30s and reset after 
 });
 
 test('enroll HTTP 401/403 uses login refusal message and fixed hourly retry', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'codex-remote-enroll-refused-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const authPath = await writeAuth(dir);
+  const { authPath } = await authSetup(t, 'codex-remote-enroll-refused-');
   const { wait, nextWait } = createWaitHarness();
   const statuses = [401, 403];
   let call = 0;
@@ -543,20 +545,15 @@ test('enroll HTTP 401/403 uses login refusal message and fixed hourly retry', as
 });
 
 test('refresh HTTP 401/403 uses connection refusal message, keeps enrollment, and retries hourly', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'codex-remote-refresh-refused-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const authPath = await writeAuth(dir);
+  const { authPath } = await authSetup(t, 'codex-remote-refresh-refused-');
   const { wait, nextWait } = createWaitHarness();
   const endpoints = [];
   const instance = remote(t, {
     authPath,
     wait,
-    fetchImpl: async url => {
-      endpoints.push(url.split('/').slice(-2).join('/'));
-      return jsonResponse(403);
-    },
+    fetchImpl: async url => { endpoints.push(endpointOf(url)); return jsonResponse(403); },
   });
-  instance.state.enrollment = { server_id: 'srv-old', environment_id: 'env-old', remote_control_token: 'tok-old', accountId: 'acct-1', expires_at: new Date(0).toISOString() };
+  instance.state.enrollment = cachedEnrollment('old', new Date(0).toISOString());
   const running = instance.run();
   const first = await nextWait();
   assert.equal(first.ms, REFUSED_RETRY_MS);
@@ -573,9 +570,7 @@ test('refresh HTTP 401/403 uses connection refusal message, keeps enrollment, an
 });
 
 test('WebSocket handshake refusal invalidates cached expiry, refreshes once with normal backoff, then retries hourly', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'codex-remote-ws-refused-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const authPath = await writeAuth(dir);
+  const { authPath } = await authSetup(t, 'codex-remote-ws-refused-');
   const server = createServer((_req, res) => { res.writeHead(401); res.end('Unauthorized'); });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
@@ -587,12 +582,12 @@ test('WebSocket handshake refusal invalidates cached expiry, refreshes once with
     authPath,
     wait,
     fetchImpl: async url => {
-      endpoints.push(url.split('/').slice(-2).join('/'));
-      return jsonResponse(200, { server_id: 'srv-1', environment_id: 'env-1', remote_control_token: 'tok-refreshed', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      endpoints.push(endpointOf(url));
+      return jsonResponse(200, { ...enrollmentResponse('1'), remote_control_token: 'tok-refreshed' });
     },
     socketFactory: (_url, options) => new WebSocket(`ws://127.0.0.1:${port}`, options),
   });
-  instance.state.enrollment = { server_id: 'srv-1', environment_id: 'env-1', remote_control_token: 'tok-cached', accountId: 'acct-1', expires_at: new Date(Date.now() + 3600_000).toISOString() };
+  instance.state.enrollment = { ...cachedEnrollment('1'), remote_control_token: 'tok-cached' };
 
   const running = instance.run();
   const first = await nextWait();
@@ -610,19 +605,13 @@ test('WebSocket handshake refusal invalidates cached expiry, refreshes once with
 });
 
 test('reconnect wakes hourly refusal backoff immediately and resets backoff to 1s', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'codex-remote-wake-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const authPath = await writeAuth(dir);
+  const { authPath } = await authSetup(t, 'codex-remote-wake-');
   const { wait, nextWait } = createWaitHarness();
   let call = 0;
   const instance = remote(t, {
     authPath,
     wait,
-    fetchImpl: async () => {
-      call++;
-      if (call === 1) return jsonResponse(401);
-      return jsonResponse(503);
-    },
+    fetchImpl: async () => jsonResponse(++call === 1 ? 401 : 503),
   });
   const running = instance.run();
   const first = await nextWait();
@@ -637,35 +626,31 @@ test('reconnect wakes hourly refusal backoff immediately and resets backoff to 1
 });
 
 test('pair re-enrolls only when refresh is refused with 401/403 and preserves enrollment otherwise', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'codex-remote-pair-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const authPath = await writeAuth(dir);
+  const { authPath } = await authSetup(t, 'codex-remote-pair-');
   const endpoints = [];
   let mode = 'refresh-500';
   const instance = remote(t, {
     authPath,
     fetchImpl: async (url, options) => {
-      const endpoint = url.split('/').slice(-2).join('/');
+      const endpoint = endpointOf(url);
       endpoints.push(endpoint);
       if (endpoint === 'server/refresh') {
         if (mode === 'refresh-500') return jsonResponse(500);
         if (mode === 'refresh-401' || mode === 'pair-403-refresh-403') return jsonResponse(mode === 'refresh-401' ? 401 : 403);
-        if (mode === 'pair-403-refresh-ok') return jsonResponse(200, { server_id: 'srv-old', environment_id: 'env-old', remote_control_token: 'tok-fresh', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+        if (mode === 'pair-403-refresh-ok') return jsonResponse(200, { ...enrollmentResponse('old'), remote_control_token: 'tok-fresh' });
       }
-      if (endpoint === 'server/enroll') {
-        return jsonResponse(200, { server_id: 'srv-new', environment_id: 'env-new', remote_control_token: 'tok-new', expires_at: new Date(Date.now() + 3600_000).toISOString() });
-      }
+      if (endpoint === 'server/enroll') return jsonResponse(200, enrollmentResponse('new'));
       if (endpoint === 'server/pair') {
         if (options.headers.authorization === 'Bearer tok-stale') return jsonResponse(403);
         const id = options.headers.authorization === 'Bearer tok-new' ? 'new' : 'old';
-        return jsonResponse(200, { server_id: `srv-${id}`, environment_id: `env-${id}`, pairing_code: 'P1', manual_pairing_code: 'M1', expires_at: new Date(Date.now() + 300_000).toISOString() });
+        return jsonResponse(200, { server_id: `srv-${id}`, environment_id: `env-${id}`, pairing_code: 'P1', manual_pairing_code: 'M1', expires_at: futureIso(300_000) });
       }
       throw new Error(`unexpected endpoint ${endpoint}`);
     },
   });
 
   // Non-refusal refresh failure keeps old enrollment.
-  instance.state.enrollment = { server_id: 'srv-old', environment_id: 'env-old', remote_control_token: 'tok-old', accountId: 'acct-1', expires_at: new Date(0).toISOString() };
+  instance.state.enrollment = cachedEnrollment('old', new Date(0).toISOString());
   await assert.rejects(instance.pair(), /HTTP 500/);
   assert.equal(instance.state.enrollment.server_id, 'srv-old');
   assert.deepEqual(endpoints, ['server/refresh']);
@@ -673,7 +658,7 @@ test('pair re-enrolls only when refresh is refused with 401/403 and preserves en
   // Cached enrollment where server/pair gets 403 tries refresh first; if refresh succeeds, keeps old device.
   endpoints.length = 0;
   mode = 'pair-403-refresh-ok';
-  instance.state.enrollment = { server_id: 'srv-old', environment_id: 'env-old', remote_control_token: 'tok-stale', accountId: 'acct-1', expires_at: new Date(Date.now() + 3600_000).toISOString() };
+  instance.state.enrollment = { ...cachedEnrollment('old'), remote_control_token: 'tok-stale' };
   const refreshedPair = await instance.pair();
   assert.equal(refreshedPair.pairingCode, 'P1');
   assert.equal(instance.state.enrollment.server_id, 'srv-old');
@@ -682,7 +667,7 @@ test('pair re-enrolls only when refresh is refused with 401/403 and preserves en
   // Refresh refused (401) drops old enrollment, re-enrolls, and pairs.
   endpoints.length = 0;
   mode = 'refresh-401';
-  instance.state.enrollment = { server_id: 'srv-old', environment_id: 'env-old', remote_control_token: 'tok-old', accountId: 'acct-1', expires_at: new Date(0).toISOString() };
+  instance.state.enrollment = cachedEnrollment('old', new Date(0).toISOString());
   const reEnrolledPair = await instance.pair();
   assert.equal(reEnrolledPair.pairingCode, 'P1');
   assert.equal(instance.state.enrollment.server_id, 'srv-new');
@@ -691,28 +676,26 @@ test('pair re-enrolls only when refresh is refused with 401/403 and preserves en
   // Cached enrollment where server/pair gets 403 and refresh also gets 403 re-enrolls and pairs.
   endpoints.length = 0;
   mode = 'pair-403-refresh-403';
-  instance.state.enrollment = { server_id: 'srv-old', environment_id: 'env-old', remote_control_token: 'tok-stale', accountId: 'acct-1', expires_at: new Date(Date.now() + 3600_000).toISOString() };
+  instance.state.enrollment = { ...cachedEnrollment('old'), remote_control_token: 'tok-stale' };
   await instance.pair();
   assert.equal(instance.state.enrollment.server_id, 'srv-new');
   assert.deepEqual(endpoints, ['server/pair', 'server/refresh', 'server/enroll', 'server/pair']);
 });
 
 test('first WebSocket handshake refusal after cold start enroll still retries once via refresh with normal backoff', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'codex-remote-cold-ws-refused-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const authPath = await writeAuth(dir);
+  const { authPath } = await authSetup(t, 'codex-remote-cold-ws-refused-');
   const { wait, nextWait } = createWaitHarness();
   const endpoints = [];
   const instance = remote(t, {
     authPath,
     wait,
     fetchImpl: async url => {
-      const endpoint = url.split('/').slice(-2).join('/');
+      const endpoint = endpointOf(url);
       endpoints.push(endpoint);
-      return jsonResponse(200, { server_id: 'srv-1', environment_id: 'env-1', remote_control_token: endpoint === 'server/enroll' ? 'tok-1' : 'tok-2', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      return jsonResponse(200, { ...enrollmentResponse('1'), remote_control_token: endpoint === 'server/enroll' ? 'tok-1' : 'tok-2' });
     },
     socketFactory: () => {
-      const socket = Object.assign(new EventEmitter(), { readyState: 0, send() {}, ping() {}, close() { this.emit('close'); }, terminate() { this.emit('close'); } });
+      const socket = fakeSocket({ readyState: 0 });
       queueMicrotask(() => socket.emit('unexpected-response', {}, { statusCode: 403, resume() {} }));
       return socket;
     },
@@ -732,24 +715,21 @@ test('first WebSocket handshake refusal after cold start enroll still retries on
 });
 
 test('reconnect during an in-flight refusal retries immediately and stale handshake refusal does not invalidate a newer enrollment', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'codex-remote-inflight-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const authPath = await writeAuth(dir);
-  const { wait, nextWait } = createWaitHarness();
-  const future = new Date(Date.now() + 3600_000).toISOString();
-  let rejectFirstSocket;
+  const { authPath } = await authSetup(t, 'codex-remote-inflight-');
+  const { wait } = createWaitHarness();
+  const future = futureIso();
+  const { promise: firstSocketReady, resolve: onFirstSocket } = Promise.withResolvers();
+  const { promise: secondOpened, resolve: opened } = Promise.withResolvers();
   let socketCalls = 0;
-  let opened;
-  const secondOpened = new Promise(resolve => { opened = resolve; });
   const instance = remote(t, {
     authPath,
     wait,
     fetchImpl: async () => { throw new Error('must not refresh the newly installed enrollment'); },
     socketFactory: (_url, options) => {
       socketCalls++;
-      const socket = Object.assign(new EventEmitter(), { readyState: 1, send() {}, ping() {}, close() { this.emit('close'); }, terminate() { this.emit('close'); } });
+      const socket = fakeSocket();
       if (socketCalls === 1) {
-        rejectFirstSocket = () => socket.emit('unexpected-response', {}, { statusCode: 401, resume() {} });
+        onFirstSocket(() => socket.emit('unexpected-response', {}, { statusCode: 401, resume() {} }));
       } else {
         assert.equal(options.headers.authorization, 'Bearer tok-new');
         queueMicrotask(() => { socket.emit('open'); opened(); });
@@ -757,12 +737,11 @@ test('reconnect during an in-flight refusal retries immediately and stale handsh
       return socket;
     },
   });
-  const oldEnrollment = { server_id: 'srv-old', environment_id: 'env-old', remote_control_token: 'tok-old', accountId: 'acct-1', expires_at: future };
-  instance.state.enrollment = oldEnrollment;
+  instance.state.enrollment = cachedEnrollment('old', future);
 
   const running = instance.run();
-  while (!rejectFirstSocket) await new Promise(resolve => setImmediate(resolve));
-  const newEnrollment = { server_id: 'srv-new', environment_id: 'env-new', remote_control_token: 'tok-new', accountId: 'acct-1', expires_at: future };
+  const rejectFirstSocket = await firstSocketReady;
+  const newEnrollment = cachedEnrollment('new', future);
   instance.state.enrollment = newEnrollment;
   instance.reconnect();
   rejectFirstSocket();
@@ -775,22 +754,19 @@ test('reconnect during an in-flight refusal retries immediately and stale handsh
 
   // Also verify reconnect() during an in-flight enroll 401 skips hourly wait and resets backoff to 1s.
   const { wait: wait2, nextWait: nextWait2 } = createWaitHarness();
-  let releaseFirstFetch;
+  const { promise: firstFetchEntered, resolve: onFirstFetch } = Promise.withResolvers();
+  const { promise: firstFetchGate, resolve: releaseFirstFetch } = Promise.withResolvers();
   let fetchCalls = 0;
   const instance2 = remote(t, {
     authPath,
     wait: wait2,
     fetchImpl: async () => {
-      fetchCalls++;
-      if (fetchCalls === 1) {
-        await new Promise(resolve => { releaseFirstFetch = resolve; });
-        return jsonResponse(401);
-      }
+      if (++fetchCalls === 1) { onFirstFetch(); await firstFetchGate; return jsonResponse(401); }
       return jsonResponse(503);
     },
   });
   const running2 = instance2.run();
-  while (!releaseFirstFetch) await new Promise(resolve => setImmediate(resolve));
+  await firstFetchEntered;
   instance2.reconnect();
   releaseFirstFetch();
   const afterWake = await nextWait2();
@@ -801,32 +777,22 @@ test('reconnect during an in-flight refusal retries immediately and stale handsh
 });
 
 test('concurrent pair calls hitting refresh 401 share a single server/enroll request', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'codex-remote-concurrent-pair-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const authPath = await writeAuth(dir);
+  const { authPath } = await authSetup(t, 'codex-remote-concurrent-pair-');
   const endpoints = [];
-  let releaseEnroll;
-  const enrollStarted = new Promise(resolve => { releaseEnroll = resolve; });
-  let finishEnroll;
-  const enrollGate = new Promise(resolve => { finishEnroll = resolve; });
+  const { promise: enrollStarted, resolve: releaseEnroll } = Promise.withResolvers();
+  const { promise: enrollGate, resolve: finishEnroll } = Promise.withResolvers();
   const instance = remote(t, {
     authPath,
     fetchImpl: async url => {
-      const endpoint = url.split('/').slice(-2).join('/');
+      const endpoint = endpointOf(url);
       endpoints.push(endpoint);
       if (endpoint === 'server/refresh') return jsonResponse(401);
-      if (endpoint === 'server/enroll') {
-        releaseEnroll();
-        await enrollGate;
-        return jsonResponse(200, { server_id: 'srv-new', environment_id: 'env-new', remote_control_token: 'tok-new', expires_at: new Date(Date.now() + 3600_000).toISOString() });
-      }
-      if (endpoint === 'server/pair') {
-        return jsonResponse(200, { server_id: 'srv-new', environment_id: 'env-new', pairing_code: 'P1', manual_pairing_code: 'M1', expires_at: new Date(Date.now() + 300_000).toISOString() });
-      }
+      if (endpoint === 'server/enroll') { releaseEnroll(); await enrollGate; return jsonResponse(200, enrollmentResponse('new')); }
+      if (endpoint === 'server/pair') return jsonResponse(200, { server_id: 'srv-new', environment_id: 'env-new', pairing_code: 'P1', manual_pairing_code: 'M1', expires_at: futureIso(300_000) });
       throw new Error(`unexpected ${endpoint}`);
     },
   });
-  instance.state.enrollment = { server_id: 'srv-old', environment_id: 'env-old', remote_control_token: 'tok-old', accountId: 'acct-1', expires_at: new Date(0).toISOString() };
+  instance.state.enrollment = cachedEnrollment('old', new Date(0).toISOString());
 
   const both = Promise.all([instance.pair(), instance.pair()]);
   await enrollStarted;
@@ -840,39 +806,27 @@ test('concurrent pair calls hitting refresh 401 share a single server/enroll req
   assert.equal(instance.reEnrolling, undefined);
 });
 
-test('pair re-enrollment closes an already connected old socket and switches to the new device', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'codex-remote-pair-switch-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const authPath = await writeAuth(dir);
-  const future = new Date(Date.now() + 3600_000).toISOString();
+async function setupPairSwitch(t, prefix, newPairResponse) {
+  const { authPath } = await authSetup(t, prefix);
+  const future = futureIso();
   const connectedServerIds = [];
-  let firstOpened;
-  let secondOpened;
-  const onFirstOpen = new Promise(resolve => { firstOpened = resolve; });
-  const onSecondOpen = new Promise(resolve => { secondOpened = resolve; });
+  const { promise: onFirstOpen, resolve: firstOpened } = Promise.withResolvers();
+  const { promise: onSecondOpen, resolve: secondOpened } = Promise.withResolvers();
   const instance = remote(t, {
     authPath,
     wait: () => Promise.resolve(),
     fetchImpl: async (url, options) => {
-      const endpoint = url.split('/').slice(-2).join('/');
+      const endpoint = endpointOf(url);
       if (endpoint === 'server/pair' && options.headers.authorization === 'Bearer tok-old') return jsonResponse(403);
       if (endpoint === 'server/refresh') return jsonResponse(403);
-      if (endpoint === 'server/enroll') return jsonResponse(200, { server_id: 'srv-new', environment_id: 'env-new', remote_control_token: 'tok-new', expires_at: future });
-      if (endpoint === 'server/pair' && options.headers.authorization === 'Bearer tok-new') {
-        return jsonResponse(200, { server_id: 'srv-new', environment_id: 'env-new', pairing_code: 'P-NEW', manual_pairing_code: 'M-NEW', expires_at: future });
-      }
+      if (endpoint === 'server/enroll') return jsonResponse(200, enrollmentResponse('new', future));
+      if (endpoint === 'server/pair' && options.headers.authorization === 'Bearer tok-new') return newPairResponse(future);
       throw new Error(`unexpected ${endpoint}`);
     },
     socketFactory: (_url, options) => {
       const serverId = options.headers['x-codex-server-id'];
       connectedServerIds.push(serverId);
-      const socket = Object.assign(new EventEmitter(), {
-        readyState: WebSocket.OPEN,
-        send() {},
-        ping() {},
-        close() { this.readyState = WebSocket.CLOSED; this.emit('close', 1000); },
-        terminate() { this.readyState = WebSocket.CLOSED; this.emit('close', 1006); },
-      });
+      const socket = fakeSocket({ readyState: WebSocket.OPEN });
       queueMicrotask(() => {
         socket.emit('open');
         if (serverId === 'srv-old') firstOpened();
@@ -881,8 +835,15 @@ test('pair re-enrollment closes an already connected old socket and switches to 
       return socket;
     },
   });
-  instance.state.enrollment = { server_id: 'srv-old', environment_id: 'env-old', remote_control_token: 'tok-old', accountId: 'acct-1', expires_at: future };
+  instance.state.enrollment = cachedEnrollment('old', future);
+  return { instance, connectedServerIds, onFirstOpen, onSecondOpen };
+}
 
+test('pair re-enrollment closes an already connected old socket and switches to the new device', async t => {
+  const { instance, connectedServerIds, onFirstOpen, onSecondOpen } = await setupPairSwitch(
+    t, 'codex-remote-pair-switch-',
+    future => jsonResponse(200, { server_id: 'srv-new', environment_id: 'env-new', pairing_code: 'P-NEW', manual_pairing_code: 'M-NEW', expires_at: future }),
+  );
   const running = instance.run();
   await onFirstOpen;
   assert.equal(instance.status, 'connected');
@@ -896,46 +857,9 @@ test('pair re-enrollment closes an already connected old socket and switches to 
 });
 
 test('re-enrollment switches from old socket to new device even when subsequent server/pair fails with 503', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'codex-remote-pair-503-switch-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const authPath = await writeAuth(dir);
-  const future = new Date(Date.now() + 3600_000).toISOString();
-  const connectedServerIds = [];
-  let firstOpened;
-  let secondOpened;
-  const onFirstOpen = new Promise(resolve => { firstOpened = resolve; });
-  const onSecondOpen = new Promise(resolve => { secondOpened = resolve; });
-  const instance = remote(t, {
-    authPath,
-    wait: () => Promise.resolve(),
-    fetchImpl: async (url, options) => {
-      const endpoint = url.split('/').slice(-2).join('/');
-      if (endpoint === 'server/pair' && options.headers.authorization === 'Bearer tok-old') return jsonResponse(403);
-      if (endpoint === 'server/refresh') return jsonResponse(403);
-      if (endpoint === 'server/enroll') return jsonResponse(200, { server_id: 'srv-new', environment_id: 'env-new', remote_control_token: 'tok-new', expires_at: future });
-      if (endpoint === 'server/pair' && options.headers.authorization === 'Bearer tok-new') return jsonResponse(503);
-      throw new Error(`unexpected ${endpoint}`);
-    },
-    socketFactory: (_url, options) => {
-      const serverId = options.headers['x-codex-server-id'];
-      connectedServerIds.push(serverId);
-      const socket = Object.assign(new EventEmitter(), {
-        readyState: WebSocket.OPEN,
-        send() {},
-        ping() {},
-        close() { this.readyState = WebSocket.CLOSED; this.emit('close', 1000); },
-        terminate() { this.readyState = WebSocket.CLOSED; this.emit('close', 1006); },
-      });
-      queueMicrotask(() => {
-        socket.emit('open');
-        if (serverId === 'srv-old') firstOpened();
-        if (serverId === 'srv-new') secondOpened();
-      });
-      return socket;
-    },
-  });
-  instance.state.enrollment = { server_id: 'srv-old', environment_id: 'env-old', remote_control_token: 'tok-old', accountId: 'acct-1', expires_at: future };
-
+  const { instance, connectedServerIds, onFirstOpen, onSecondOpen } = await setupPairSwitch(
+    t, 'codex-remote-pair-503-switch-', () => jsonResponse(503),
+  );
   const running = instance.run();
   await onFirstOpen;
   await assert.rejects(instance.pair(), /HTTP 503/);

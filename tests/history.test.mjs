@@ -1,14 +1,10 @@
 import "./isolated.mjs";
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
-import { model, setup } from './harness.mjs';
+import { model, setup, stubProtocol } from './harness.mjs';
 import { historyCursor, historyPage } from '../src/pages.mjs';
 import { matches } from '../src/handlers/history.mjs';
 import { threadsHandlers } from '../src/handlers/threads.mjs';
-import { Protocol } from '../src/protocol.mjs';
 
 test('filtered history pages preserve anchors and stop after finding the next page', () => {
   const values = Array.from({ length: 100 }, (_, id) => ({ id: String(id), visible: id % 3 === 0 }));
@@ -116,8 +112,6 @@ test('real Pi search occurrences and timeline preserve Unicode ranges, paginatio
 });
 
 test('thread/items/read returns canonical stored items, deduplicates, omits missing IDs and validates bounds', async t => {
-  const stateDir = await mkdtemp(join(tmpdir(), 'remote-items-read-'));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
   const threadId = 'thread-1';
   const turn = {
     id: 'turn-1', status: 'completed', error: null, startedAt: 1, completedAt: 2, durationMs: 1000, itemsView: 'full',
@@ -127,28 +121,20 @@ test('thread/items/read returns canonical stored items, deduplicates, omits miss
       { type: 'agentMessage', id: 'i3', text: 'done', phase: 'final_answer', delivery: null, memoryCitation: null },
     ],
   };
-  const session = { id: threadId, path: '/tmp/t1.jsonl', cwd: stateDir, created: new Date(1000), modified: new Date(2000), name: 't1', firstMessage: 'hi' };
-  const protocol = new Protocol({
-    stateDir, cwd: stateDir,
-    sessions: { open: async () => { throw new Error('unused'); }, close: async () => {} },
+  let stateDir;
+  const { dir, client } = await stubProtocol(t, {
+    prefix: 'remote-items-read-',
     history: {
-      listSessions: async () => [session],
+      listSessions: async () => [{ id: threadId, path: '/tmp/t1.jsonl', cwd: stateDir, created: new Date(1000), modified: new Date(2000), name: 't1', firstMessage: 'hi' }],
       loadSession: async () => ({ header: { version: 3, id: threadId }, entries: [], leafId: null }),
       projectTurns: () => [turn],
       projectHistory: () => ({ turns: [turn] }),
-      watchSessions: () => null,
     },
   });
-  t.after(() => protocol.close());
-  const call = async (method, params) => {
-    const out = [];
-    await protocol.handle({ id: 1, method, params }, message => out.push(message));
-    return out.at(-1);
-  };
+  stateDir = dir;
 
-  const res = await call('thread/items/read', { threadId, turnId: 'turn-1', itemIds: ['i3', 'missing', '', 'i1', 'i3'] });
-  assert.equal(res.error, undefined);
-  assert.deepEqual(res.result.data.map(entry => [entry.turnId, entry.item.id]), [['turn-1', 'i1'], ['turn-1', 'i3']]);
+  const res = await client.request('thread/items/read', { threadId, turnId: 'turn-1', itemIds: ['i3', 'missing', '', 'i1', 'i3'] });
+  assert.deepEqual(res.data.map(entry => [entry.turnId, entry.item.id]), [['turn-1', 'i1'], ['turn-1', 'i3']]);
 
   for (const params of [
     { threadId, turnId: 'turn-1', itemIds: [] },
@@ -157,33 +143,28 @@ test('thread/items/read returns canonical stored items, deduplicates, omits miss
     { threadId, turnId: 'missing-turn', itemIds: ['i1'] },
     { threadId: 'missing-thread', turnId: 'turn-1', itemIds: ['i1'] },
   ]) {
-    const err = await call('thread/items/read', params);
-    assert.equal(err.error?.code, -32602, JSON.stringify(params));
+    assert.equal((await client.raw('thread/items/read', params)).error?.code, -32602, JSON.stringify(params));
   }
 });
 
 test('thread/search/stream emits per-connection partials and honors cross-kind isolated cancellation', async t => {
-  const stateDir = await mkdtemp(join(tmpdir(), 'remote-search-stream-'));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
-  const sessions = Array.from({ length: 10 }, (_, i) => ({
-    id: `t-${i}`, path: `/tmp/t-${i}.jsonl`, cwd: stateDir,
-    created: new Date(1000 + i * 1000), modified: new Date(1000 + i * 1000), name: `thread ${i}`, firstMessage: `needle ${i}`,
-  }));
+  let stateDir;
   let gate;
   let gateEntered;
-  const protocol = new Protocol({
-    stateDir, cwd: stateDir,
-    sessions: { open: async () => { throw new Error('unused'); }, close: async () => {} },
+  const { dir, protocol } = await stubProtocol(t, {
+    prefix: 'remote-search-stream-',
     history: {
-      listSessions: async () => sessions,
+      listSessions: async () => Array.from({ length: 10 }, (_, i) => ({
+        id: `t-${i}`, path: `/tmp/t-${i}.jsonl`, cwd: stateDir,
+        created: new Date(1000 + i * 1000), modified: new Date(1000 + i * 1000), name: `thread ${i}`, firstMessage: `needle ${i}`,
+      })),
       readSearchText: async path => {
         if (gate && path.endsWith('t-1.jsonl')) { gateEntered?.(); await gate; }
         return `matched needle in ${path}`;
       },
-      watchSessions: () => null,
     },
   });
-  t.after(() => protocol.close());
+  stateDir = dir;
 
   const clientA = [];
   const clientB = [];
@@ -240,78 +221,62 @@ test('thread/search/stream emits per-connection partials and honors cross-kind i
 });
 
 async function setupUnicodeSearch(t, text = `${'İ'.repeat(100)} needle ${'x'.repeat(200)}`) {
-  const stateDir = await mkdtemp(join(tmpdir(), 'remote-search-unicode-'));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
-  const protocol = new Protocol({
-    stateDir, cwd: stateDir,
-    sessions: { open: async () => { throw new Error('unused'); }, close: async () => {} },
+  let stateDir;
+  const { dir, client } = await stubProtocol(t, {
+    prefix: 'remote-search-unicode-',
     history: {
       listSessions: async () => [{ id: 't-u', path: '/tmp/t-u.jsonl', cwd: stateDir, created: new Date(1000), modified: new Date(1000), name: 'unicode', firstMessage: 'hi' }],
       readSearchText: async () => text,
-      watchSessions: () => null,
     },
   });
-  t.after(() => protocol.close());
-  return protocol;
+  stateDir = dir;
+  return client;
 }
 
 test('thread/search snippet maps match offset after case-expanding characters', async t => {
-  const protocol = await setupUnicodeSearch(t, `${'İ'.repeat(100)} 😀 needle ${'😀'.repeat(80)}`);
-  const out = [];
-  await protocol.handle({ id: 1, method: 'thread/search', params: { searchTerm: 'needle' } }, m => out.push(m));
-  const res = out.find(m => m.id === 1);
-  assert.equal(res.error, undefined);
-  assert.equal(res.result.data.length, 1);
-  assert.equal(res.result.data[0].snippet, `${'İ'.repeat(57)} 😀 needle ${'😀'.repeat(59)}`);
-  assert.equal(res.result.data[0].snippet.isWellFormed(), true);
+  const client = await setupUnicodeSearch(t, `${'İ'.repeat(100)} 😀 needle ${'😀'.repeat(80)}`);
+  const res = await client.request('thread/search', { searchTerm: 'needle' });
+  assert.equal(res.data.length, 1);
+  assert.equal(res.data[0].snippet, `${'İ'.repeat(57)} 😀 needle ${'😀'.repeat(59)}`);
+  assert.equal(res.data[0].snippet.isWellFormed(), true);
 });
 
 test('thread/search/stream snippet maps match offset in partial and final results', async t => {
-  const protocol = await setupUnicodeSearch(t, `${'İ'.repeat(100)} needle ${'x'.repeat(200)}`);
-  const out = [];
-  await protocol.handle({ id: 2, method: 'thread/search/stream', params: { searchTerm: 'needle' } }, m => out.push(m));
-  const partial = out.find(m => m.method === 'thread/search/partial');
-  const res = out.find(m => m.id === 2);
-  assert.equal(res.error, undefined);
+  const client = await setupUnicodeSearch(t, `${'İ'.repeat(100)} needle ${'x'.repeat(200)}`);
+  const res = await client.request('thread/search/stream', { searchTerm: 'needle' });
+  const partial = client.records.find(m => m.method === 'thread/search/partial');
   const expected = `${'İ'.repeat(59)} needle ${'x'.repeat(59)}`;
   assert.equal(partial.params.data[0].snippet, expected);
-  assert.equal(res.result.data[0].snippet, expected);
+  assert.equal(res.data[0].snippet, expected);
 });
 
 test('thread/search/stream validates pagination before scanning and skips ENOENT files', async t => {
-  const stateDir = await mkdtemp(join(tmpdir(), 'remote-search-enoent-'));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  let stateDir;
   let reads = 0;
-  const sessions = [
-    { id: 't-gone', path: '/tmp/t-gone.jsonl', cwd: stateDir, created: new Date(1000), modified: new Date(1000), name: 'gone', firstMessage: 'needle' },
-    { id: 't-ok', path: '/tmp/t-ok.jsonl', cwd: stateDir, created: new Date(2000), modified: new Date(2000), name: 'ok', firstMessage: 'needle' },
-  ];
-  const protocol = new Protocol({
-    stateDir, cwd: stateDir,
-    sessions: { open: async () => { throw new Error('unused'); }, close: async () => {} },
+  const { dir, client } = await stubProtocol(t, {
+    prefix: 'remote-search-enoent-',
     history: {
-      listSessions: async () => sessions,
+      listSessions: async () => [
+        { id: 't-gone', path: '/tmp/t-gone.jsonl', cwd: stateDir, created: new Date(1000), modified: new Date(1000), name: 'gone', firstMessage: 'needle' },
+        { id: 't-ok', path: '/tmp/t-ok.jsonl', cwd: stateDir, created: new Date(2000), modified: new Date(2000), name: 'ok', firstMessage: 'needle' },
+      ],
       readSearchText: async path => {
         reads++;
         if (path.endsWith('t-gone.jsonl')) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
         return 'found needle here';
       },
-      watchSessions: () => null,
     },
   });
-  t.after(() => protocol.close());
+  stateDir = dir;
 
-  const badCursorOut = [];
-  await protocol.handle({ id: 1, method: 'thread/search/stream', params: { searchTerm: 'needle', cursor: 'bad' } }, m => badCursorOut.push(m));
-  assert.equal(badCursorOut.find(m => m.id === 1)?.error?.code, -32602);
-  assert.equal(badCursorOut.filter(m => m.method === 'thread/search/partial').length, 0);
+  const badCursor = await client.raw('thread/search/stream', { searchTerm: 'needle', cursor: 'bad' });
+  assert.equal(badCursor.error?.code, -32602);
+  assert.equal(client.records.filter(m => m.method === 'thread/search/partial').length, 0);
   assert.equal(reads, 0, 'invalid cursor must reject before scanning files');
 
-  const enoentOut = [];
-  await protocol.handle({ id: 2, method: 'thread/search/stream', params: { searchTerm: 'needle' } }, m => enoentOut.push(m));
-  assert.equal(enoentOut.find(m => m.id === 2)?.error, undefined);
-  assert.deepEqual(enoentOut.find(m => m.id === 2)?.result?.data?.map(hit => hit.thread.id), ['t-ok']);
-  assert.deepEqual(enoentOut.filter(m => m.method === 'thread/search/partial').flatMap(m => m.params.data.map(hit => hit.thread.id)), ['t-ok']);
+  const ok = await client.request('thread/search/stream', { searchTerm: 'needle' });
+  assert.deepEqual(ok.data.map(hit => hit.thread.id), ['t-ok']);
+  assert.deepEqual(client.records.filter(m => m.method === 'thread/search/partial').flatMap(m => m.params.data.map(hit => hit.thread.id)), ['t-ok']);
 });
 
 test('matches preserves Unicode and surrogate boundaries in both modes', () => {

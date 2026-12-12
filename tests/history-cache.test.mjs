@@ -2,30 +2,26 @@ import "./isolated.mjs";
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { listSessions, loadSession, projectHistory, readHistory, readSearchText } from '../src/history.mjs';
 import { Protocol } from '../src/protocol.mjs';
+import { restoreEnv, tempDir } from './harness.mjs';
 
 const header = { type: 'session', id: 'session', cwd: '/project', timestamp: '2026-01-01T00:00:00Z' };
 const message = (text, id = 'user', parentId = null) => ({ type: 'message', id, parentId, message: { role: 'user', content: text } });
 const jsonl = (...records) => records.map(record => JSON.stringify(record)).join('\n') + '\n';
 
 async function fixture(t) {
-  const root = await fs.mkdtemp(join(tmpdir(), 'history-cache-'));
-  const originalDir = process.env.PI_CODING_AGENT_SESSION_DIR;
-  process.env.PI_CODING_AGENT_SESSION_DIR = root;
+  const root = await tempDir(t, 'history-cache-');
+  restoreEnv(t, { PI_CODING_AGENT_SESSION_DIR: root });
   const readFile = fs.readFile;
   let reads = 0;
   t.mock.method(fs, 'readFile', (...args) => { reads++; return readFile(...args); });
   syncBuiltinESMExports();
-  t.after(async () => {
+  t.after(() => {
     t.mock.restoreAll();
     syncBuiltinESMExports();
-    if (originalDir === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
-    else process.env.PI_CODING_AGENT_SESSION_DIR = originalDir;
-    await fs.rm(root, { recursive: true, force: true });
   });
   return { root, reads: () => reads };
 }
@@ -174,17 +170,8 @@ test('warm RPC projections are reused until the leaf or entry mappings change', 
 });
 
 test('sessions follow the global sessionDir setting when the environment sets none', async t => {
-  const agent = await fs.mkdtemp(join(tmpdir(), 'history-agent-'));
-  const saved = { dir: process.env.PI_CODING_AGENT_DIR, sessions: process.env.PI_CODING_AGENT_SESSION_DIR };
-  t.after(async () => {
-    for (const [key, value] of [['PI_CODING_AGENT_DIR', saved.dir], ['PI_CODING_AGENT_SESSION_DIR', saved.sessions]]) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-    await fs.rm(agent, { recursive: true, force: true });
-  });
-  process.env.PI_CODING_AGENT_DIR = agent;
-  delete process.env.PI_CODING_AGENT_SESSION_DIR;
+  const agent = await tempDir(t, 'history-agent-');
+  restoreEnv(t, { PI_CODING_AGENT_DIR: agent, PI_CODING_AGENT_SESSION_DIR: undefined });
   await fs.mkdir(join(agent, 'custom'));
   await fs.writeFile(join(agent, 'settings.json'), JSON.stringify({ sessionDir: join(agent, 'custom') }));
   await fs.writeFile(join(agent, 'custom', 'session.jsonl'), jsonl(header, message('first')));

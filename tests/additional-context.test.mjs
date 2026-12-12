@@ -1,7 +1,6 @@
 import "./isolated.mjs";
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { model, setup } from './harness.mjs';
 
@@ -14,9 +13,6 @@ const collaborationMode = { mode: 'default', settings: { model, reasoning_effort
 
 test('desktop context is ignored on start and steer; default collaboration maps model and effort', async t => {
   const f = await setup(t);
-  const extension = join(f.root, 'provider.ts');
-  const source = await readFile(extension, 'utf8');
-  await writeFile(extension, source.replace("models: [{ id: 'scripted'", "models: [{ id: 'reasoning', name: 'Reasoning fixture', reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 4096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }, { id: 'scripted'"));
   const { protocol, client } = f.start({ releaseDelayMs: 60000 });
   const { thread } = await client.request('thread/start', { cwd: f.cwd, model, personality: 'friendly' });
   const params = { threadId: thread.id, turnTrigger: 'composer', additionalContext,

@@ -1,12 +1,11 @@
 import "./isolated.mjs";
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { readFile, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { Protocol } from '../src/protocol.mjs';
-import { model, setup } from './harness.mjs';
+import { model, setup, stubProtocol, waitFor } from './harness.mjs';
 
 test('command/exec runs the phone git checks inside the official Codex sandbox', { timeout: 60000 }, async t => {
   const f = await setup(t);
@@ -35,14 +34,10 @@ test('command/exec runs the phone git checks inside the official Codex sandbox',
   assert.notEqual((await pending).result.exitCode, 0);
 
   // Anonymous command/exec without timeout is tracked and killed on disconnect and protocol.close().
-  const waitPid = async () => {
-    for (let i = 0; i < 50; i++) {
-      const entry = [...protocol.execProcesses.values()].flatMap(map => [...map.values()])[0];
-      if (entry?.child.pid) return entry.child.pid;
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
-    throw new Error('anonymous command/exec was not registered');
-  };
+  const waitPid = () => waitFor(
+    () => [...protocol.execProcesses.values()].flatMap(map => [...map.values()])[0]?.child.pid,
+    'anonymous command/exec registered',
+  );
   const onDisconnect = run(['sleep', '30'], { disableTimeout: true });
   const disconnectPid = await waitPid();
   client.disconnect();
@@ -135,15 +130,13 @@ test('command/exec handles closed stdin pipes, notification filters, and throwin
 });
 
 test('thread/shellCommand does not leave unhandled rejections when runShell fails', async t => {
-  const stateDir = await mkdtemp(join(tmpdir(), 'remote-shell-fail-'));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
   const unhandled = [];
   const onUnhandled = reason => unhandled.push(reason);
   process.on('unhandledRejection', onUnhandled);
   t.after(() => process.off('unhandledRejection', onUnhandled));
 
   const rpc = {
-    id: 't-shell', cwd: stateDir, sessionFile: null,
+    id: 't-shell', sessionFile: null,
     state: { isStreaming: false, isCompacting: false, pendingMessageCount: 0 },
     pending: new Map(), messageEndsAt: new WeakMap(),
     refresh: async () => {},
@@ -151,20 +144,17 @@ test('thread/shellCommand does not leave unhandled rejections when runShell fail
     onEvent: () => () => {},
     close: async () => {},
   };
-  const protocol = new Protocol({
-    stateDir, cwd: stateDir,
-    sessions: { open: async () => rpc, close: async () => {}, persistedPaths: new Map() },
-    history: { listSessions: async () => [], watchSessions: () => null },
+  const { dir, protocol, client } = await stubProtocol(t, {
+    prefix: 'remote-shell-fail-',
+    sessions: { open: async () => rpc },
   });
-  t.after(() => protocol.close());
+  rpc.cwd = dir;
   await protocol.ready;
   protocol.meta.owned = { 't-shell': true };
   protocol.loaded.set('t-shell', rpc);
 
-  const out = [];
-  await protocol.handle({ id: 1, method: 'thread/shellCommand', params: { threadId: 't-shell', command: 'echo hi' } }, m => out.push(m));
-  assert.equal(out.find(m => m.id === 1)?.error, undefined);
-  await new Promise(resolve => setTimeout(resolve, 20));
-  assert.equal(out.find(m => m.method === 'turn/completed')?.params?.turn?.status, 'failed');
+  await client.request('thread/shellCommand', { threadId: 't-shell', command: 'echo hi' });
+  const completed = await client.notification('turn/completed');
+  assert.equal(completed.params.turn.status, 'failed');
   assert.deepEqual(unhandled, []);
 });

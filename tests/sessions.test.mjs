@@ -5,14 +5,19 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { RpcSession } from '../src/sessions.mjs';
 
-test('RPC framing preserves chunked Unicode responses, events and invalid-output failures', async t => {
-  let signal;
+function fakeRpc(t, { child: childExtra, ...options } = {}) {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
-    kill(value) { signal = value; },
+    kill() {}, ...childExtra,
   });
   t.after(() => { for (const stream of [child.stdin, child.stdout, child.stderr]) stream.destroy(); });
-  const rpc = new RpcSession(child, { cwd: '/tmp', requestTimeoutMs: 1000, onState() {}, onClose() {} });
+  const rpc = new RpcSession(child, { cwd: '/tmp', requestTimeoutMs: 1000, onState() {}, onClose() {}, ...options });
+  return { child, rpc };
+}
+
+test('RPC framing preserves chunked Unicode responses, events and invalid-output failures', async t => {
+  let signal;
+  const { child, rpc } = fakeRpc(t, { child: { kill(value) { signal = value; } } });
   const events = [];
   rpc.onEvent(event => events.push(event.type));
   const data = { entries: [{ text: '中文🙂\u2028\u2029\n'.repeat(8192) }] };
@@ -36,9 +41,7 @@ test('RPC framing preserves chunked Unicode responses, events and invalid-output
 });
 
 test('a state snapshot does not overwrite a run that starts in the same chunk', async t => {
-  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill() {} });
-  t.after(() => { for (const stream of [child.stdin, child.stdout, child.stderr]) stream.destroy(); });
-  const rpc = new RpcSession(child, { cwd: '/tmp', requestTimeoutMs: 1000, onState() {}, onClose() {} });
+  const { child, rpc } = fakeRpc(t);
   const refreshed = rpc.refresh();
   const command = JSON.parse(child.stdin.read().toString());
   child.stdout.write([
@@ -50,11 +53,7 @@ test('a state snapshot does not overwrite a run that starts in the same chunk', 
 });
 
 test('a failed session stops its Pi', async t => {
-  const child = Object.assign(new EventEmitter(), {
-    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null, kill() {},
-  });
-  t.after(() => { for (const stream of [child.stdin, child.stdout, child.stderr]) stream.destroy(); });
-  const rpc = new RpcSession(child, { cwd: '/tmp', requestTimeoutMs: 1000, shutdownTimeoutMs: 1000, onState() {}, onClose() {} });
+  const { child, rpc } = fakeRpc(t, { child: { exitCode: null, signalCode: null }, shutdownTimeoutMs: 1000 });
   child.stdin.emit('error', new Error('EPIPE'));
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(rpc.closing);

@@ -20,6 +20,10 @@ const view = turns => turns.map(turn => [turn.id, turn.status, turn.items.map(it
 const agentResult = (name, status, body) => `<agent-result name="${name}" id="0${name}" status="${status}">\n${body}\n</agent-result>`;
 // pi-agents records each Agent it starts, and its notices carry their results.
 const spawned = name => ({ type: 'custom', id: `s-${name}`, timestamp, customType: 'pi-agents-agent', data: { id: `0${name}-full`, name } });
+const told = (id, value, { isError = false, intro } = {}) => [
+  assistant(`a-${id}`, 'toolUse', [...(intro ? [text(intro)] : []), { type: 'toolCall', id, name: 'message_user', arguments: { text: value } }]),
+  { type: 'message', id: `r-${id}`, timestamp, message: { role: 'toolResult', toolCallId: id, toolName: 'message_user', content: [text(isError ? 'failed' : 'Message sent.')], details: isError ? undefined : { toUser: { text: value } }, isError } },
+];
 const results = (id, ...values) => notice(id, values.map(([name, status, body]) => agentResult(name, status, body)).join('\n\n'), 'pi-agents',
   { delivery: 'steer', results: values.map(([name, status, body]) => ({ name, id: `0${name}`, status, body })) });
 const programResults = (id, ...values) => notice(id,
@@ -133,10 +137,10 @@ test('a notice that starts a turn in an idle Pi is shown live and matches its hi
   await rpc.request('prompt', { message: '/fixture-notify make check' });
   const { params: { turn } } = await waitFor(() => client.records.filter(record => record.method === 'turn/started')[0], 'notice turn started');
   await client.notification('turn/completed', params => params.turn.id === turn.id);
-  const live = client.records.filter(record => record.method === 'item/completed' && record.params.turnId === turn.id).map(record => record.params.item);
+  const live = client.completedItems(turn.id);
   assert.deepEqual(live.map(item => [item.type, item.phase]), [['commandExecution', undefined], ['agentMessage', 'final_answer']]);
   assert.deepEqual([live[0].command, live[0].cwd, live[0].aggregatedOutput, live[0].exitCode, live[0].durationMs, live[0].status], ['make check', f.cwd, 'ok\n', 0, 1500, 'completed']);
-  const history = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full' })).data;
+  const history = await client.turns(thread.id);
   const shown = history.find(value => value.id === turn.id);
   assert.ok(shown, JSON.stringify(history.map(value => value.id)));
   assert.deepEqual(shown.items.map(item => item.id), live.map(item => item.id));
@@ -152,16 +156,16 @@ test('a notice an idle Pi appends without a run is shown live in its own turn', 
     const { params: { turn } } = await waitFor(() => client.records.filter(record => record.method === 'turn/started')[index], 'notice turn started');
     const completed = await client.notification('turn/completed', params => params.turn.id === turn.id);
     assert.equal(completed.params.turn.status, 'completed');
-    return { id: turn.id, items: client.records.filter(record => record.method === 'item/completed' && record.params.turnId === turn.id).map(record => record.params.item) };
+    return { id: turn.id, items: client.completedItems(turn.id) };
   };
   const first = await note('Navigation cancelled', 0);
   const second = await note('Tree navigation failed', 1);
   assert.deepEqual([...first.items, ...second.items].map(item => [item.type, item.phase, item.text]), [
     ['agentMessage', 'commentary', 'Navigation cancelled'], ['agentMessage', 'commentary', 'Tree navigation failed'],
   ]);
-  assert.equal(client.records.filter(record => record.method === 'item/completed').length, 2);
+  assert.equal(client.completedItems().length, 2);
   assert.equal(client.records.filter(record => record.method === 'turn/completed').length, 2);
-  const history = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full', sortDirection: 'asc' })).data;
+  const history = await client.turns(thread.id, { sortDirection: 'asc' });
   const view = turn => [turn.id, turn.items.map(item => item.id)];
   assert.deepEqual(history.map(view), [first, second].map(view));
 });
@@ -191,9 +195,9 @@ test('input that arrives while a notice turn records its entries is shown once w
   const check = async (turnId, expected) => {
     const completed = await client.notification('turn/completed', params => params.turn.id === turnId);
     assert.equal(completed.params.turn.status, 'completed');
-    const live = client.records.filter(record => record.method === 'item/completed' && record.params.turnId === turnId).map(record => record.params.item);
+    const live = client.completedItems(turnId);
     assert.deepEqual(live.map(item => item.text ?? item.content[0].text), expected);
-    const history = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full', sortDirection: 'asc' })).data;
+    const history = await client.turns(thread.id, { sortDirection: 'asc' });
     assert.deepEqual(history.find(turn => turn.id === turnId)?.items.map(item => item.id), live.map(item => item.id));
   };
 
@@ -268,7 +272,7 @@ test('an Agent result delivered while a notice turn records its entries is shown
   assert.equal(completed.params.turn.status, 'completed');
   const shown = client.records.slice(0, client.records.indexOf(completed)).filter(record => record.method === 'item/completed' && record.params.turnId === turn.id).map(record => record.params.item);
   assert.deepEqual(shown.map(item => item.text), ['Agent result from **first** (0first): completed\n\ndone', 'Agent result from **second** (0second): completed\n\ndone']);
-  const history = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full', sortDirection: 'asc' })).data;
+  const history = await client.turns(thread.id, { sortDirection: 'asc' });
   assert.deepEqual(history.find(value => value.id === turn.id)?.items.map(item => item.id), shown.map(item => item.id));
 });
 
@@ -276,12 +280,13 @@ test('a compaction that starts while a notice turn records its entries completes
   const f = await setup(t);
   const { protocol, client } = f.start();
   const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  // Mark in use before the seed turn finishes so idle release cannot race with driving the RPC directly.
+  protocol.inUse.set(thread.id, 1);
+  t.after(() => protocol.inUse.delete(thread.id));
   await client.turn(thread.id, 'first');
   const rpc = await protocol.rpc(thread.id);
-  // In use, as a client request holds it, so that the daemon does not release the idle thread this test drives directly.
-  protocol.inUse.set(thread.id, 1);
   const { saveMetadata: save } = protocol, { receive } = rpc;
-  t.after(() => { protocol.saveMetadata = save; rpc.receive = receive; protocol.inUse.delete(thread.id); });
+  t.after(() => { protocol.saveMetadata = save; rpc.receive = receive; });
   // Pi compacts while the turn saves its entry mappings, and its end is held until the turn has settled.
   let held, compacted;
   rpc.receive = function (record) {
@@ -307,16 +312,12 @@ test('a compaction that starts while a notice turn records its entries completes
   assert.equal(completed.params.turn.status, 'completed');
   const shown = client.records.slice(0, client.records.indexOf(completed)).filter(record => record.method === 'item/completed' && record.params.turnId === turn.id).map(record => record.params.item);
   assert.deepEqual(shown.map(item => item.type), ['agentMessage', 'contextCompaction']);
-  const history = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full', sortDirection: 'asc' })).data;
+  const history = await client.turns(thread.id, { sortDirection: 'asc' });
   assert.deepEqual(history.find(value => value.id === turn.id)?.items.map(item => item.id), shown.map(item => item.id));
 });
 
 test("what a main Agent said through message_user is the turn's answer, and the rest of its text commentary", () => {
-  const told = (id, value, isError = false) => [
-    assistant(`a-${id}`, 'toolUse', [text('Telling the user'), { type: 'toolCall', id, name: 'message_user', arguments: { text: value } }]),
-    { type: 'message', id: `r-${id}`, timestamp, message: { role: 'toolResult', toolCallId: id, toolName: 'message_user', content: [text(isError ? 'failed' : 'Message sent.')], details: isError ? undefined : { toUser: { text: value } }, isError } },
-  ];
-  const [turn] = projectTurns(chain([user('u1', 'Do it'), assistant('a1', 'toolUse', [text('Working'), call('c1')]), result('c1'), ...told('m1', 'It is done.'), assistant('a2', 'stop', [text('Record of the work')])]));
+  const [turn] = projectTurns(chain([user('u1', 'Do it'), assistant('a1', 'toolUse', [text('Working'), call('c1')]), result('c1'), ...told('m1', 'It is done.', { intro: 'Telling the user' }), assistant('a2', 'stop', [text('Record of the work')])]));
   assert.deepEqual(turn.items.filter(item => item.type !== 'userMessage').map(item => [item.type, item.id, item.text ?? null, item.phase ?? null]), [
     ['agentMessage', 'a1:0', 'Working', 'commentary'],
     ['commandExecution', 'c1', null, null],
@@ -325,7 +326,7 @@ test("what a main Agent said through message_user is the turn's answer, and the 
     ['agentMessage', 'a2:0', 'Record of the work', 'commentary'],
   ]);
   // Without the mark, as before: its last text is the answer, and a failed call shows as a tool's.
-  const [plain] = projectTurns(chain([user('u1', 'Do it'), ...told('m2', 'Nope', true), assistant('a2', 'stop', [text('Answer')])]));
+  const [plain] = projectTurns(chain([user('u1', 'Do it'), ...told('m2', 'Nope', { isError: true, intro: 'Telling the user' }), assistant('a2', 'stop', [text('Answer')])]));
   assert.deepEqual(plain.items.filter(item => item.type === 'agentMessage').map(item => [item.id, item.phase]), [['a-m2:0', 'commentary'], ['a2:0', 'final_answer']]);
   assert.ok(plain.items.some(item => item.id === 'm2' && item.type !== 'agentMessage'));
 });
@@ -334,29 +335,23 @@ test("live, what message_user said is the turn's answer and the text after it co
   const f = await setup(t, { messageUser: true });
   const { client } = f.start();
   const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
-  const { turn } = await client.request('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'message_user It is done.' }] });
-  await client.notification('turn/completed', params => params.turn.id === turn.id);
-  const live = client.records.filter(record => record.method === 'item/completed' && record.params.turnId === turn.id && record.params.item.type !== 'userMessage').map(record => record.params.item);
+  const turn = await client.turn(thread.id, 'message_user It is done.');
+  const live = client.completedItems(turn.id).filter(item => item.type !== 'userMessage');
   assert.deepEqual(live.map(item => [item.type, item.text, item.phase]), [
     ['agentMessage', 'Working on it.', 'commentary'], ['agentMessage', 'It is done.', 'final_answer'], ['agentMessage', 'done:message_user', 'commentary'],
   ]);
-  const history = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full' })).data.find(value => value.id === turn.id);
+  const history = (await client.turns(thread.id)).find(value => value.id === turn.id);
   assert.deepEqual(history.items.filter(item => item.type !== 'userMessage').map(item => [item.id, item.phase]), live.map(item => [item.id, item.phase]));
   // A turn of a session that has message_user, which said nothing through it, has no answer.
-  const { turn: quiet } = await client.request('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'hello' }] });
-  await client.notification('turn/completed', params => params.turn.id === quiet.id);
-  const said = client.records.filter(record => record.method === 'item/completed' && record.params.turnId === quiet.id && record.params.item.type === 'agentMessage').map(record => record.params.item.phase);
+  const quiet = await client.turn(thread.id, 'hello');
+  const said = client.completedItems(quiet.id).filter(item => item.type === 'agentMessage').map(item => item.phase);
   assert.deepEqual(said, ['commentary']);
-  const quietHistory = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full' })).data.find(value => value.id === quiet.id);
+  const quietHistory = (await client.turns(thread.id)).find(value => value.id === quiet.id);
   assert.deepEqual(quietHistory.items.filter(item => item.type === 'agentMessage').map(item => item.phase), said);
 });
 
 test("a session that has message_user answers only with what it said, a turn's texts together, and one that does not with its last text", () => {
   const system = (id, added, removed = []) => ({ type: 'message', id, timestamp, message: { role: 'system', content: '', toolsAdded: added.map(name => ({ name })), toolsRemoved: removed.map(name => ({ name })), timestamp: 0 } });
-  const told = (id, value) => [
-    assistant(`a-${id}`, 'toolUse', [{ type: 'toolCall', id, name: 'message_user', arguments: { text: value } }]),
-    { type: 'message', id: `r-${id}`, timestamp, message: { role: 'toolResult', toolCallId: id, toolName: 'message_user', content: [text('Message sent.')], details: { toUser: { text: value } }, isError: false } },
-  ];
   const answers = turn => turn.items.filter(item => item.type === 'agentMessage').map(item => [item.text, item.phase]);
   const turns = projectTurns(chain([
     system('s1', ['read', 'message_user']),
@@ -383,44 +378,34 @@ test('input steered while Pi settles runs once, right after it settles', { timeo
   await client.notification('item/completed', params => params.item.type === 'agentMessage' && /\|next$/.test(params.item.text));
   assert.deepEqual((await f.calls()).map(call => call.prompt), ['settle-slow', 'next']);
   await client.notification('turn/completed', params => params.turn.id === turn.id);
-  const turns = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full' })).data;
+  const turns = await client.turns(thread.id);
   assert.deepEqual(turns.map(value => [value.status, value.items.filter(item => item.type === 'userMessage').map(item => item.content[0].text)]), [['completed', ['settle-slow', 'next']]]);
 });
 
+const steerBefore = () => [user('u1', 'Report'), ...told('m1', 'First'), assistant('a1', 'stop', [text('Closing')]), user('u2', 'And?')];
+const steerAll = () => chain([...steerBefore(), ...told('m2', 'Second'), assistant('a2', 'stop', [text('Done')])]);
+const answerOf = turns => turns.flatMap(turn => turn.items).find(item => item.id === 'm2').text;
+
 test("a Codex steer after a closing answer keeps what the turn said through message_user", () => {
-  const told = (id, value) => [
-    assistant(`a-${id}`, 'toolUse', [{ type: 'toolCall', id, name: 'message_user', arguments: { text: value } }]),
-    { type: 'message', id: `r-${id}`, timestamp, message: { role: 'toolResult', toolCallId: id, toolName: 'message_user', content: [text('Message sent.')], details: { toUser: { text: value } }, isError: false } },
-  ];
-  const turns = projectTurns(chain([user('u1', 'Report'), ...told('m1', 'First'), assistant('a1', 'stop', [text('Closing')]), user('u2', 'And?'), ...told('m2', 'Second'), assistant('a2', 'stop', [text('Done')])]),
-    { entryMappings: { u2: { turnId: 'u1', steer: true } } });
-  assert.equal(turns.flatMap(turn => turn.items).find(item => item.id === 'm2').text, 'First\n\nSecond');
+  const turns = projectTurns(steerAll(), { entryMappings: { u2: { turnId: 'u1', steer: true } } });
+  assert.equal(answerOf(turns), 'First\n\nSecond');
 });
 
 test("a history read again after a Codex steer keeps what the turn said before it", () => {
-  const told = (id, value) => [
-    assistant(`a-${id}`, 'toolUse', [{ type: 'toolCall', id, name: 'message_user', arguments: { text: value } }]),
-    { type: 'message', id: `r-${id}`, timestamp, message: { role: 'toolResult', toolCallId: id, toolName: 'message_user', content: [text('Message sent.')], details: { toUser: { text: value } }, isError: false } },
-  ];
   const options = { entryMappings: { u2: { turnId: 'u1', steer: true } } };
-  const before = chain([user('u1', 'Report'), ...told('m1', 'First'), assistant('a1', 'stop', [text('Closing')]), user('u2', 'And?')]);
+  const before = chain(steerBefore());
   const all = chain([...before, ...told('m2', 'Second')]);
   const previous = projectHistory(before, options);
-  assert.equal(projectHistory(all, { ...options, previous }).turns.flatMap(turn => turn.items).find(item => item.id === 'm2').text, 'First\n\nSecond');
+  assert.equal(answerOf(projectHistory(all, { ...options, previous }).turns), 'First\n\nSecond');
 });
 
 test("a history read again at each step after a Codex steer matches one read once", () => {
-  const told = (id, value) => [
-    assistant(`a-${id}`, 'toolUse', [{ type: 'toolCall', id, name: 'message_user', arguments: { text: value } }]),
-    { type: 'message', id: `r-${id}`, timestamp, message: { role: 'toolResult', toolCallId: id, toolName: 'message_user', content: [text('Message sent.')], details: { toUser: { text: value } }, isError: false } },
-  ];
   const options = { entryMappings: { u1: { turnId: 't1' }, u2: { turnId: 't1', steer: true } } };
-  const all = chain([user('u1', 'Report'), ...told('m1', 'First'), assistant('a1', 'stop', [text('Closing')]), user('u2', 'And?'), ...told('m2', 'Second'), assistant('a2', 'stop', [text('Done')])]);
+  const all = steerAll();
   let previous;
   for (let length = 1; length <= all.length; length++) previous = projectHistory(all.slice(0, length), { ...options, previous });
-  const answer = projection => projection.turns.flatMap(turn => turn.items).find(item => item.id === 'm2').text;
-  assert.equal(answer(previous), answer(projectHistory(all, options)));
-  assert.equal(answer(previous), 'First\n\nSecond');
+  assert.equal(answerOf(previous.turns), answerOf(projectHistory(all, options).turns));
+  assert.equal(answerOf(previous.turns), 'First\n\nSecond');
 });
 
 test("a message from another Agent recorded before details listed its sender and note shows nothing, nor the note", () => {

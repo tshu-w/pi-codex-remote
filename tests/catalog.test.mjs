@@ -1,32 +1,39 @@
 import "./isolated.mjs";
 // The catalog of saved sessions: read once, refreshed when a watcher sees the session directory change.
 import assert from 'node:assert/strict';
-import { appendFile, mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { appendFile, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import * as history from '../src/history.mjs';
-import { Protocol } from '../src/protocol.mjs';
-import { model, phone, setup, waitFor } from './harness.mjs';
+import { model, restoreEnv, setup, stubProtocol, tempDir, waitFor } from './harness.mjs';
+
+const sessionJsonl = (cwd, id, ...entries) => [
+  { type: 'session', version: 3, id, timestamp: new Date().toISOString(), cwd },
+  ...entries,
+].map(entry => `${JSON.stringify(entry)}\n`).join('');
+
+async function catalogFixture(t, { seed, history: historyExtra, trash } = {}) {
+  const root = await tempDir(t, 'codex-remote-catalog-', { real: true });
+  restoreEnv(t, { PI_CODING_AGENT_SESSION_DIR: root });
+  await seed?.(root);
+  const { protocol, client } = await stubProtocol(t, {
+    dir: root, stateDir: join(root, '.state'),
+    history: { ...history, ...historyExtra },
+    ...(trash && { trash }),
+  });
+  await protocol.ready;
+  return { root, protocol, client };
+}
 
 test('reads use the catalog until a session is added, renamed or removed', async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'codex-remote-catalog-')));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  process.env.PI_CODING_AGENT_SESSION_DIR = root;
-  const session = (id, ...entries) => [{ type: 'session', version: 3, id, timestamp: new Date().toISOString(), cwd: root }, ...entries].map(entry => `${JSON.stringify(entry)}\n`).join('');
   const user = { type: 'message', id: 'u1', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'hello', timestamp: Date.now() } };
   const a = '01a1a514-0000-7000-8000-00000000000a';
   const b = '01a1a514-0000-7000-8000-00000000000b';
-  await writeFile(join(root, 'a.jsonl'), session(a, user));
   let lists = 0;
-  const protocol = new Protocol({
-    sessions: { persistedPaths: new Map(), open: async () => { throw new Error('no Pi'); }, close: async () => {} },
-    history: { ...history, listSessions: options => { lists++; return history.listSessions(options); } },
-    cwd: root, stateDir: join(root, '.state'),
+  const { root, protocol, client } = await catalogFixture(t, {
+    seed: root => writeFile(join(root, 'a.jsonl'), sessionJsonl(root, a, user)),
+    history: { listSessions: options => { lists++; return history.listSessions(options); } },
   });
-  t.after(() => protocol.close());
-  await protocol.ready;
-  const client = phone(protocol);
   const names = async () => (await client.request('thread/list', {})).data.map(thread => [thread.id, thread.name]);
   assert.deepEqual(await names(), [[a, null]]);
   // The watcher may still report writing the session it was started after.
@@ -44,37 +51,28 @@ test('reads use the catalog until a session is added, renamed or removed', async
   assert.equal(refreshes, 2);
   assert.equal(lists, read, 'a loaded thread needs no refresh');
   protocol.loaded.delete(a);
-  await writeFile(join(root, 'b.jsonl'), session(b, user));
+  await writeFile(join(root, 'b.jsonl'), sessionJsonl(root, b, user));
   await waitFor(async () => (await names()).length === 2, 'added session listed');
   await appendFile(join(root, 'a.jsonl'), `${JSON.stringify({ type: 'session_info', id: 'n1', parentId: 'u1', timestamp: new Date().toISOString(), name: 'renamed' })}\n`);
   await waitFor(async () => (await names()).some(([id, name]) => id === a && name === 'renamed'), 'renamed session listed');
   await rm(join(root, 'b.jsonl'));
   await waitFor(async () => (await names()).length === 1, 'removed session unlisted');
-  const outside = await realpath(await mkdtemp(join(tmpdir(), 'codex-remote-project-')));
-  t.after(() => rm(outside, { recursive: true, force: true }));
+  const outside = await tempDir(t, 'codex-remote-project-', { real: true });
   await mkdir(join(outside, '--Users-me-.config--'));
-  await writeFile(join(outside, '--Users-me-.config--', 'b.jsonl'), session(b, user));
+  await writeFile(join(outside, '--Users-me-.config--', 'b.jsonl'), sessionJsonl(root, b, user));
   await rename(join(outside, '--Users-me-.config--'), join(root, '--Users-me-.config--'));
   await waitFor(async () => (await names()).length === 2, 'moved-in dotted directory listed');
 });
 
 test('a cached catalog the watcher has not refreshed is reread for moved and new sessions', async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'codex-remote-catalog-')));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  process.env.PI_CODING_AGENT_SESSION_DIR = root;
-  const session = id => `${JSON.stringify({ type: 'session', version: 3, id, timestamp: new Date().toISOString(), cwd: root })}\n`;
   const a = '01a1a514-0000-7000-8000-00000000000a';
   const agent = '01a1a514-0000-7000-8000-00000000000c';
-  await writeFile(join(root, 'a.jsonl'), session(a));
   const checked = [];
-  const protocol = new Protocol({
-    sessions: { persistedPaths: new Map(), open: async () => { throw new Error('no Pi'); }, close: async () => {} },
-    history: { ...history, watchSessions: () => ({ close() {} }) },
+  const { root, protocol } = await catalogFixture(t, {
+    history: { watchSessions: () => ({ close() {} }) },
     trash: { assertSessionNotOpen: async path => { checked.push(path); throw new Error('checked'); } },
-    cwd: root, stateDir: join(root, '.state'),
   });
-  t.after(() => protocol.close());
-  await protocol.ready;
+  await writeFile(join(root, 'a.jsonl'), sessionJsonl(root, a));
   await protocol.discover();
   const moved = join(root, '--Users-me-.config--', 'a.jsonl');
   await mkdir(dirname(moved));
@@ -85,7 +83,7 @@ test('a cached catalog the watcher has not refreshed is reread for moved and new
   await assert.rejects(protocol.takeover({ threadId: a }, null, {}), /checked/);
   assert.equal(checked.at(-1), join(root, 'a.jsonl'), 'takeover reads the moved session');
   await mkdir(join(root, 'subagents'));
-  await writeFile(join(root, 'subagents', 'agent.jsonl'), session(agent));
+  await writeFile(join(root, 'subagents', 'agent.jsonl'), sessionJsonl(root, agent));
   await assert.rejects(protocol.rpc(agent), /Sub-agent threads are read-only/);
   assert.equal(checked.length, 2);
 });

@@ -5,19 +5,57 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { createServer } from 'node:net';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as drain } from 'node:timers/promises';
 import test from 'node:test';
 import { codeVersion, createRetirement, hasPiAgents, nodeCommand, paths, readLine, setEnabled } from '../src/daemon.mjs';
+import { restoreEnv, tempDir, waitFor } from './harness.mjs';
 
-const temporary = async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'codex-remote-daemon-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  return dir;
+const temporary = t => tempDir(t, 'codex-remote-daemon-');
+const temporaryState = async t => {
+  const dir = await temporary(t);
+  restoreEnv(t, { XDG_STATE_HOME: dir });
+  return { dir, p: paths() };
 };
+
+async function loadDaemon(t, stubs, suffix = '') {
+  const url = new URL(`../src/daemon.mjs?${encodeURIComponent(suffix ? `${t.name}-${suffix}` : t.name)}`, import.meta.url).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (context.parentURL !== url) return nextResolve(specifier, context);
+      const source = typeof stubs === 'function' ? stubs(specifier) : stubs[specifier];
+      return source ? { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true } : nextResolve(specifier, context);
+    },
+  });
+  try { return await import(url); }
+  finally { hooks.deregister(); }
+}
+
+async function startServedDaemon(t, p, stubs, suffix = '') {
+  const { serve, start, control } = await loadDaemon(t, {
+    './protocol.mjs': 'export class Protocol { ready = Promise.resolve(); active = new Map(); async close() {} }',
+    './sessions.mjs': 'export class Sessions { async close() {} }',
+    ...stubs,
+  }, suffix);
+  const sigtermBefore = new Set(process.listeners('SIGTERM'));
+  const serving = serve();
+  serving.catch(() => {});
+  let stopped;
+  const stop = () => (stopped ??= (async () => {
+    await control('stop', p).catch(() => process.listeners('SIGTERM').find(fn => !sigtermBefore.has(fn))?.());
+    await serving.catch(() => {});
+  })());
+  t.after(stop);
+  try {
+    const status = await waitFor(() => control('status', p).catch(() => null), 'daemon ready', 2000);
+    return { serving, start, control, status, stop };
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+}
 
 test('one of several daemons starting at once takes over a stale lock', async t => {
   const dir = await temporary(t);
@@ -55,15 +93,16 @@ test('code outside a git checkout is known by its package version', async t => {
   assert.equal(await codeVersion(dir), '1.2.3');
 });
 
-test('a retiring daemon hands over once idle, only to code on disk that loads, and not again to code that failed', async () => {
+test('a retiring daemon hands over once idle, only to code on disk that loads, and not again to code that failed', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
   let disk = 'new';
   let idle = false;
   let loadable = false;
   const loaded = [];
   let handovers = 0;
   let versionError;
-  const retire = createRetirement({ initial: 'old', current: async () => { if (versionError) throw versionError; return disk; }, idle: () => idle, loads: async () => { loaded.push(disk); return loadable; }, handover: () => handovers++, intervalMs: 5 });
-  const settle = () => new Promise(resolve => setTimeout(resolve, 30));
+  const retire = createRetirement({ initial: 'old', current: async () => { if (versionError) throw versionError; return disk; }, idle: () => idle, loads: async () => { loaded.push(disk); return loadable; }, handover: () => handovers++ });
+  const settle = async () => { t.mock.timers.tick(1000); await drain(); };
   assert.equal(await retire('old'), false, 'the same code does not retire');
   assert.equal(await retire('other'), false, 'a Pi that loaded code no longer on disk does not decide');
   versionError = new Error('git failed');
@@ -76,9 +115,13 @@ test('a retiring daemon hands over once idle, only to code on disk that loads, a
   await settle();
   assert.deepEqual([loaded, handovers], [['new'], 0], 'code that does not load is tried once');
   assert.equal(await retire('new'), false);
+  await settle();
+  assert.deepEqual([loaded, handovers], [['new'], 0]);
   disk = 'fixed';
   loadable = true;
   assert.equal(await retire('fixed'), true);
+  await settle();
+  assert.deepEqual([loaded, handovers], [['new', 'fixed'], 1]);
   await settle();
   assert.deepEqual([loaded, handovers], [['new', 'fixed'], 1]);
 });
@@ -121,20 +164,22 @@ test('a failed check of a different version does not reject a pending update', a
   assert.equal(await retire('new'), true);
 });
 
-test('a version request cannot hand over before its disk version is validated', async () => {
-  let finish;
+test('a version request cannot hand over before its disk version is validated', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { promise: current, resolve: finish } = Promise.withResolvers();
   let handovers = 0;
-  const current = new Promise(resolve => { finish = resolve; });
   const retire = createRetirement({ initial: 'old', current: () => current,
-    idle: () => true, loads: async () => true, handover: () => { handovers++; }, intervalMs: 5 });
+    idle: () => true, loads: async () => true, handover: () => { handovers++; } });
   const requested = retire('stale');
-  await new Promise(resolve => setTimeout(resolve, 30));
+  t.mock.timers.tick(1000);
+  await drain();
   const premature = handovers;
   finish('new');
   const accepted = await requested;
   // Let a valid request clear the monitor before asserting.
   await retire('new');
-  await new Promise(resolve => setTimeout(resolve, 30));
+  t.mock.timers.tick(1000);
+  await drain();
   assert.equal(premature, 0);
   assert.equal(accepted, false);
   assert.equal(handovers, 1);
@@ -168,6 +213,7 @@ test('Node launch resolves a replacement after its executable is removed', async
 });
 
 test('a removed Node retires only when idle and its replacement loads', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
   const dir = await temporary(t);
   const executable = join(dir, 'node');
   await symlink(process.execPath, executable);
@@ -176,8 +222,8 @@ test('a removed Node retires only when idle and its replacement loads', async t 
   let handovers = 0;
   const retire = createRetirement({ initial: 'same', current: async () => 'same',
     runtimeExists: () => existsSync(executable), idle: () => idle, loads: async () => loadable,
-    handover: () => { handovers++; }, intervalMs: 5 });
-  const settle = () => new Promise(resolve => setTimeout(resolve, 30));
+    handover: () => { handovers++; } });
+  const settle = async () => { t.mock.timers.tick(1000); await drain(); };
   assert.equal(await retire('same'), false);
   await rm(executable);
   await settle();
@@ -191,22 +237,14 @@ test('a removed Node retires only when idle and its replacement loads', async t 
 });
 
 test('stop cancels an automatic start awaiting its log, without blocking an explicit start', async t => {
-  const dir = await temporary(t);
-  const previous = process.env.XDG_STATE_HOME;
-  process.env.XDG_STATE_HOME = dir;
-  t.after(() => { if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous; });
-  const p = paths();
+  const { dir, p } = await temporaryState(t);
   await setEnabled(true);
-  const path = process.env.PATH;
   const bin = join(dir, 'bin');
   await mkdir(bin);
   await symlink(process.execPath, join(bin, 'node'));
-  process.env.PATH = `${bin}:${path}`;
-  t.after(() => { process.env.PATH = path; });
-  let ready;
-  let resume;
-  const opened = new Promise(resolve => { ready = resolve; });
-  const paused = new Promise(resolve => { resume = resolve; });
+  restoreEnv(t, { PATH: `${bin}:${process.env.PATH}` });
+  const { promise: opened, resolve: ready } = Promise.withResolvers();
+  const { promise: paused, resolve: resume } = Promise.withResolvers();
   let spawned = 0;
   const server = createServer(socket => socket.once('data', () => socket.end(`${JSON.stringify({ result: { status: 'connected' } })}\n`)));
   t.after(() => new Promise(resolve => server.close(resolve)));
@@ -218,20 +256,10 @@ test('stop cancels an automatic start awaiting its log, without blocking an expl
     return Object.assign(new EventEmitter(), { unref() {} });
   };
   t.after(() => { delete globalThis.codexRemoteOpen; delete globalThis.codexRemoteSpawn; });
-  const url = new URL(`../src/daemon.mjs?${encodeURIComponent(t.name)}`, import.meta.url).href;
-  const hooks = registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (context.parentURL !== url) return nextResolve(specifier, context);
-      const source = specifier === 'node:fs/promises'
-        ? `export * from 'node:fs/promises'; import { open as realOpen } from 'node:fs/promises'; export const open = async (...args) => globalThis.codexRemoteOpen(await realOpen(...args));`
-        : specifier === 'node:child_process'
-          ? `export { execFile } from 'node:child_process'; export const spawn = (...args) => globalThis.codexRemoteSpawn(...args);` : undefined;
-      return source ? { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true } : nextResolve(specifier, context);
-    },
+  const { start } = await loadDaemon(t, {
+    'node:fs/promises': `export * from 'node:fs/promises'; import { open as realOpen } from 'node:fs/promises'; export const open = async (...args) => globalThis.codexRemoteOpen(await realOpen(...args));`,
+    'node:child_process': `export { execFile } from 'node:child_process'; export const spawn = (...args) => globalThis.codexRemoteSpawn(...args);`,
   });
-  let start;
-  try { ({ start } = await import(url)); }
-  finally { hooks.deregister(); }
   const automatic = start({ auto: true });
   await opened;
   await setEnabled(false);
@@ -242,7 +270,15 @@ test('stop cancels an automatic start awaiting its log, without blocking an expl
   assert.equal(spawned, 1, 'an explicit start is not conditional on the auto-start flag');
 });
 
-async function loadExtension(t, daemon) {
+async function loadExtension(t, overrides = {}) {
+  const daemon = [
+    `export const codeVersion = ${overrides.codeVersion ?? "async () => 'loaded'"};`,
+    `export const paths = ${overrides.paths ?? "() => ({ enabled: '/nonexistent' })"};`,
+    `export const setEnabled = ${overrides.setEnabled ?? 'async () => {}'};`,
+    `export const start = ${overrides.start ?? "async () => ({ status: 'connected', log: 'log' })"};`,
+    `export const control = ${overrides.control ?? 'async () => {}'};`,
+    overrides.extra ?? '',
+  ].join('\n');
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
       const source = specifier === './src/daemon.mjs' ? daemon
@@ -267,13 +303,14 @@ test('Pi sessions start an enabled daemon, retire one running other code, and st
   const enabled = join(dir, 'enabled');
   const calls = globalThis.codexRemoteDaemonCalls = [];
   globalThis.codexRemoteDaemonVersion = 'loaded';
-  const codexRemote = await loadExtension(t, `import { rmSync, writeFileSync } from 'node:fs';
-    const calls = globalThis.codexRemoteDaemonCalls;
-    export const codeVersion = async () => 'loaded';
-    export const paths = () => ({ enabled: ${JSON.stringify(enabled)} });
-    export const setEnabled = async on => on ? writeFileSync(${JSON.stringify(enabled)}, '') : rmSync(${JSON.stringify(enabled)}, { force: true });
-    export const start = async () => { calls.push('start'); return { status: 'connected', log: 'log', version: globalThis.codexRemoteDaemonVersion }; };
-    export const control = async (action, _paths, params) => { calls.push(params ? [action, params] : action); return { status: 'connected', log: 'log' }; };`);
+  t.after(() => { delete globalThis.codexRemoteDaemonCalls; delete globalThis.codexRemoteDaemonVersion; });
+  const codexRemote = await loadExtension(t, {
+    extra: `import { rmSync, writeFileSync } from 'node:fs';`,
+    paths: `() => ({ enabled: ${JSON.stringify(enabled)} })`,
+    setEnabled: `async on => on ? writeFileSync(${JSON.stringify(enabled)}, '') : rmSync(${JSON.stringify(enabled)}, { force: true })`,
+    start: `async () => { globalThis.codexRemoteDaemonCalls.push('start'); return { status: 'connected', log: 'log', version: globalThis.codexRemoteDaemonVersion }; }`,
+    control: `async (action, _paths, params) => { globalThis.codexRemoteDaemonCalls.push(params ? [action, params] : action); return { status: 'connected', log: 'log' }; }`,
+  });
   const { handlers, command } = register(codexRemote);
   const ui = { notify() {}, setWidget() {}, setStatus() {} };
   const sessionManager = { getSessionFile: () => undefined, getSessionId: () => 'session' };
@@ -298,16 +335,15 @@ test('model changes notify only an enabled running daemon and notification failu
   const socket = join(dir, 'control.sock');
   const calls = globalThis.codexRemoteModelCalls = [];
   t.after(() => { delete globalThis.codexRemoteModelCalls; });
-  const codexRemote = await loadExtension(t, `
-    export const codeVersion = async () => 'loaded';
-    export const paths = () => (${JSON.stringify({ enabled, socket })});
-    export const setEnabled = async () => {};
-    export const start = async () => { throw new Error('must not start a daemon'); };
-    export const control = async (...args) => { globalThis.codexRemoteModelCalls.push(args); throw new Error('daemon stopped'); };`);
+  const codexRemote = await loadExtension(t, {
+    paths: `() => (${JSON.stringify({ enabled, socket })})`,
+    start: `async () => { throw new Error('must not start a daemon'); }`,
+    control: `async (...args) => { globalThis.codexRemoteModelCalls.push(args); throw new Error('daemon stopped'); }`,
+  });
   const { handlers } = register(codexRemote);
   const changed = async () => {
     for (const handler of handlers.get('model_select')) await handler({}, { sessionManager: { getSessionId: () => 'session' } });
-    await new Promise(resolve => setImmediate(resolve));
+    await drain();
   };
   await writeFile(socket, '');
   await changed();
@@ -325,31 +361,28 @@ test('a failed loaded-code version check is handled before a session starts and 
   const dir = await temporary(t);
   const enabled = join(dir, 'enabled');
   await writeFile(enabled, '');
-  const codexRemote = await loadExtension(t, `
-    export const codeVersion = async () => { throw new Error('git failed'); };
-    export const paths = () => ({ enabled: ${JSON.stringify(enabled)} });
-    export const setEnabled = async () => {};
-    export const start = async () => ({ version: 'daemon' });
-    export const control = async () => {};`);
-  await new Promise(resolve => setImmediate(resolve));
+  const codexRemote = await loadExtension(t, {
+    codeVersion: `async () => { throw new Error('git failed'); }`,
+    paths: `() => ({ enabled: ${JSON.stringify(enabled)} })`,
+    start: `async () => ({ version: 'daemon' })`,
+  });
+  await drain();
   const { handlers } = register(codexRemote);
   const notices = [];
   const ctx = { mode: 'tui', ui: { notify: (...args) => notices.push(args) }, sessionManager: { getSessionFile: () => undefined, getSessionId: () => 'session' } };
   for (const handler of handlers.get('session_start')) await handler({}, ctx);
-  await new Promise(resolve => setImmediate(resolve));
+  await drain();
   assert.deepEqual(notices, [['Codex Remote did not start: git failed', 'warning']]);
 });
 
 test('the pair screen closes when the code is used, when it expires, and on Esc or Enter', async t => {
   globalThis.codexRemotePairing = { claimed: false, expiresAt: new Date(Date.now() + 60000).toISOString() };
-  const codexRemote = await loadExtension(t, `
-    export const codeVersion = async () => 'loaded';
-    export const paths = () => ({ enabled: '/nonexistent' });
-    export const setEnabled = async () => {};
-    export const start = async () => ({ status: 'connected', log: 'log' });
-    export const control = async action => action === 'pair'
+  t.after(() => { delete globalThis.codexRemotePairing; });
+  const codexRemote = await loadExtension(t, {
+    control: `async action => action === 'pair'
       ? { url: 'https://chatgpt.com/codex/pair?pairing_code=P', pairingCode: 'P', manualCode: 'M', expiresAt: globalThis.codexRemotePairing.expiresAt }
-      : { claimed: globalThis.codexRemotePairing.claimed };`);
+      : { claimed: globalThis.codexRemotePairing.claimed }`,
+  });
   const { command } = register(codexRemote);
   const pair = async act => {
     const notices = [];
@@ -395,20 +428,14 @@ test('control lines keep a UTF-8 character split across chunks', () => {
 });
 
 test('SIGTERM during handover stops the daemon without spawning a replacement', async t => {
-  const dir = await temporary(t);
-  const previous = process.env.XDG_STATE_HOME;
-  process.env.XDG_STATE_HOME = dir;
-  t.after(() => { if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous; });
+  const { p } = await temporaryState(t);
   await setEnabled(true);
-  const p = paths();
   const sigintBefore = new Set(process.listeners('SIGINT'));
   const sigtermBefore = new Set(process.listeners('SIGTERM'));
 
   for (const stage of ['close', 'openLog']) {
-    let entered;
-    let resume;
-    const paused = new Promise(resolve => { entered = resolve; });
-    const released = new Promise(resolve => { resume = resolve; });
+    const { promise: paused, resolve: entered } = Promise.withResolvers();
+    const { promise: released, resolve: resume } = Promise.withResolvers();
     let spawned = 0;
     let version = 'v1';
     globalThis.codexRemoteHandoverTest = {
@@ -426,38 +453,20 @@ test('SIGTERM during handover stops the daemon without spawning a replacement', 
       onExec: async (_cmd, args) => ({ stdout: args.includes('HEAD') ? `${version}\n` : '' }),
     };
 
-    const url = new URL(`../src/daemon.mjs?${encodeURIComponent(`${t.name}-${stage}`)}`, import.meta.url).href;
-    const hooks = registerHooks({
-      resolve(specifier, context, nextResolve) {
-        if (context.parentURL !== url) return nextResolve(specifier, context);
-        const stubs = {
-          './remote.mjs': `export const remotePaths = () => ({ state: ${JSON.stringify(p.state)} });
-            export class Remote { status = 'connected'; pending = new Map(); pendingBytes = 0;
-              async initialize() {} async enroll() {} run() { return Promise.resolve(); } async close() {} }`,
-          './protocol.mjs': `export class Protocol { ready = Promise.resolve(); active = new Map();
-            async close() { await globalThis.codexRemoteHandoverTest.onClose(); } }`,
-          './sessions.mjs': `export class Sessions { async close() {} }`,
-          'node:fs/promises': `export * from 'node:fs/promises'; import { open as realOpen } from 'node:fs/promises';
-            export const open = async (path, ...rest) => globalThis.codexRemoteHandoverTest.onOpen(path, await realOpen(path, ...rest));`,
-          'node:child_process': `export const execFile = Object.assign(() => {}, { [Symbol.for('nodejs.util.promisify.custom')]: (...args) => globalThis.codexRemoteHandoverTest.onExec(...args) });
-            export const spawn = (...args) => globalThis.codexRemoteHandoverTest.onSpawn(...args);`,
-        };
-        return stubs[specifier] ? { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true } : nextResolve(specifier, context);
-      },
-    });
-    let serveDaemon;
-    let controlDaemon;
-    try { ({ serve: serveDaemon, control: controlDaemon } = await import(url)); }
-    finally { hooks.deregister(); }
-
-    const serving = serveDaemon();
+    const { serving, control, stop } = await startServedDaemon(t, p, {
+      './remote.mjs': `export const remotePaths = () => ({ state: ${JSON.stringify(p.state)} });
+        export class Remote { status = 'connected'; pending = new Map(); pendingBytes = 0;
+          async initialize() {} async enroll() {} run() { return Promise.resolve(); } async close() {} }`,
+      './protocol.mjs': `export class Protocol { ready = Promise.resolve(); active = new Map();
+        async close() { await globalThis.codexRemoteHandoverTest.onClose(); } }`,
+      'node:fs/promises': `export * from 'node:fs/promises'; import { open as realOpen } from 'node:fs/promises';
+        export const open = async (path, ...rest) => globalThis.codexRemoteHandoverTest.onOpen(path, await realOpen(path, ...rest));`,
+      'node:child_process': `export const execFile = Object.assign(() => {}, { [Symbol.for('nodejs.util.promisify.custom')]: (...args) => globalThis.codexRemoteHandoverTest.onExec(...args) });
+        export const spawn = (...args) => globalThis.codexRemoteHandoverTest.onSpawn(...args);`,
+    }, stage);
     try {
-      for (let i = 0; i < 100; i++) {
-        try { await controlDaemon('status', p); break; }
-        catch { await new Promise(resolve => setTimeout(resolve, 10)); }
-      }
       version = 'v2';
-      const retired = await controlDaemon('retire', p, { version: 'v2' });
+      const retired = await control('retire', p, { version: 'v2' });
       assert.equal(retired.retiring, true);
       await paused;
       const sigterm = process.listeners('SIGTERM').find(fn => !sigtermBefore.has(fn));
@@ -470,19 +479,14 @@ test('SIGTERM during handover stops the daemon without spawning a replacement', 
       assert.deepEqual(process.listeners('SIGTERM').filter(fn => !sigtermBefore.has(fn)), []);
     } finally {
       resume();
-      await controlDaemon('stop', p).catch(() => {});
-      await serving.catch(() => {});
+      await stop();
       delete globalThis.codexRemoteHandoverTest;
     }
   }
 });
 
 test('explicit start wakes a running daemon while automatic start leaves its backoff intact', async t => {
-  const dir = await temporary(t);
-  const previous = process.env.XDG_STATE_HOME;
-  process.env.XDG_STATE_HOME = dir;
-  t.after(() => { if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous; });
-  const p = paths();
+  const { p } = await temporaryState(t);
   await mkdir(p.state, { recursive: true });
   const requests = [];
   const server = createServer(socket => {
@@ -496,100 +500,45 @@ test('explicit start wakes a running daemon while automatic start leaves its bac
   t.after(() => new Promise(resolve => server.close(resolve)));
 
   const { start } = await import('../src/daemon.mjs');
-  const autoStatus = await start({ auto: true });
-  assert.equal(autoStatus.status, 'disconnected');
-  const explicitStatus = await start();
-  assert.equal(explicitStatus.status, 'connecting');
-  assert.deepEqual(requests, [
-    { action: 'status' },
-    { reconnect: true, action: 'status' },
-  ]);
+  assert.equal((await start({ auto: true })).status, 'disconnected');
+  assert.equal((await start()).status, 'connecting');
+  assert.deepEqual(requests, [{ action: 'status' }, { reconnect: true, action: 'status' }]);
 });
 
 test('serve invokes remote.reconnect only for status requests with reconnect set', async t => {
-  const dir = await temporary(t);
-  const previous = process.env.XDG_STATE_HOME;
-  process.env.XDG_STATE_HOME = dir;
-  t.after(() => { if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous; });
-  const p = paths();
+  const { p } = await temporaryState(t);
   globalThis.codexRemoteReconnectCount = 0;
-  const url = new URL(`../src/daemon.mjs?${encodeURIComponent(t.name)}`, import.meta.url).href;
-  const hooks = registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (context.parentURL !== url) return nextResolve(specifier, context);
-      const stubs = {
-        './remote.mjs': `export const remotePaths = () => ({ state: ${JSON.stringify(p.state)} });
-          export class Remote { status = 'disconnected'; error = 'refused'; pending = new Map(); pendingBytes = 0;
-            async initialize() {} run() { return Promise.resolve(); } async close() {}
-            reconnect() { globalThis.codexRemoteReconnectCount++; this.status = 'connecting'; this.error = undefined; } }`,
-        './protocol.mjs': `export class Protocol { ready = Promise.resolve(); active = new Map(); async close() {} }`,
-        './sessions.mjs': `export class Sessions { async close() {} }`,
-      };
-      return stubs[specifier] ? { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true } : nextResolve(specifier, context);
-    },
+  const { start, stop } = await startServedDaemon(t, p, {
+    './remote.mjs': `export const remotePaths = () => ({ state: ${JSON.stringify(p.state)} });
+      export class Remote { status = 'disconnected'; error = 'refused'; pending = new Map(); pendingBytes = 0;
+        async initialize() {} run() { return Promise.resolve(); } async close() {}
+        reconnect() { globalThis.codexRemoteReconnectCount++; this.status = 'connecting'; this.error = undefined; } }`,
   });
-  let serveDaemon;
-  let startDaemon;
-  let controlDaemon;
-  try { ({ serve: serveDaemon, start: startDaemon, control: controlDaemon } = await import(url)); }
-  finally { hooks.deregister(); }
-
-  const serving = serveDaemon();
   try {
-    for (let i = 0; i < 100; i++) {
-      try { await controlDaemon('status', p); break; }
-      catch { await new Promise(resolve => setTimeout(resolve, 10)); }
-    }
-    const autoResult = await startDaemon({ auto: true });
+    const autoResult = await start({ auto: true });
     assert.equal(autoResult.status, 'disconnected');
     assert.equal(globalThis.codexRemoteReconnectCount, 0);
-    const explicitResult = await startDaemon();
+    const explicitResult = await start();
     assert.equal(explicitResult.status, 'connecting');
     assert.equal(explicitResult.error, undefined);
     assert.equal(globalThis.codexRemoteReconnectCount, 1);
   } finally {
-    await controlDaemon('stop', p).catch(() => {});
-    await serving.catch(() => {});
+    await stop();
     delete globalThis.codexRemoteReconnectCount;
   }
 });
 
 test('serve starts remote.run before listening so initial status is never stopped', async t => {
-  const dir = await temporary(t);
-  const previous = process.env.XDG_STATE_HOME;
-  process.env.XDG_STATE_HOME = dir;
-  t.after(() => { if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous; });
-  const p = paths();
-  const url = new URL(`../src/daemon.mjs?${encodeURIComponent(t.name)}`, import.meta.url).href;
-  const hooks = registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (context.parentURL !== url) return nextResolve(specifier, context);
-      const stubs = {
-        './remote.mjs': `export const remotePaths = () => ({ state: ${JSON.stringify(p.state)} });
-          export class Remote { status = 'stopped'; pending = new Map(); pendingBytes = 0;
-            async initialize() {} run() { this.status = 'connecting'; return Promise.resolve(); } async close() {} reconnect() {} }`,
-        './protocol.mjs': `export class Protocol { ready = Promise.resolve(); active = new Map(); async close() {} }`,
-        './sessions.mjs': `export class Sessions { async close() {} }`,
-      };
-      return stubs[specifier] ? { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true } : nextResolve(specifier, context);
-    },
+  const { p } = await temporaryState(t);
+  const { status, stop } = await startServedDaemon(t, p, {
+    './remote.mjs': `export const remotePaths = () => ({ state: ${JSON.stringify(p.state)} });
+      export class Remote { status = 'stopped'; pending = new Map(); pendingBytes = 0;
+        async initialize() {} run() { this.status = 'connecting'; return Promise.resolve(); } async close() {} reconnect() {} }`,
   });
-  let serveDaemon;
-  let controlDaemon;
-  try { ({ serve: serveDaemon, control: controlDaemon } = await import(url)); }
-  finally { hooks.deregister(); }
-
-  const serving = serveDaemon();
   try {
-    let status;
-    for (let i = 0; i < 100; i++) {
-      try { status = await controlDaemon('status', p); break; }
-      catch { await new Promise(resolve => setTimeout(resolve, 10)); }
-    }
     assert.equal(status.status, 'connecting');
   } finally {
-    await controlDaemon('stop', p).catch(() => {});
-    await serving.catch(() => {});
+    await stop();
   }
 });
 

@@ -29,14 +29,37 @@ export async function waitFor(predicate, description, timeoutMs = 20000) {
   assert.fail(`Timed out: ${description}`);
 }
 
+export async function tempDir(t, prefix = 'codex-remote-', { real = false } = {}) {
+  const created = await mkdtemp(join(tmpdir(), prefix));
+  const dir = real ? await realpath(created) : created;
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+export function restoreEnv(t, overrides) {
+  const saved = Object.keys(overrides).map(key => [key, process.env[key]]);
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  t.after(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+}
+
 export function phone(protocol) {
   const records = [];
   const emit = record => records.push(structuredClone(record));
   let nextId = 0;
-  const raw = async (method, params = {}) => {
+  const raw = async (method, params) => {
     const id = ++nextId;
-    await protocol.handle({ id, method, params }, emit);
-    return records.find(record => record.id === id);
+    await protocol.handle({ id, method, ...(params === undefined ? {} : { params }) }, emit);
+    const matches = records.filter(record => record.id === id);
+    assert.equal(matches.length, 1, `${method}: expected 1 response for id ${id}, got ${matches.length}`);
+    return matches[0];
   };
   return {
     records, raw,
@@ -44,15 +67,35 @@ export function phone(protocol) {
     async request(method, params) {
       const response = await raw(method, params);
       assert.equal(response.error, undefined, `${method}: ${JSON.stringify(response.error)}`);
+      assert.deepEqual(Object.keys(response).sort(), ['id', 'result'], `${method}: unexpected response envelope`);
       return response.result;
     },
     notification: (method, predicate = () => true) => waitFor(() => records.find(record => record.method === method && predicate(record.params)), method),
+    completedItems(turnId) {
+      return records.filter(record => record.method === 'item/completed' && (turnId === undefined || record.params.turnId === turnId)).map(record => record.params.item);
+    },
+    async turns(threadId, extra = {}) {
+      return (await this.request('thread/turns/list', { threadId, itemsView: 'full', ...extra })).data;
+    },
     async turn(threadId, text, extra = {}) {
       const { turn } = await this.request('turn/start', { threadId, input: [{ type: 'text', text, text_elements: [] }], ...extra });
       const completed = await this.notification('turn/completed', params => params.turn.id === turn.id);
       return completed.params.turn;
     },
   };
+}
+
+export async function stubProtocol(t, { prefix = 'codex-remote-proto-', real = false, dir, stateDir, cwd, sessions, history, ...rest } = {}) {
+  dir ??= await tempDir(t, prefix, { real });
+  const unavailable = async () => { throw new Error('unused'); };
+  const protocol = new Protocol({
+    stateDir: stateDir ?? dir, cwd: cwd ?? dir,
+    sessions: { persistedPaths: new Map(), open: unavailable, close: async () => {}, ...sessions },
+    history: { listSessions: async () => [], loadSession: unavailable, readHistory: unavailable, projectTurns: () => [], projectHistory: () => ({ turns: [] }), watchSessions: () => null, ...history },
+    ...rest,
+  });
+  t.after(() => protocol.close());
+  return { dir, protocol, client: phone(protocol) };
 }
 
 // One isolated Pi home per test file. `start()` creates a fresh Protocol, like a daemon restart.
