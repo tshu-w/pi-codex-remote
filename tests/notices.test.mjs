@@ -350,9 +350,9 @@ test("live, what message_user said is the turn's answer and the text after it co
   assert.deepEqual(quietHistory.items.filter(item => item.type === 'agentMessage').map(item => item.phase), said);
 });
 
-test("a session that has message_user answers only with what it said, a turn's texts together, and one that does not with its last text", () => {
+test("a session that has message_user answers only with what it said, each call as its own answer, and one that does not with its last text", () => {
   const system = (id, added, removed = []) => ({ type: 'message', id, timestamp, message: { role: 'system', content: '', toolsAdded: added.map(name => ({ name })), toolsRemoved: removed.map(name => ({ name })), timestamp: 0 } });
-  const answers = turn => turn.items.filter(item => item.type === 'agentMessage').map(item => [item.text, item.phase]);
+  const answers = turn => turn.items.filter(item => item.type === 'agentMessage').map(item => [item.id, item.text, item.phase]);
   const turns = projectTurns(chain([
     system('s1', ['read', 'message_user']),
     user('u1', 'Report'), ...told('m1', 'Long report'), user('u2', 'and test'), ...told('m2', 'Test message'), assistant('a1', 'stop', [text('Closing')]),
@@ -361,9 +361,9 @@ test("a session that has message_user answers only with what it said, a turn's t
     user('u4', 'Plain'), assistant('a3', 'stop', [text('Answer')]),
   ]));
   assert.deepEqual(turns.map(answers), [
-    [['Long report', 'final_answer'], ['Long report\n\nTest message', 'final_answer'], ['Closing', 'commentary']],
-    [['Nothing to say', 'commentary']],
-    [['Answer', 'final_answer']],
+    [['m1', 'Long report', 'final_answer'], ['m2', 'Test message', 'final_answer'], ['a1:0', 'Closing', 'commentary']],
+    [['a2:0', 'Nothing to say', 'commentary']],
+    [['a3:0', 'Answer', 'final_answer']],
   ]);
 });
 
@@ -384,19 +384,19 @@ test('input steered while Pi settles runs once, right after it settles', { timeo
 
 const steerBefore = () => [user('u1', 'Report'), ...told('m1', 'First'), assistant('a1', 'stop', [text('Closing')]), user('u2', 'And?')];
 const steerAll = () => chain([...steerBefore(), ...told('m2', 'Second'), assistant('a2', 'stop', [text('Done')])]);
-const answerOf = turns => turns.flatMap(turn => turn.items).find(item => item.id === 'm2').text;
+const answersOf = turns => turns.flatMap(turn => turn.items).filter(item => item.phase === 'final_answer').map(item => [item.id, item.text]);
 
-test("a Codex steer after a closing answer keeps what the turn said through message_user", () => {
+test("a Codex steer after a closing answer keeps each message_user answer under its own call ID", () => {
   const turns = projectTurns(steerAll(), { entryMappings: { u2: { turnId: 'u1', steer: true } } });
-  assert.equal(answerOf(turns), 'First\n\nSecond');
+  assert.deepEqual(answersOf(turns), [['m1', 'First'], ['m2', 'Second']]);
 });
 
-test("a history read again after a Codex steer keeps what the turn said before it", () => {
+test("a history read again after a Codex steer keeps each message_user answer without accumulating", () => {
   const options = { entryMappings: { u2: { turnId: 'u1', steer: true } } };
   const before = chain(steerBefore());
   const all = chain([...before, ...told('m2', 'Second')]);
   const previous = projectHistory(before, options);
-  assert.equal(answerOf(projectHistory(all, { ...options, previous }).turns), 'First\n\nSecond');
+  assert.deepEqual(answersOf(projectHistory(all, { ...options, previous }).turns), [['m1', 'First'], ['m2', 'Second']]);
 });
 
 test("a history read again at each step after a Codex steer matches one read once", () => {
@@ -404,8 +404,8 @@ test("a history read again at each step after a Codex steer matches one read onc
   const all = steerAll();
   let previous;
   for (let length = 1; length <= all.length; length++) previous = projectHistory(all.slice(0, length), { ...options, previous });
-  assert.equal(answerOf(previous.turns), answerOf(projectHistory(all, options).turns));
-  assert.equal(answerOf(previous.turns), 'First\n\nSecond');
+  assert.deepEqual(answersOf(previous.turns), answersOf(projectHistory(all, options).turns));
+  assert.deepEqual(answersOf(previous.turns), [['m1', 'First'], ['m2', 'Second']]);
 });
 
 test("a message from another Agent recorded before details listed its sender and note shows nothing, nor the note", () => {

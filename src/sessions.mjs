@@ -18,7 +18,7 @@ export class RpcSession {
   constructor(child, { cwd, ephemeral = false, requestTimeoutMs, shutdownTimeoutMs, onState, onClose }) {
     Object.assign(this, {
       child, cwd, ephemeral, state: {}, initializing: true, pending: new Map(), listeners: new Set(),
-      nextId: 0, messageEnds: 0, messageEndsAt: new WeakMap(), requestTimeoutMs, shutdownTimeoutMs, onState, stderr: '',
+      nextId: 0, eventSeq: 0, eventSeqAt: new WeakMap(), messageEnds: 0, messageEndsAt: new WeakMap(), requestTimeoutMs, shutdownTimeoutMs, onState, stderr: '',
     });
     let fragments = [];
     child.stdout.setEncoding('utf8');
@@ -69,7 +69,10 @@ export class RpcSession {
       this.pending.delete(r.id); clearTimeout(p.timer);
       if (r.success) {
         if (p.type === 'get_state') this.state = r.data;
-        if (r.data && typeof r.data === 'object') this.messageEndsAt.set(r.data, this.messageEnds);
+        if (r.data && typeof r.data === 'object') {
+          this.messageEndsAt.set(r.data, this.messageEnds);
+          this.eventSeqAt.set(r.data, this.eventSeq);
+        }
         p.resolve(r.data);
       } else {
         p.reject(new Error(r.error || `Pi RPC ${r.command} failed`));
@@ -77,6 +80,7 @@ export class RpcSession {
       }
       return;
     }
+    this.eventSeq++;
     if (r.type === 'message_end' && countedRoles.has(r.message?.role)) this.messageEnds++;
     if (stateFlags[r.type]) this.state[stateFlags[r.type][0]] = stateFlags[r.type][1];
     else if (r.type === 'session_info_changed') this.state.sessionName = r.name;

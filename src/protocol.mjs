@@ -1,11 +1,11 @@
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { historyPath, listSessions, loadSession, readHistory, readSearchText, projectHistory, projectTurns, watchSessions } from './history.mjs';
+import { activeBranch, historyPath, listSessions, loadSession, readHistory, readSearchText, projectHistory, projectTurns, watchSessions } from './history.mjs';
 import * as sessionTrash from './trash.mjs';
 import { Attachments } from './attachments.mjs';
 import { ImagePreviews } from './image-previews.mjs';
 import { schemaViolation } from './schema.mjs';
-import { seconds, modelKey, invalid, defaultPolicy, selectModel, applyEffort, modelIdentity } from './codex.mjs';
+import { seconds, modelKey, invalid, defaultPolicy, selectModel, applyEffort, modelIdentity, messageUserLoadout } from './codex.mjs';
 import { foldQuietTurns, historyCursor } from './pages.mjs';
 import { configHandlers } from './handlers/config.mjs';
 import { execHandlers } from './handlers/exec.mjs';
@@ -34,7 +34,7 @@ export class Protocol {
       loaded: new Map(), opening: new Map(), catalog: new Map(), diskIds: new Set(), probes: new Map(),
       inputEligibility: new Map(), subscribers: new Map(), notificationFilters: new Map(), notificationBarriers: new Map(),
       turnHolds: new Map(), waiting: new Map(), mutating: new Set(), mutationQueues: new Map(), active: new Map(), execProcesses: new Map(),
-      searches: new Map(), meta: { archives: {}, entries: {}, parents: {} }, runningAgents: new Map(), entryReads: new WeakMap(),
+      searches: new Map(), meta: { archives: {}, entries: {}, parents: {} }, runningAgents: new Map(), entryReads: new WeakMap(), joining: new WeakMap(),
       projections: new Map(), metaRevision: 0, saving: Promise.resolve(), lastUsed: new Map(), inUse: new Map(),
       probeUsed: new Map(), releases: new Map(),
     });
@@ -197,11 +197,12 @@ export class Protocol {
     if (cached) this.loaded.delete(threadId);
     if (this.opening.has(threadId)) return this.opening.get(threadId);
     const opening = (async () => {
-      const { record, history: { header } } = await this.savedHistory(threadId, `Thread not found: ${threadId}`);
+      const { record, history: { header, entries } } = await this.savedHistory(threadId, `Thread not found: ${threadId}`);
       if (record.isSubAgent) throw invalid('Sub-agent threads are read-only in Codex Remote.');
       this.checkHistory(header, threadId, 'resuming');
       if (!this.sessions.hosted) await this.trash.assertSessionNotOpen(record.path);
       const rpc = await this.openVerified(record, threadId);
+      if (!rpc.loadout) { rpc.loadout = messageUserLoadout(activeBranch(entries ?? []).map(e => e.type === 'message' ? e.message : undefined)); rpc.loadoutReady = true; }
       this.register(rpc);
       await this.joinExternalTurn(rpc);
       return rpc;
@@ -271,8 +272,11 @@ export class Protocol {
     const rpc = this.loaded.get(threadId), { entries, leafId } = await this.entries(threadId);
     if (rpc) this.rememberAgents(rpc, entries);
     const running = this.active.get(threadId);
-    if (running && this.reconcileEntries(running, entries)) await this.saveMetadata();
-    for (const c of running?.compactionMappings ?? []) if (this.mapCompaction(running, c.item, c.result, entries)) await this.saveMetadata();
+    if (running && !running.split && !running.finished && this.reconcileEntries(running, entries)) await this.saveMetadata();
+    for (const c of running?.compactionMappings ?? []) {
+      if (running.split || running.finished || this.active.get(threadId) !== running) break;
+      if (this.mapCompaction(running, c.item, c.result, entries)) await this.saveMetadata();
+    }
     const active = this.active.get(threadId), prev = this.projections.get(threadId);
     const cur = prev?.metaRevision === this.metaRevision ? prev : undefined, sameEntries = cur?.entries?.deref() === entries;
     const projection = sameEntries && cur.leafId === leafId ? cur.projection

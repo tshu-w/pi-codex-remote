@@ -107,8 +107,7 @@ export function textPhase(block) {
 }
 
 export const completedTextPhase = (msg, i, last) => textPhase(msg.content[i]) ?? (msg.stopReason === 'toolUse' || i < last ? 'commentary' : 'final_answer');
-export const toUserText = (name, details, isError) => name === 'message_user' && !isError && typeof details?.toUser?.text === 'string' ? details.toUser.text : undefined;
-export const toldSoFar = (told, text) => told === undefined ? text : `${told}\n\n${text}`;
+export const toUserText = (name, details, isError) => name === 'message_user' && !isError && typeof details?.toUser?.text === 'string' && details.toUser.text.trim() ? details.toUser.text : undefined;
 export const agentItem = (id, text = '', phase = null) => ({ type: 'agentMessage', id, text, phase, delivery: null, memoryCitation: null });
 
 export function messageUserLoadout(messages = [], init) {

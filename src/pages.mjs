@@ -46,10 +46,12 @@ export function historyPage(values, params, getId, ctx, filter = () => true) {
   return { data, nextCursor: hasMore ? historyCursor(getId(data.at(-1)), false, ctx) : null, backwardsCursor: data.length ? historyCursor(getId(data[0]), true, ctx) : null };
 }
 
+export const finalAnswers = items => items.filter(i => i.type === 'agentMessage' && i.phase === 'final_answer' && i.text.trim());
+
 export function summaryAnswers(items) {
-  const answers = items.filter(i => i.type === 'agentMessage' && i.phase === 'final_answer');
+  const answers = finalAnswers(items);
   if (answers.length) return answers;
-  const last = items.findLast(i => i.type === 'agentMessage' && i.phase == null);
+  const last = items.findLast(i => i.type === 'agentMessage' && i.phase == null && i.text.trim());
   return last ? [last] : [];
 }
 
@@ -61,10 +63,14 @@ export function turnView(turn, itemsView = 'summary') {
 }
 
 /** Whether a turn answered: it has a final answer with text. */
-export const answered = items => items.some(i => i.type === 'agentMessage' && i.phase === 'final_answer' && i.text.trim());
+export const answered = items => finalAnswers(items).length > 0;
 
 /** Whether a visible turn can hold following quiet turns. */
 export const quietHost = turn => turn?.status === 'completed' && (answered(turn.items) || turn.items.some(i => i.type === 'userMessage'));
+
+/** Whether a finished turn can fold into a preceding quiet host. */
+export const canFoldQuietTurn = (turn, quiet, activeId) =>
+  Boolean(quiet) && turn.id !== activeId && turn.status === 'completed' && !turn.items.some(i => i.type === 'userMessage') && !answered(turn.items);
 
 /**
  * A finished turn of a session that speaks through message_user, which no user started and which answered nothing, shows as
@@ -75,8 +81,7 @@ export function foldQuietTurns(turns, quiet, activeId) {
   const shown = [];
   for (const turn of turns) {
     const host = shown.at(-1);
-    const fold = quietHost(host) && quiet.get(turn) && turn.id !== activeId && turn.status === 'completed' && !turn.items.some(i => i.type === 'userMessage') && !answered(turn.items);
-    if (fold) { host.items = [...host.items, ...turn.items]; continue; }
+    if (quietHost(host) && canFoldQuietTurn(turn, quiet.get(turn), activeId)) { host.items = [...host.items, ...turn.items]; continue; }
     shown.push(turn);
   }
   return shown;

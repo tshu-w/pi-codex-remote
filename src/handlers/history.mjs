@@ -1,20 +1,6 @@
-import { marked } from 'marked';
-import { decodeHTML } from 'entities';
-import { boundedCache, invalid } from '../codex.mjs';
-import { historyCursor, historyPage, pageLimit } from '../pages.mjs';
-
-const markdownCache = boundedCache(4096, 16 * 1024 * 1024);
-
-function markdownText(markdown) {
-  const cached = markdownCache.get(markdown);
-  if (cached !== undefined) return cached;
-  const render = tokens => tokens.map(t => t.type === 'space' || t.type === 'hr' || t.type === 'br' ? ' '
-    : t.type === 'list' ? t.items.map(i => render(i.tokens)).join(' ') + ' '
-    : (t.tokens ? render(t.tokens) : t.type === 'text' ? decodeHTML(t.text) : t.text ?? t.raw) + (['paragraph', 'heading', 'blockquote', 'code', 'list_item'].includes(t.type) ? ' ' : '')).join('');
-  const text = render(marked.lexer(markdown.trim(), { gfm: false })).replace(/\s+/gu, ' ').trim();
-  markdownCache.set(markdown, undefined, text, (markdown.length + text.length) * 2 + 128);
-  return text;
-}
+import { invalid } from '../codex.mjs';
+import { markdownText } from '../history.mjs';
+import { historyCursor, historyPage, pageLimit, summaryAnswers } from '../pages.mjs';
 
 const splitsSurrogate = (s, i) => i > 0 && i < s.length && s.charCodeAt(i - 1) >= 0xd800 && s.charCodeAt(i - 1) <= 0xdbff && s.charCodeAt(i) >= 0xdc00 && s.charCodeAt(i) <= 0xdfff;
 
@@ -65,9 +51,9 @@ export const historyHandlers = {
     await this.thread(params.threadId);
     const turns = await this.turns(params.threadId), occurrences = [], needle = params.searchTerm.toLowerCase();
     for (const turn of turns) {
-      const final = turn.items.findLast(i => i.type === 'agentMessage' && i.phase === 'final_answer') ?? turn.items.findLast(i => i.type === 'agentMessage');
+      const answers = new Set(summaryAnswers(turn.items));
       for (const item of turn.items) {
-        const text = item.type === 'userMessage' ? item.content.filter(b => b.type === 'text').map(b => b.text).join('') : item === final ? markdownText(item.text) : '';
+        const text = item.type === 'userMessage' ? item.content.filter(b => b.type === 'text').map(b => b.text).join('') : answers.has(item) ? markdownText(item.text) : '';
         for (const [idx, [s, e]] of matches(text, needle).entries()) {
           const { before, match, after } = sliceScalars(text, s, e, 49, 96);
           const pre = before.length < s ? '... ' : '', suf = e + after.length < text.length ? ' ...' : '', ms = pre.length + before.length;

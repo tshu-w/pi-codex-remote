@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { model, setup, stubProtocol } from './harness.mjs';
 import { historyCursor, historyPage } from '../src/pages.mjs';
+import { searchableText } from '../src/history.mjs';
 import { matches } from '../src/handlers/history.mjs';
 import { threadsHandlers } from '../src/handlers/threads.mjs';
 
@@ -320,4 +321,98 @@ test('thread/list sorts section_position by recency', async () => {
   assert.deepEqual((await list('section_position')).data.map(thread => thread.id), ['new', 'old']);
   assert.deepEqual((await list('created_at')).data.map(thread => thread.id), ['old', 'new']);
   await assert.rejects(list('position'), error => error.code === -32602 && /section_position/.test(error.message));
+});
+
+test('searchOccurrences indexes every final_answer and legacy fallback without folded commentary; global search matches public answers', async t => {
+  const threadId = 'thread-search-answers';
+  const turns = [
+    {
+      id: 't1', status: 'completed', error: null, startedAt: 1, completedAt: 2, durationMs: 1000, itemsView: 'full',
+      items: [
+        { type: 'userMessage', id: 'u1', content: [{ type: 'text', text: 'ask', text_elements: [] }] },
+        { type: 'agentMessage', id: 'm1', text: 'alpha needle', phase: 'final_answer', delivery: null, memoryCitation: null },
+        { type: 'agentMessage', id: 'm2', text: 'beta needle', phase: 'final_answer', delivery: null, memoryCitation: null },
+        { type: 'agentMessage', id: 'c1', text: 'folded needle commentary', phase: 'commentary', delivery: null, memoryCitation: null },
+      ],
+    },
+    {
+      id: 't2', status: 'completed', error: null, startedAt: 3, completedAt: 4, durationMs: 1000, itemsView: 'full',
+      items: [
+        { type: 'agentMessage', id: 'legacy-1', text: 'legacy needle body', phase: null, delivery: null, memoryCitation: null },
+        { type: 'agentMessage', id: 'c2', text: 'background needle commentary', phase: 'commentary', delivery: null, memoryCitation: null },
+      ],
+    },
+  ];
+  const entries = [
+    { type: 'message', id: 's1', parentId: null, message: { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }] } },
+    { type: 'message', id: 'u1', parentId: 's1', message: { role: 'user', content: 'prompt' } },
+    { type: 'message', id: 'r1', parentId: 'u1', message: { role: 'toolResult', toolCallId: 'm1', toolName: 'message_user', content: [], details: { toUser: { text: 'public toUser needle' } }, isError: false } },
+    { type: 'message', id: 'r2', parentId: 'r1', message: { role: 'toolResult', toolCallId: 'm2', toolName: 'message_user', content: [], details: { toUser: { text: '   ' } }, isError: false } },
+    { type: 'message', id: 'r3', parentId: 'r2', message: { role: 'toolResult', toolCallId: 'm3', toolName: 'message_user', content: [], details: { toUser: { text: 'failed needle' } }, isError: true } },
+    { type: 'message', id: 'a1', parentId: 'r3', message: { role: 'assistant', content: [{ type: 'text', text: 'hidden closing commentary' }], stopReason: 'stop' } },
+  ];
+  let stateDir;
+  const { dir, client } = await stubProtocol(t, {
+    prefix: 'remote-search-answers-',
+    history: {
+      listSessions: async () => [{ id: threadId, path: '/tmp/t1.jsonl', cwd: stateDir, created: new Date(1000), modified: new Date(2000), name: 't1', firstMessage: 'ask' }],
+      loadSession: async () => ({ header: { version: 3, id: threadId }, entries, leafId: 'a1' }),
+      readSearchText: async () => searchableText(entries),
+      projectTurns: () => turns,
+      projectHistory: () => ({ turns }),
+    },
+  });
+  stateDir = dir;
+
+  const occ = await client.request('thread/searchOccurrences', { threadId, searchTerm: 'needle' });
+  assert.deepEqual(occ.data.map(hit => [hit.turnId, hit.itemId]), [['t1', 'm1'], ['t1', 'm2'], ['t2', 'legacy-1']]);
+  assert.equal((await client.request('thread/search', { searchTerm: 'public toUser needle' })).data.length, 1);
+  assert.equal((await client.request('thread/search/stream', { searchTerm: 'public toUser needle' })).data.length, 1);
+  assert.equal((await client.request('thread/search', { searchTerm: 'hidden closing commentary' })).data.length, 0);
+  assert.equal((await client.request('thread/search', { searchTerm: 'failed needle' })).data.length, 0);
+});
+
+test('global search and searchOccurrences match identical markdown-rendered text for assistant and message_user answers', async t => {
+  for (const kind of ['plain', 'toUser']) {
+    const threadId = `thread-md-${kind}`;
+    const md = '[hello](https://example.com) **world** &amp; tail';
+    const entries = kind === 'plain'
+      ? [
+        { type: 'message', id: 'u1', parentId: null, timestamp: '2026-01-01T00:00:00Z', message: { role: 'user', content: 'ask' } },
+        { type: 'message', id: 'a1', parentId: 'u1', timestamp: '2026-01-01T00:00:01Z', message: { role: 'assistant', content: [{ type: 'text', text: md }], stopReason: 'stop' } },
+      ]
+      : [
+        { type: 'message', id: 's1', parentId: null, timestamp: '2026-01-01T00:00:00Z', message: { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }] } },
+        { type: 'message', id: 'u1', parentId: 's1', timestamp: '2026-01-01T00:00:01Z', message: { role: 'user', content: 'ask' } },
+        { type: 'message', id: 'r1', parentId: 'u1', timestamp: '2026-01-01T00:00:02Z', message: { role: 'toolResult', toolCallId: 'm1', toolName: 'message_user', content: [], details: { toUser: { text: md } }, isError: false } },
+      ];
+    const turns = [{
+      id: 't1', status: 'completed', error: null, startedAt: 1, completedAt: 2, durationMs: 1000, itemsView: 'full',
+      items: [
+        { type: 'userMessage', id: 'u1', content: [{ type: 'text', text: 'ask', text_elements: [] }] },
+        { type: 'agentMessage', id: kind === 'plain' ? 'a1:0' : 'm1', text: md, phase: 'final_answer', delivery: null, memoryCitation: null },
+      ],
+    }];
+    let stateDir;
+    const { dir, client } = await stubProtocol(t, {
+      prefix: `remote-md-search-${kind}-`,
+      history: {
+        listSessions: async () => [{ id: threadId, path: `/tmp/${threadId}.jsonl`, cwd: stateDir, created: new Date(1000), modified: new Date(2000), name: kind, firstMessage: 'ask' }],
+        loadSession: async () => ({ header: { version: 3, id: threadId }, entries, leafId: entries.at(-1).id }),
+        readSearchText: async () => searchableText(entries),
+        projectTurns: () => turns,
+        projectHistory: () => ({ turns }),
+      },
+    });
+    stateDir = dir;
+
+    for (const term of ['hello world & tail', 'example.com']) {
+      const occ = (await client.request('thread/searchOccurrences', { threadId, searchTerm: term })).data.length;
+      const globalHits = (await client.request('thread/search', { searchTerm: term })).data.length;
+      const streamHits = (await client.request('thread/search/stream', { searchTerm: term })).data.length;
+      assert.equal(occ > 0, term === 'hello world & tail', `${kind} occurrences for ${term}`);
+      assert.equal(globalHits, occ, `${kind} global search for ${term}`);
+      assert.equal(streamHits, occ, `${kind} stream search for ${term}`);
+    }
+  }
 });

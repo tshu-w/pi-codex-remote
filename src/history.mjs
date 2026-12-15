@@ -2,12 +2,26 @@ import { open, readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { readFileSync, realpathSync, watch } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { marked } from 'marked';
+import { decodeHTML } from 'entities';
 import { noticeItems, toolItem, updateToolItem } from './items.mjs';
-import { agentItem, boundedCache, completedTextPhase, messageUserLoadout, toldSoFar, toUserText } from './codex.mjs';
+import { agentItem, boundedCache, completedTextPhase, messageUserLoadout, toUserText } from './codex.mjs';
 
 const histories = boundedCache(128, 64 * 1024 * 1024);
 const summaries = boundedCache(16384, 32 * 1024 * 1024);
 const searchTexts = boundedCache(16384, 64 * 1024 * 1024);
+const markdownCache = boundedCache(4096, 16 * 1024 * 1024);
+
+export function markdownText(markdown) {
+  const cached = markdownCache.get(markdown);
+  if (cached !== undefined) return cached;
+  const render = tokens => tokens.map(t => t.type === 'space' || t.type === 'hr' || t.type === 'br' ? ' '
+    : t.type === 'list' ? t.items.map(i => render(i.tokens)).join(' ') + ' '
+    : (t.tokens ? render(t.tokens) : t.type === 'text' ? decodeHTML(t.text) : t.text ?? t.raw) + (['paragraph', 'heading', 'blockquote', 'code', 'list_item'].includes(t.type) ? ' ' : '')).join('');
+  const text = render(marked.lexer(markdown.trim(), { gfm: false })).replace(/\s+/gu, ' ').trim();
+  markdownCache.set(markdown, undefined, text, (markdown.length + text.length) * 2 + 128);
+  return text;
+}
 
 const fileVersion = m => `${m.dev}:${m.ino}:${m.size}:${m.mtimeMs}:${m.ctimeMs}`;
 const expandHome = p => p === '~' ? homedir() : p.startsWith('~/') ? join(homedir(), p.slice(2)) : p;
@@ -202,7 +216,38 @@ export async function listSessions({ cwd } = {}) {
   return sessions.sort((a, b) => b.modified - a.modified);
 }
 
-export const searchableText = entries => activeBranch(entries).flatMap(e => e.type === 'session_info' ? (e.name ? [e.name] : []) : (e.message?.role === 'user' || e.message?.role === 'assistant') ? [textContent(e.message.content)] : []).filter(Boolean).join('\n');
+export function searchableText(entries) {
+  const loadout = messageUserLoadout(), out = [];
+  for (const e of activeBranch(entries)) {
+    if (e.type === 'session_info') { if (e.name) out.push(e.name); continue; }
+    const msg = e.type === 'message' ? e.message : undefined;
+    if (!msg) continue;
+    if (msg.role === 'system') loadout.see(msg);
+    else if (msg.role === 'user') { const t = textContent(msg.content); if (t) out.push(t); }
+    else if (msg.role === 'toolResult') {
+      const t = toUserText(msg.toolName, msg.details, msg.isError);
+      if (t !== undefined) {
+        const rendered = markdownText(t);
+        if (rendered) out.push(rendered);
+        loadout.see(msg);
+      }
+    } else if (msg.role === 'assistant' && !loadout.capable) {
+      if (typeof msg.content === 'string') {
+        const rendered = msg.content.trim() ? markdownText(msg.content) : '';
+        if (rendered) out.push(rendered);
+      } else {
+        const blocks = msg.content ?? [], lastText = blocks.findLastIndex(b => b.type === 'text');
+        for (const [bi, b] of blocks.entries()) {
+          if (b.type === 'text' && completedTextPhase(msg, bi, lastText) === 'final_answer' && b.text.trim()) {
+            const rendered = markdownText(b.text);
+            if (rendered) out.push(rendered);
+          }
+        }
+      }
+    }
+  }
+  return out.join('\n');
+}
 
 const attachmentEntry = /^## [^\r\n]+: \/tmp\/codex-remote-attachments\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\/[^/\r\n]+\.(?:[jJ][pP][eE]?[gG]|[pP][nN][gG]|[gG][iI][fF]|[wW][eE][bB][pP])(?:\n(?:[ \t]*\n)*[ \t]*Image attachment: true(?=\n|$))?(?:\n|$)/gm;
 
@@ -254,7 +299,6 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
   let start = resume ? previous.start : 0, turn, ended = false, answered = false, notices = false;
   const loadout = resume && previous.loadout ? previous.loadout.clone() : messageUserLoadout();
   let startLoadout = loadout.clone();
-  let told = resume ? previous.told : undefined, startTold = told;
   // Turns whose run answered with a stop while the session spoke through message_user, which Protocol.turns may fold.
   const quiet = resume ? previous.quiet : new WeakMap();
   const turnOf = id => entryMappings[id]?.turnId ?? id;
@@ -270,12 +314,10 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
       || (role === 'bashExecution' && !(mapping && !mapping.turnId))
       || (entry.type === 'compaction' && mapping?.turnId && (mapping.compactionTurn || mapping.turnId !== curTurnId));
     if (newTurn) {
-      if ((turn && !turn.items.length && answers.delete(turn.id)) || (answered && (notice || (role === 'user' && !mapping?.steer)))) answers.add(entry.id);
+      if ((turn && !turn.items.length && answers.delete(turn.id)) || (answered && (notice || role === 'user') && !mapping?.steer)) answers.add(entry.id);
       ended = role !== 'user' && !notice; answered = false; notices = notice;
       if (turn?.items.length) turns.push(turn);
       start = i; startLoadout = loadout.clone(); tools.clear();
-      if (!(resume && i === previous.start) && !(role === 'user' && mapping?.steer && mapping.turnId === curTurnId)) told = undefined;
-      startTold = told;
       turn = { id: entry.id, items: [], itemsView: 'full', status: 'completed', error: null, startedAt: Math.floor(Date.parse(entry.timestamp) / 1000), completedAt: null, durationMs: null };
     }
     if (role === 'user') turn.items.push({ type: 'userMessage', id: entry.id, clientId: clientIds[entry.id] ?? msg.clientId ?? null, content: userContent(msg.content, imageMapper) });
@@ -286,21 +328,24 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
         if (b.type === 'text') turn.items.push(agentItem(id, b.text, loadout.capable ? 'commentary' : completedTextPhase(msg, bi, lastText)));
         else if (b.type === 'thinking') turn.items.push({ type: 'reasoning', id, content: [], summary: [b.thinking] });
         else if (b.type === 'toolCall') {
-          inputs.set(b.id, { name: b.name, args: b.arguments });
+          inputs.set(b.id, { name: b.name, args: b.arguments, namespace: b.namespace ?? null });
           if (b.name !== 'message_user') { const item = toolItem(b.id, b.name, b.arguments, { cwd, namespace: b.namespace, senderThreadId }); tools.set(b.id, item); turn.items.push(item); }
         }
       }
       if (msg.stopReason === 'error') { turn.status = 'failed'; turn.error = { message: msg.errorMessage || 'Pi model request failed', codexErrorInfo: null, additionalDetails: null }; }
       else { turn.status = msg.stopReason === 'aborted' ? 'interrupted' : ['toolUse', 'pending'].includes(msg.stopReason) ? 'inProgress' : 'completed'; if (turn.status === 'completed') turn.error = null; }
       ended = answered = !['toolUse', 'pending'].includes(msg.stopReason); notices = false;
-      quiet.set(turn, msg.stopReason === 'stop' && loadout.capable);
-    } else if (role === 'toolResult' && toUserText(msg.toolName, msg.details, msg.isError) !== undefined) {
-      told = toldSoFar(told, toUserText(msg.toolName, msg.details, msg.isError));
-      turn.items.push(agentItem(msg.toolCallId, told, 'final_answer'));
-      loadout.see(msg);
+      quiet.set(turn, msg.stopReason === 'stop' && startLoadout.capable && loadout.capable);
     } else if (role === 'toolResult') {
-      const item = tools.get(msg.toolCallId) ?? (() => { const it = toolItem(msg.toolCallId, msg.toolName, null, { cwd, senderThreadId }); tools.set(msg.toolCallId, it); turn.items.push(it); return it; })();
-      updateToolItem(item, msg, { complete: true, isError: msg.isError, durationMs: msg.durationMs, cwd, senderThreadId, ...inputs.get(msg.toolCallId) });
+      const toUser = toUserText(msg.toolName, msg.details, msg.isError);
+      if (toUser !== undefined) {
+        turn.items.push(agentItem(msg.toolCallId, toUser, 'final_answer'));
+        loadout.see(msg);
+      } else {
+        const call = inputs.get(msg.toolCallId);
+        const item = tools.get(msg.toolCallId) ?? (() => { const it = toolItem(msg.toolCallId, msg.toolName, call?.args ?? null, { cwd, namespace: call?.namespace ?? null, senderThreadId }); tools.set(msg.toolCallId, it); turn.items.push(it); return it; })();
+        updateToolItem(item, msg, { complete: true, isError: msg.isError, durationMs: msg.durationMs, cwd, senderThreadId, ...call });
+      }
     } else if (role === 'bashExecution') {
       turn.items.push({ type: 'commandExecution', id: entry.id, command: msg.command, aggregatedOutput: msg.output, commandActions: [], cwd: msg.cwd || '', durationMs: null, exitCode: msg.exitCode ?? null, pluginId: null, processId: null, scriptPath: null, source: 'userShell', status: msg.cancelled || msg.exitCode !== 0 ? 'failed' : 'completed' });
     } else if (notice) turn.items.push(...noticeItems(entry.id, visibleCustom ? entry : msg, { cwd, agents }));
@@ -311,5 +356,5 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
   }
   const frozen = turns.length;
   if (turn?.items.length) turns.push(turn);
-  return { turns, branch, start, frozen, inputs, answers, agents: agents.length, agentsList: agents, told: startTold, loadout: startLoadout, linear, quiet };
+  return { turns, branch, start, frozen, inputs, answers, agents: agents.length, agentsList: agents, loadout: startLoadout, linear, quiet };
 }

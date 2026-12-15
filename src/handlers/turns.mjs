@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { commandOutputDelta, noticeItems, toolItem, updateToolItem } from '../items.mjs';
-import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, messageUserLoadout, toldSoFar, toUserText } from '../codex.mjs';
-import { quietHost, summaryAnswers, turnView } from '../pages.mjs';
+import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, messageUserLoadout, toUserText } from '../codex.mjs';
+import { answered, canFoldQuietTurn, quietHost, summaryAnswers, turnView } from '../pages.mjs';
 import { activeBranch, runningAgents, sessionAgents } from '../history.mjs';
 
 function normalizeTurnParams(p) {
@@ -24,7 +24,7 @@ export const turnsHandlers = {
     if (typeof p.expectedTurnId !== 'string') throw invalid('expectedTurnId must be a string.');
     if (!p.expectedTurnId) throw invalidRequest('expectedTurnId must not be empty');
     const active = this.active.get(p.threadId);
-    if (!active || active.interrupted || active.finishing) throw invalidRequest('no active turn to steer');
+    if (!active || active.interrupted || active.interruptRequested || active.finishing) throw invalidRequest('no active turn to steer');
     if (active.turn.id !== p.expectedTurnId) throw invalidRequest(`expected active turn id \`${p.expectedTurnId}\` but found \`${active.turn.id}\``);
     if (active.kind === 'compaction') throw invalidRequest('cannot steer a compact turn', { misalignment: null, message: 'cannot steer a compact turn', codexErrorInfo: { activeTurnNotSteerable: { turnKind: 'compact' } }, additionalDetails: null });
     if (active.kind) throw invalidRequest('no active turn to steer');
@@ -32,31 +32,43 @@ export const turnsHandlers = {
     const prompt = inputPrompt(p.input, this.attachments, emit);
     if (prompt.images?.length && !active.rpc.state.model?.input?.includes('image')) throw invalid('The selected Pi model does not support image input.');
     const user = { clientId: p.clientUserMessageId ?? null, steer: true };
+    const owner = () => { for (let t = active; t; t = t.next) if (t.users.includes(user)) return t; return active; };
     const drop = () => { for (let t = active; t; t = t.next) { const i = t.users.indexOf(user); if (i >= 0) t.users.splice(i, 1); } };
     const steering = active.inputs.then(async () => {
       if (!await active.acceptance) throw invalid('The initial prompt was not accepted.');
-      if (active.interrupted || active.finished || active.split) throw invalidRequest('no active turn to steer');
+      if (active.interrupted || active.interruptRequested || active.finished || active.split || this.active.get(p.threadId) !== active) throw invalidRequest('no active turn to steer');
+      const cmd = prompt.message.startsWith('/') ? prompt.message.slice(1).split(' ')[0] : undefined;
+      const ext = cmd !== undefined && (await active.rpc.request('get_commands')).commands.some(c => c.source === 'extension' && c.name === cmd);
+      await active.rpc.refresh();
+      if (active.interrupted || active.interruptRequested || active.finished || active.split || this.active.get(p.threadId) !== active) throw invalidRequest('no active turn to steer');
+      const idlePrompt = !active.rpc.state.isStreaming && !ext;
+      if (idlePrompt && active.rpc.state.pendingMessageCount > 0) throw invalidRequest('no active turn to steer');
       active.users.push(user);
       try {
-        await active.rpc.refresh();
-        const cmd = prompt.message.startsWith('/') ? prompt.message.slice(1).split(' ')[0] : undefined;
-        const ext = cmd !== undefined && (await active.rpc.request('get_commands')).commands.some(c => c.source === 'extension' && c.name === cmd);
-        const res = active.rpc.state.isStreaming || ext ? await active.rpc.request('steer', prompt) : await active.rpc.request('prompt', { ...prompt, streamingBehavior: 'steer' });
-        if (res?.disposition === 'handled' && active.imageRejection) { const msg = active.imageRejection; active.imageRejection = undefined; throw invalid(msg); }
+        const res = idlePrompt ? await active.rpc.request('prompt', { ...prompt, streamingBehavior: 'steer' }) : await active.rpc.request('steer', prompt);
+        const target = owner();
+        if (res?.disposition === 'handled' && (target.imageRejection || active.imageRejection)) {
+          const msg = target.imageRejection || active.imageRejection;
+          target.imageRejection = active.imageRejection = undefined;
+          throw invalid(msg);
+        }
         if (res?.disposition === 'queued') {
           await active.rpc.refresh();
-          if (!active.rpc.state.isStreaming && active.rpc.state.pendingMessageCount > 0 && !active.interrupted) {
+          const current = owner();
+          if (!active.rpc.state.isStreaming && active.rpc.state.pendingMessageCount > 0 && !current.interrupted && !current.interruptRequested) {
             const msg = 'Pi settled before steering input could be consumed. It stays queued in Pi for the next turn.';
-            active.error = active.error ? `${active.error} ${msg}` : msg;
+            current.error = current.error ? `${current.error} ${msg}` : msg;
             throw invalid(msg);
           }
         }
+        const turnId = owner().turn.id;
         if (res?.disposition === 'handled') drop();
+        else user.committed = true;
+        return turnId;
       } catch (e) { drop(); throw e; }
     });
     active.inputs = steering.catch(() => {});
-    await steering;
-    return { turnId: active.turn.id };
+    return { turnId: await steering };
   },
 
   async 'thread/shellCommand'(p, emit) {
@@ -84,27 +96,31 @@ export const turnsHandlers = {
     } else if (!active) throw invalidRequest('no active turn to interrupt');
     else if (active.turn.id !== p.turnId) throw invalidRequest(`expected active turn id ${p.turnId} but found ${active.turn.id}`);
     await this.queuePause(p.threadId);
-    active.interrupted = true;
+    active.interruptRequested = true;
     await (active.stopping ||= (async () => {
       await active.acceptance; await active.inputs;
+      if (active.finished || active.split) return;
       if (active.shells?.length) await active.rpc.request('abort_bash');
-      await active.rpc.request('abort');
+      const terminal = active.stopReason != null && !['toolUse', 'pending', 'aborted'].includes(active.stopReason);
+      const busy = active.rpc.state.isStreaming || active.rpc.state.isCompacting || Boolean(active.shells?.length);
+      if (!terminal && !active.error && (busy || (!active.external && active.stopReason == null))) active.interrupted = true;
+      if (busy) await active.rpc.request('abort');
     })());
     return {};
   },
 };
 
 export const turnsMethods = {
-  startOperationTurn(rpc, kind, turnId = randomUUID(), { users = [], notify = true, defer = false } = {}) {
+  startOperationTurn(rpc, kind, turnId = randomUUID(), { users = [], notify = true, defer = false, startCapable = rpc.loadoutReady ? rpc.loadout?.capable : undefined } = {}) {
     const active = {
-      kind, rpc, messageIndex: -1, tools: new Map(), blocks: new Map(), messages: [], users, started: new Set(), completed: new Set(),
+      kind, rpc, startCapable, messageIndex: -1, tools: new Map(), blocks: new Map(), messages: [], users, started: new Set(), completed: new Set(),
       startedAt: Date.now(), acceptance: Promise.resolve(true), inputs: Promise.resolve(),
       turn: { id: turnId, items: [], itemsView: 'full', status: 'inProgress', error: null, startedAt: seconds(Date.now()), completedAt: null, durationMs: null },
     };
     this.active.set(rpc.id, active);
-    // In a session that speaks through message_user, a turn no user started shows once it answers or the user joins it; if
-    // it answers nothing, its items show in the latest turn that answered (finish).
-    if (defer && rpc.loadout?.capable) { active.deferred = []; this.waiting.set(turnId, active); }
+    // In a session that speaks through message_user (or whose loadout is not yet known), a turn no user started waits to show
+    // once it answers or the user joins it; if it answers nothing, its items show in the latest turn that answered (finish).
+    if (defer && (startCapable === undefined || startCapable)) { active.deferred = []; this.waiting.set(turnId, active); }
     this.turnHolds.get(rpc.id)?.turns.push({ id: turnId });
     if (notify) {
       this.notify(rpc.id, 'thread/status/changed', { threadId: rpc.id, status: { type: 'active', activeFlags: [] } });
@@ -123,9 +139,10 @@ export const turnsMethods = {
 
   /** The preceding visible turn that can hold a waiting turn that answered nothing. */
   async quietTarget(active) {
-    if (!active.deferred || active.interrupted || active.error || !active.quiet || active.told !== undefined || active.turn.items.some(i => i.type === 'userMessage')) return;
+    if (!active.deferred || active.interrupted || active.error) return;
+    if (!canFoldQuietTurn({ ...active.turn, status: 'completed' }, active.quiet)) return;
     // As history had it before the turn, whatever came after it since.
-    const first = (await this.rpcEntries(active.rpc)).entries.find(e => active.priorEntries && !active.priorEntries.has(e.id));
+    const first = (await this.rpcEntries(active.rpc)).entries.find(e => active.priorEntries && !active.priorEntries.has(e.id) && (!active.endEntries || active.endEntries.has(e.id)));
     const prev = first && (await this.turnsBefore(active.rpc.id, first.id)).at(-1);
     return quietHost(prev) ? prev.id : undefined;
   },
@@ -145,9 +162,10 @@ export const turnsMethods = {
     if (waiting?.deferred) {
       workspaceSettings(p, waiting.rpc.cwd); providerSettings(p, waiting.rpc);
       await this.applyRpcSettings(waiting.rpc, p.model, effort, { checkActive: true });
-      await turnsHandlers['turn/steer'].call(this, { threadId: p.threadId, expectedTurnId: waiting.turn.id, input: p.input, clientUserMessageId: p.clientUserMessageId }, emit);
-      this.showTurn(waiting);
-      return structuredClone(turnView(waiting.turn, 'notLoaded'));
+      const { turnId: targetId } = await turnsHandlers['turn/steer'].call(this, { threadId: p.threadId, expectedTurnId: waiting.turn.id, input: p.input, clientUserMessageId: p.clientUserMessageId }, emit);
+      let target = waiting;
+      for (let t = waiting; t; t = t.next) if (t.turn.id === targetId) { target = t; break; }
+      return structuredClone(turnView(target.turn, 'notLoaded'));
     }
     if (this.active.has(p.threadId)) throw invalid('Thread is already running. Use turn/steer.');
     const external = !this.meta.owned?.[p.threadId];
@@ -156,21 +174,34 @@ export const turnsMethods = {
     if (!external) await this.applyRpcSettings(rpc, p.model, effort, { force: true });
     if (prompt.images?.length && !rpc.state.model?.input?.includes('image')) throw invalid('The selected Pi model does not support image input.');
     if (this.active.has(p.threadId)) throw invalid('Thread is already running. Use turn/steer.');
-    const active = this.startOperationTurn(rpc, undefined, turnId, { users: [{ clientId: p.clientUserMessageId ?? null }], notify: false });
+    const initialUser = { clientId: p.clientUserMessageId ?? null };
+    const active = this.startOperationTurn(rpc, undefined, turnId, { users: [initialUser], notify: false });
     active.acceptance = new Promise(r => { active.accept = r; });
+    const dropInitial = () => { const i = active.users.indexOf(initialUser); if (i >= (active.observedUsers ?? 0)) active.users.splice(i, 1); };
     try {
       const { entries } = await this.rpcEntries(rpc);
       this.rememberAgents(rpc, entries);
       active.priorEntries = new Set(entries.map(e => e.id));
+      active.startCapable = rpc.loadout?.capable;
       this.notify(rpc.id, 'thread/status/changed', { threadId: rpc.id, status: { type: 'active', activeFlags: [] } });
       this.notify(rpc.id, 'turn/started', { threadId: rpc.id, turn: { ...active.turn, items: [], itemsView: 'notLoaded' } });
-      const res = active.interrupted ? { disposition: 'handled' } : await rpc.request('prompt', prompt);
+      const interrupted = Boolean(active.interrupted || active.interruptRequested);
+      const res = interrupted ? { disposition: 'handled' } : await rpc.request('prompt', prompt);
+      if (interrupted) active.interrupted = true;
       if (res?.disposition === 'handled' && active.imageRejection) throw invalid(active.imageRejection);
+      if (res?.disposition === 'handled') dropInitial();
       active.accept(true);
       if (res?.disposition === 'handled') await this.finish(active);
-      else if (!active.finished) { this.recordUsers(active, (await this.rpcEntries(rpc)).entries); await this.saveMetadata(); }
+      else if (!active.finished && !active.split) {
+        const { entries: after } = await this.rpcEntries(rpc);
+        if (!active.finished && !active.split && this.active.get(rpc.id) === active && (this.recordUsers(active, after) || active.metaDirty)) {
+          active.metaDirty = false;
+          await this.saveMetadata();
+        }
+      }
       return structuredClone(turnView(active.turn, 'notLoaded'));
     } catch (e) {
+      dropInitial();
       active.accept(false); active.error = e.message;
       if (rpc.failure) { await rpc.close(); this.finishNotification(active); }
       else if (active.priorEntries) await this.finish(active);
@@ -184,9 +215,19 @@ export const turnsMethods = {
       const events = rpc.loadoutEvents, known = rpc.knownEntries, since = known?.at(-1)?.id;
       const tail = since === undefined ? undefined : await rpc.request('get_entries', { since }).catch(e => { if (/Entry not found/.test(e.message)) return undefined; throw e; });
       const result = tail ? { entries: tail.entries.length ? known.concat(tail.entries) : known, leafId: tail.leafId } : await rpc.request('get_entries');
-      if (tail) rpc.messageEndsAt.set(result, rpc.messageEndsAt.get(tail));
+      if (tail) {
+        rpc.messageEndsAt.set(result, rpc.messageEndsAt.get(tail));
+        rpc.eventSeqAt?.set(result, rpc.eventSeqAt.get(tail));
+      }
       rpc.knownEntries = result.entries;
-      if (rpc.loadoutEvents === events) rpc.loadout = messageUserLoadout(activeBranch(result.entries, result.leafId).map(e => e.type === 'message' ? e.message : undefined));
+      if (rpc.loadoutEvents === events) {
+        rpc.loadout = messageUserLoadout(activeBranch(result.entries, result.leafId).map(e => e.type === 'message' ? e.message : undefined));
+        rpc.loadoutFromHistory = true;
+        rpc.loadoutReady = true;
+        const snapSeq = rpc.eventSeqAt?.get(result) ?? (rpc.eventSeq ?? 0);
+        for (const { seq, m } of rpc.pendingLoadout ?? []) if (seq > snapSeq) rpc.loadout.see(m);
+        rpc.pendingLoadout = undefined;
+      }
       return result;
     });
     this.entryReads.set(rpc, read);
@@ -210,14 +251,18 @@ export const turnsMethods = {
   },
 
   reconcileEntries(active, entries) {
-    if (!active.priorEntries) return false;
+    if (!active.priorEntries || active.finished || (active.split && !active.endEntries)) return false;
     let changed = false, ui = 0, mi = 0, si = 0, ni = 0;
-    const map = (id, v) => { if (JSON.stringify(this.meta.entries[id]) !== JSON.stringify(v)) { this.meta.entries[id] = v; changed = true; } };
+    const map = (id, v) => {
+      const prev = this.meta.entries[id];
+      if (prev?.turnId && v.turnId && prev.turnId !== v.turnId) return;
+      if (JSON.stringify(prev) !== JSON.stringify(v)) { this.meta.entries[id] = v; changed = true; }
+    };
     for (const e of entries) {
-      if (active.priorEntries.has(e.id)) continue;
+      if (active.priorEntries.has(e.id) || (active.endEntries && !active.endEntries.has(e.id))) continue;
       if (e.type === 'custom_message' && e.display) {
         const n = active.notices?.[ni++];
-        if (n) map(e.id, { itemId: n.id, turnId: active.turn.id });
+        if (n) map(e.id, { itemId: n.id, turnId: active.turn.id, ...(n.steer || this.meta.entries[e.id]?.steer ? { steer: true } : {}) });
         for (const id of n?.ids ?? []) if (id !== n.id) map(e.id + id.slice(n.id.length), { itemId: id });
       }
       if (e.type !== 'message') continue;
@@ -229,13 +274,17 @@ export const turnsMethods = {
   },
 
   recordUsers(active, entries) {
-    this.reconcileEntries(active, entries);
+    const changed = this.reconcileEntries(active, entries);
+    if (!active.priorEntries || active.finished || (active.split && !active.endEntries)) return changed;
     for (const e of entries) {
-      if (active.priorEntries?.has(e.id) || e.type !== 'message' || e.message.role !== 'user') continue;
+      if (active.priorEntries.has(e.id) || (active.endEntries && !active.endEntries.has(e.id)) || e.type !== 'message' || e.message.role !== 'user') continue;
+      this.showTurn(active);
+      active.quiet = false;
       const m = this.meta.entries[e.id];
-      if (active.completed.has(m.itemId)) continue;
+      if (!m || active.completed.has(m.itemId)) continue;
       this.emitItem(active, Object.assign(this.history.projectTurns([e], { senderThreadId: active.rpc.id })[0].items[0], { id: m.itemId, clientId: m.clientId }));
     }
+    return changed;
   },
 
   startItem(active, item) {
@@ -258,48 +307,219 @@ export const turnsMethods = {
   },
 
   readPriorEntries(active, ended) {
-    const { rpc } = active, started = rpc.messageEnds - ended;
+    const { rpc } = active, started = (rpc.replayMessageEnds ?? rpc.messageEnds) - ended;
+    const hadLoadout = active.startCapable !== undefined;
     active.inputs = this.rpcEntries(rpc).then(snap => {
       this.rememberAgents(rpc, snap.entries);
       const msgs = snap.entries.filter(e => e.type === 'message' || e.type === 'custom_message');
       const own = new Set(msgs.slice(msgs.length - (rpc.messageEndsAt.get(snap) - started)).map(e => e.id));
       active.priorEntries = new Set(snap.entries.filter(e => !own.has(e.id) && !(active.kind === 'compaction' && e.type === 'compaction')).map(e => e.id));
+      if (!hadLoadout) {
+        const branch = activeBranch(snap.entries, snap.leafId);
+        const startLoadout = messageUserLoadout(branch.filter(e => active.priorEntries.has(e.id)).map(e => e.type === 'message' ? e.message : undefined));
+        active.startCapable = startLoadout.capable;
+        const turnLoadout = startLoadout.clone();
+        const snapSeq = rpc.eventSeqAt?.get(snap) ?? (rpc.eventSeq ?? 0);
+        let mi = 0, stopQuiet;
+        const applyAssistant = (blocks, msg) => {
+          const lastText = (msg.content ?? []).findLastIndex(c => c.type === 'text');
+          for (const [idx, item] of blocks) {
+            if (item.type !== 'agentMessage') continue;
+            const phase = turnLoadout.capable ? 'commentary' : completedTextPhase(msg, idx, lastText);
+            item.phase = phase;
+            for (const [, params] of active.deferred ?? []) if (params.item?.id === item.id) params.item.phase = phase;
+          }
+          stopQuiet = Boolean(active.startCapable && turnLoadout.capable && msg.stopReason === 'stop');
+        };
+        for (const e of branch) {
+          if (active.priorEntries.has(e.id) || e.type !== 'message') continue;
+          const msg = e.message;
+          if (msg.role === 'system' || msg.role === 'toolResult') turnLoadout.see(msg);
+          else if (msg.role === 'assistant') {
+            const blocks = active.messages[mi];
+            if (!blocks) continue;
+            mi++;
+            applyAssistant(blocks, msg);
+          }
+        }
+        for (const entry of active.pendingTimeline ?? []) {
+          if (entry.seq <= snapSeq) continue;
+          if (entry.blocks) { applyAssistant(entry.blocks, entry.msg); mi++; }
+          else turnLoadout.see(entry.msg);
+        }
+        active.pendingTimeline = undefined;
+        if (active.stopReason === 'stop') active.quiet = mi === active.messages.length && stopQuiet !== undefined ? stopQuiet : Boolean(active.startCapable && rpc.loadout?.capable);
+        if (!active.finished && (!active.startCapable || answered(active.turn.items) || active.turn.items.some(i => i.type === 'userMessage'))) this.showTurn(active);
+      }
     }, e => { active.error = e.message; });
   },
 
   async joinExternalTurn(rpc) {
-    if (!this.sessions.hosted || !rpc.state.isStreaming || this.active.has(rpc.id)) return;
-    const { entries, leafId } = await this.rpcEntries(rpc);
-    this.rememberAgents(rpc, entries);
-    if (!rpc.state.isStreaming || this.active.has(rpc.id)) return;
-    const history = this.history.projectHistory(entries, { leafId, entryMappings: this.meta.entries, cwd: rpc.cwd, senderThreadId: rpc.id });
-    const projected = history.turns, start = history.branch[history.start];
-    // The turn that runs starts where history's last turn does, which may show nothing yet, as after an Agent's message.
-    const native = projected.at(-1)?.id === start?.id ? projected.at(-1) : undefined, first = start ? entries.findIndex(e => e.id === start.id) : entries.length;
-    const own = entries.slice(first), mine = e => e.message?.role === 'user' || (e.message?.role === 'toolResult' && toUserText(e.message.toolName, e.message.details, e.message.isError) !== undefined);
-    const active = Object.assign(this.startOperationTurn(rpc, undefined, start ? this.meta.entries[start.id]?.turnId ?? start.id : undefined, { defer: !own.some(mine) }), { external: true, priorEntries: new Set(entries.slice(0, first).map(e => e.id)) });
-    for (const e of entries.slice(first)) {
-      const m = this.meta.entries[e.id];
-      if (e.message?.role === 'user') { const u = { clientId: m?.clientId ?? null, itemId: m?.itemId ?? e.id, steer: m?.steer }; active.users.push(u); active.completed.add(u.itemId); }
-      if (e.message?.role === 'assistant') active.messages.push(new Map());
-      if (e.type === 'custom_message' && e.display) (active.notices ??= []).push({ id: m?.itemId ?? e.id });
+    if (!this.sessions.hosted || !rpc.state.isStreaming || this.active.has(rpc.id) || this.joining.has(rpc)) return;
+    const buffered = [];
+    this.joining.set(rpc, buffered);
+    const cancelUi = items => {
+      for (const { event } of items) {
+        if (event.type === 'extension_ui_request' && ['select', 'confirm', 'input', 'editor'].includes(event.method)) {
+          void rpc.send({ type: 'extension_ui_response', id: event.id, cancelled: true }).catch(() => {});
+        }
+      }
+    };
+    let snap;
+    try { snap = await this.rpcEntries(rpc); }
+    catch (e) { this.joining.delete(rpc); cancelUi(buffered); throw e; }
+    let replay = [], joined;
+    const cleanupJoined = () => {
+      const cur = this.active.get(rpc.id), drop = new Set();
+      for (let t = joined; t; t = t.next) drop.add(t);
+      if (cur) drop.add(cur);
+      for (const t of drop) {
+        t.deferred = undefined;
+        t.finished = true;
+        this.waiting.delete(t.turn.id);
+        if (this.active.get(rpc.id) === t) this.active.delete(rpc.id);
+      }
+      const hold = this.turnHolds.get(rpc.id);
+      if (hold) {
+        hold.turns = hold.turns.filter(h => ![...drop].some(t => t.turn.id === h.id));
+        if (hold.turns.length < 2 && !hold.turns[0]?.completed) this.turnHolds.delete(rpc.id);
+      }
+    };
+    try {
+      const { entries, leafId } = snap;
+      this.rememberAgents(rpc, entries);
+      const snapSeq = rpc.eventSeqAt?.get(snap) ?? (rpc.eventSeq ?? 0);
+      let streamingAtSnap = true;
+      for (const b of buffered) {
+        if (b.seq > snapSeq) break;
+        if (b.event.type === 'agent_start') streamingAtSnap = true;
+        else if (b.event.type === 'agent_settled') streamingAtSnap = false;
+      }
+      if (!this.active.has(rpc.id) && streamingAtSnap) {
+        const history = this.history.projectHistory(entries, { leafId, entryMappings: this.meta.entries, cwd: rpc.cwd, senderThreadId: rpc.id });
+        const projected = history.turns, start = history.branch[history.start];
+        // The turn that runs starts where history's last turn does, which may show nothing yet, as after an Agent's message.
+        const native = start && projected.at(-1)?.id === start.id ? projected.at(-1) : undefined;
+        const first = start ? entries.findIndex(e => e.id === start.id) : entries.length;
+        const own = entries.slice(first);
+        const parts = native ? [native] : [], turnOf = t => this.meta.entries[t.id]?.turnId ?? t.id;
+        if (native) for (let i = projected.length - 2; i >= 0 && this.meta.entries[parts[0].id]?.steer && turnOf(projected[i]) === turnOf(parts[0]); i--) parts.unshift(projected[i]);
+        const partItems = parts.flatMap(t => t.items);
+        const startCapable = history.loadout.capable;
+        const hasVisibleOrigin = own.some(e => e.message?.role === 'user') || partItems.some(i => i.type === 'userMessage') || answered(partItems);
+        const turnId = start ? this.meta.entries[start.id]?.turnId ?? start.id : undefined;
+        const users = [], messages = [], notices = [], completed = new Set(), completedTools = new Set(), toolCalls = new Map();
+        const priorEntries = new Set(entries.slice(0, first).map(e => e.id));
+        for (const e of own) {
+          const m = this.meta.entries[e.id];
+          if (e.message?.role === 'user') { const u = { clientId: m?.clientId ?? null, itemId: m?.itemId ?? e.id, steer: m?.steer }; users.push(u); completed.add(u.itemId); }
+          if (e.message?.role === 'assistant') {
+            messages.push(new Map());
+            for (const b of e.message.content ?? []) if (b.type === 'toolCall') toolCalls.set(b.id, { name: b.name, args: b.arguments, namespace: b.namespace ?? null });
+          }
+          if (e.message?.role === 'toolResult') completedTools.add(e.message.toolCallId);
+          if (e.type === 'custom_message' && e.display) notices.push({ id: m?.itemId ?? e.id, ...(m?.steer ? { steer: true } : {}) });
+        }
+        const answerIdx = own.findLastIndex(e => e.message?.role === 'assistant');
+        const userAfterAnswer = own.findLastIndex(e => e.message?.role === 'user') > answerIdx;
+        const answer = answerIdx >= 0 && !userAfterAnswer ? own[answerIdx] : undefined;
+        const turnAnswered = Boolean(answer) && !['toolUse', 'pending'].includes(answer.message.stopReason);
+        const turnQuiet = Boolean(native && !userAfterAnswer && history.quiet.get(native));
+        let maxMsgIndex = messages.length - 1;
+        if (parts.length > 1) {
+          const turnFirst = history.branch.findIndex(e => e.id === parts[0].id);
+          if (turnFirst >= 0) maxMsgIndex = Math.max(maxMsgIndex, history.branch.slice(turnFirst).filter(e => e.type === 'message' && e.message.role === 'assistant').length - 1);
+        }
+        if (turnId) {
+          const prefix = `${turnId}:assistant:`;
+          for (const item of partItems) {
+            const mappedId = this.meta.entries[item.id]?.itemId ?? item.id;
+            if (!mappedId.startsWith(prefix)) continue;
+            const n = Number(mappedId.slice(prefix.length).split(':')[0]);
+            if (Number.isInteger(n)) maxMsgIndex = Math.max(maxMsgIndex, n);
+          }
+        }
+        const active = joined = Object.assign(
+          this.startOperationTurn(rpc, undefined, turnId, { users, defer: !hasVisibleOrigin, startCapable }),
+          { external: true, priorEntries, messages, observedUsers: users.length, messageIndex: maxMsgIndex, answered: turnAnswered, stopReason: answer?.message.stopReason, quiet: turnQuiet },
+        );
+        if (notices.length) active.notices = notices;
+        for (const id of completed) active.completed.add(id);
+        const remap = item => {
+          const id = this.meta.entries[item.id]?.itemId;
+          return id && id !== item.id ? { ...item, id } : item;
+        };
+        for (const raw of partItems.filter(i => i.type === 'agentMessage' && i.phase === 'final_answer' && i.text.trim())) {
+          const item = remap(raw);
+          active.started.add(item.id); active.turn.items.push(item); active.completed.add(item.id);
+        }
+        // Restore items and running tools for both deferred and visible joins so in-flight tools still complete.
+        for (const raw of native?.items ?? []) {
+          const item = remap(raw);
+          if (active.started.has(item.id)) continue;
+          if (item.status !== 'inProgress') {
+            if (active.deferred) this.emitItem(active, item);
+            else { active.started.add(item.id); active.completed.add(item.id); }
+            continue;
+          }
+          const call = toolCalls.get(item.id);
+          const delayStart = call && (['read', 'edit', 'write', 'message_user'].includes(call.name) || call.name.startsWith('mcp__') || (call.name === 'agent' && ['spawn', 'send', 'interrupt', 'abort', 'wait', 'list'].includes(call.args?.action)));
+          if (!delayStart) {
+            if (active.deferred) this.startItem(active, item);
+            else { active.started.add(item.id); active.turn.items.push(item); }
+          }
+          active.tools.set(item.id, item);
+          if (call) (active.toolInputs ??= new Map()).set(item.id, { name: call.name, args: call.args });
+        }
+        for (const id of completedTools) active.completed.add(id);
+        for (const [callId, call] of toolCalls) {
+          if (completedTools.has(callId) || active.tools.has(callId)) continue;
+          if (call.name === 'message_user') {
+            active.tools.set(callId, toolItem(callId, call.name, call.args ?? null, { cwd: rpc.cwd, namespace: call.namespace, senderThreadId: rpc.id }));
+            (active.toolInputs ??= new Map()).set(callId, { name: call.name, args: call.args });
+          }
+        }
+        let openCompaction = null, openMessage = [];
+        const flushOpen = () => {
+          if (openCompaction) { replay.push(openCompaction); openCompaction = null; }
+          if (openMessage.length) { replay.push(...openMessage); openMessage = []; }
+        };
+        for (const b of buffered) {
+          if (b.seq <= snapSeq) {
+            const e = b.event;
+            if (e.type === 'extension_ui_request') replay.push(b);
+            else if (e.type === 'tool_execution_start' && !active.tools.has(e.toolCallId) && !active.completed.has(e.toolCallId)) replay.push(b);
+            else if ((e.type === 'tool_execution_update' || e.type === 'tool_execution_end') && !active.completed.has(e.toolCallId)) replay.push(b);
+            else if (e.type === 'compaction_start') openCompaction = b;
+            else if (e.type === 'compaction_end') openCompaction = null;
+            else if (e.type === 'message_start' && e.message?.role === 'assistant') openMessage = [b];
+            else if (e.type === 'message_update') openMessage.push(b);
+            else if (e.type === 'message_end' && e.message?.role === 'assistant') openMessage = [];
+          } else {
+            flushOpen();
+            replay.push(b);
+          }
+        }
+        flushOpen();
+      } else {
+        replay = buffered.filter(b => b.seq > snapSeq || b.event.type === 'extension_ui_request');
+      }
+    } catch (e) {
+      cleanupJoined();
+      cancelUi(buffered);
+      throw e;
+    } finally {
+      this.joining.delete(rpc);
     }
-    const said = new Set(entries.flatMap(e => e.message?.role === 'toolResult' && toUserText(e.message.toolName, e.message.details, e.message.isError) !== undefined ? [e.message.toolCallId] : []));
-    const parts = native ? [native] : [], turnOf = t => this.meta.entries[t.id]?.turnId ?? t.id;
-    for (let i = projected.length - 2; i >= 0 && this.meta.entries[parts[0].id]?.steer && turnOf(projected[i]) === turnOf(parts[0]); i--) parts.unshift(projected[i]);
-    for (const item of parts.flatMap(t => t.items).filter(i => i.type === 'agentMessage' && said.has(i.id))) { active.started.add(item.id); active.turn.items.push(item); active.completed.add(item.id); active.told = item.text; }
-    active.observedUsers = active.users.length; active.messageIndex = active.messages.length - 1;
-    const answer = entries.slice(first).findLast(e => e.message?.role === 'assistant');
-    active.answered = Boolean(answer) && !['toolUse', 'pending'].includes(answer.message.stopReason);
-    active.quiet = answer?.message.stopReason === 'stop' && rpc.loadout?.capable;
-    // What it did before Remote joined, which shows with the rest of it.
-    if (active.deferred) for (const item of native?.items ?? []) {
-      if (active.started.has(item.id)) continue;
-      if (item.status !== 'inProgress') { this.emitItem(active, item); continue; }
-      // A tool still running ends with its own event, with the call it was made with.
-      this.startItem(active, item); active.tools.set(item.id, item);
-      const call = entries.flatMap(e => e.message?.role === 'assistant' ? e.message.content ?? [] : []).find(b => b.type === 'toolCall' && b.id === item.id);
-      if (call) (active.toolInputs ??= new Map()).set(item.id, { name: call.name, args: call.arguments });
+    for (let i = 0; i < replay.length; i++) {
+      const { event, messageEnds } = replay[i];
+      rpc.replayMessageEnds = messageEnds;
+      try { this.event(rpc, event); }
+      catch (e) {
+        cleanupJoined();
+        cancelUi(replay.slice(i + 1));
+        throw e;
+      } finally { rpc.replayMessageEnds = undefined; }
     }
   },
 
@@ -307,18 +527,26 @@ export const turnsMethods = {
     const users = active.users.splice(active.observedUsers ?? 0), { id } = active.rpc;
     active.split = true;
     if (!this.turnHolds.has(id)) this.turnHolds.set(id, { turns: [{ id: active.turn.id }], pending: [] });
-    void (async () => {
+    const next = Object.assign(this.startExternalTurn(active.rpc, 1), { users, external: active.external });
+    active.next = next;
+    const nextPrior = next.inputs;
+    const closing = (async () => {
       try { let prev; do { prev = active.inputs; await prev; } while (prev !== active.inputs); } catch (e) { active.error = e.message; }
+      await nextPrior;
+      if (active.priorEntries && next.priorEntries) {
+        active.endEntries = next.priorEntries;
+        try {
+          const bounded = (await this.rpcEntries(active.rpc)).entries.filter(e => active.endEntries.has(e.id));
+          if (this.recordUsers(active, bounded) || active.metaDirty) { active.metaDirty = false; await this.saveMetadata(); }
+        } catch (e) { active.error ??= e.message; }
+      } else if (active.metaDirty) {
+        active.metaDirty = false;
+        await this.saveMetadata().catch(e => { active.error ??= e.message; });
+      }
       active.foldInto = await this.quietTarget(active).catch(() => undefined);
       this.finishNotification(active, true);
     })();
-    const next = Object.assign(this.startExternalTurn(active.rpc, 1), { users, external: active.external });
-    active.next = next;
-    next.inputs = Promise.all([next.inputs, active.inputs]).then(async () => {
-      if (!active.priorEntries || !next.priorEntries) return;
-      this.reconcileEntries(active, (await this.rpcEntries(active.rpc)).entries.filter(e => next.priorEntries.has(e.id)));
-      await this.saveMetadata();
-    }).catch(e => { next.error = e.message; });
+    next.inputs = closing.catch(() => {});
     return next;
   },
 
@@ -357,9 +585,19 @@ export const turnsMethods = {
   },
 
   event(rpc, event) {
+    if (this.joining.has(rpc)) {
+      if (event.type === 'process_exit') { this.loaded.delete(rpc.id); this.setRunningAgents(rpc.id, new Set()); }
+      this.joining.get(rpc).push({ seq: rpc.eventSeq ?? 0, messageEnds: rpc.messageEnds, event });
+      return;
+    }
     let active = this.active.get(rpc.id);
     const phase = b => rpc.loadout?.capable ? 'commentary' : textPhase(b);
-    const seeLoadout = m => { (rpc.loadout ??= messageUserLoadout()).see(m); rpc.loadoutEvents = (rpc.loadoutEvents ?? 0) + 1; };
+    const seeLoadout = m => {
+      (rpc.loadout ??= messageUserLoadout()).see(m);
+      if (rpc.loadoutFromHistory) rpc.loadoutEvents = (rpc.loadoutEvents ?? 0) + 1;
+      else (rpc.pendingLoadout ??= []).push({ seq: rpc.eventSeq ?? 0, m });
+      if (active && active.startCapable === undefined) (active.pendingTimeline ??= []).push({ seq: rpc.eventSeq ?? 0, msg: m });
+    };
     const ensureBlock = (idx, thinking, partial) => active.blocks.get(idx) ?? (() => {
       const id = `${active.turn.id}:assistant:${Math.max(0, active.messageIndex)}:${idx}`;
       const item = this.startItem(active, thinking ? { type: 'reasoning', id, content: [], summary: [''] } : agentItem(id, '', phase(partial)));
@@ -389,13 +627,18 @@ export const turnsMethods = {
     }
     if (event.type === 'message_end' && !active && event.message.role === 'custom' && event.message.display && noticeItems('', event.message).length) active = this.startExternalTurn(rpc, 1);
     if (!active) return;
+    let steerNotice = false;
     if (active.answered && !active.kind && event.type === 'message_end') {
       if (event.message.role === 'user' && active.users[active.observedUsers ?? 0]?.steer) active.answered = false;
-      else if (event.message.role === 'user' || (event.message.role === 'custom' && event.message.display)) active = this.nextTurn(active);
+      else if (event.message.role === 'custom' && event.message.display && active.users.slice(active.observedUsers ?? 0).some(u => u.steer && u.committed)) {
+        active.answered = false;
+        steerNotice = true;
+      } else if (event.message.role === 'user' || (event.message.role === 'custom' && event.message.display)) active = this.nextTurn(active);
     }
     if (event.type === 'entry_appended' && event.entry.type === 'compaction') {
       if (active.completed.has(event.entry.id)) return;
       this.meta.entries[event.entry.id] = { itemId: event.entry.id, turnId: active.turn.id };
+      active.metaDirty = true;
       return this.emitItem(active, { type: 'contextCompaction', id: event.entry.id });
     }
     if (event.type === 'compaction_end') {
@@ -418,39 +661,66 @@ export const turnsMethods = {
     if (event.type === 'message_end') {
       const msg = event.message;
       if (msg.role === 'user') {
-        this.showTurn(active);
+        if (active.startCapable !== undefined) this.showTurn(active);
         active.quiet = false;
+        active.stopReason = undefined;
         const idx = active.observedUsers ?? 0; active.observedUsers = idx + 1;
         const user = (active.users[idx] ??= { clientId: null });
         user.itemId ??= randomUUID();
         if (!active.completed.has(user.itemId)) this.emitItem(active, Object.assign(this.history.projectTurns([{ type: 'message', id: user.itemId, timestamp: new Date().toISOString(), message: msg }], { senderThreadId: rpc.id })[0].items[0], { clientId: user.clientId }));
       } else if (msg.role === 'custom' && msg.display) {
         const id = randomUUID();
-        (active.notices ??= []).push({ id, ids: [id, ...Array.from({ length: (msg.details?.results?.length ?? 0) - 1 }, (_, i) => `${id}:${i + 1}`)] });
-        const show = () => { for (const item of noticeItems(id, msg, { cwd: rpc.cwd, agents: rpc.agents })) this.emitItem(active, item); };
+        (active.notices ??= []).push({ id, ids: [id, ...Array.from({ length: (msg.details?.results?.length ?? 0) - 1 }, (_, i) => `${id}:${i + 1}`)], ...(steerNotice ? { steer: true } : {}) });
+        const show = () => {
+          if (active.finished) return;
+          for (const item of noticeItems(id, msg, { cwd: rpc.cwd, agents: rpc.agents })) this.emitItem(active, item);
+        };
         if (noticeItems('', msg, { agents: rpc.agents })[0]?.type !== 'agentMessage' || !msg.details?.results?.length) show();
         else active.inputs = active.inputs.then(() => this.rpcEntries(rpc)).then(({ entries }) => this.rememberAgents(rpc, entries), () => {}).then(show);
         if (active.external && !rpc.state.isStreaming) this.finishSafe(active);
       } else if (msg.role === 'assistant') {
         const lastText = (msg.content ?? []).findLastIndex(c => c.type === 'text');
+        let hasFinalAnswer = false;
         for (const [idx, c] of (msg.content ?? []).entries()) {
+          if (c.type === 'toolCall') {
+            if (!active.toolInputs?.has(c.id)) (active.toolInputs ??= new Map()).set(c.id, { name: c.name, args: c.arguments });
+            continue;
+          }
           if (c.type !== 'text' && c.type !== 'thinking') continue;
           const item = ensureBlock(idx, c.type === 'thinking', c);
-          if (c.type === 'text') { item.text = c.text; item.phase = rpc.loadout?.capable ? 'commentary' : completedTextPhase(msg, idx, lastText); }
-          else item.summary[0] = c.thinking;
+          if (c.type === 'text') {
+            item.text = c.text;
+            item.phase = rpc.loadout?.capable ? 'commentary' : completedTextPhase(msg, idx, lastText);
+            if (item.phase === 'final_answer' && item.text.trim()) hasFinalAnswer = true;
+          } else item.summary[0] = c.thinking;
           this.completeItem(active, item);
         }
-        active.messages.push(new Map(active.blocks));
+        if (hasFinalAnswer && active.startCapable !== undefined) this.showTurn(active);
+        const blocks = new Map(active.blocks);
+        active.messages.push(blocks);
+        if (active.startCapable === undefined) (active.pendingTimeline ??= []).push({ seq: rpc.eventSeq ?? 0, msg, blocks });
+        active.stopReason = msg.stopReason;
         active.answered = !['toolUse', 'pending'].includes(msg.stopReason);
-        active.quiet = msg.stopReason === 'stop' && rpc.loadout?.capable;
+        active.quiet = Boolean(active.startCapable && rpc.loadout?.capable && msg.stopReason === 'stop');
         active.error = msg.stopReason === 'error' ? msg.errorMessage || 'Pi model request failed' : undefined;
         active.modelError = msg.stopReason === 'error';
-        active.interrupted ||= msg.stopReason === 'aborted';
-      } else if (msg.role === 'toolResult' && toUserText(msg.toolName, msg.details, msg.isError) !== undefined) {
-        this.showTurn(active);
-        active.told = toldSoFar(active.told, toUserText(msg.toolName, msg.details, msg.isError));
-        this.emitItem(active, agentItem(msg.toolCallId, active.told, 'final_answer'));
-        seeLoadout(msg);
+        if (active.answered) active.interrupted = msg.stopReason === 'aborted';
+      } else if (msg.role === 'toolResult' && msg.toolName === 'message_user') {
+        const text = toUserText(msg.toolName, msg.details, msg.isError);
+        const durationMs = msg.durationMs ?? active.toolDurations?.get(msg.toolCallId) ?? (active.toolStartedAt?.has(msg.toolCallId) ? Date.now() - active.toolStartedAt.get(msg.toolCallId) : null);
+        if (text !== undefined) {
+          if (active.startCapable !== undefined) this.showTurn(active);
+          this.emitItem(active, agentItem(msg.toolCallId, text, 'final_answer'));
+          seeLoadout(msg);
+        } else {
+          const input = active.toolInputs?.get(msg.toolCallId);
+          const item = active.tools.get(msg.toolCallId) ?? toolItem(msg.toolCallId, msg.toolName, input?.args ?? null, { cwd: rpc.cwd, senderThreadId: rpc.id });
+          updateToolItem(item, msg, { complete: true, isError: msg.isError, durationMs, cwd: rpc.cwd, senderThreadId: rpc.id, name: msg.toolName, args: input?.args });
+          if (!active.started.has(item.id)) this.startItem(active, item);
+          this.completeItem(active, item);
+        }
+        active.tools.delete(msg.toolCallId); active.toolInputs?.delete(msg.toolCallId);
+        active.toolStartedAt?.delete(msg.toolCallId); active.toolDurations?.delete(msg.toolCallId);
       }
     } else if (event.type === 'message_update') {
       const u = event.assistantMessageEvent, thinking = u.type.startsWith('thinking_');
@@ -471,7 +741,12 @@ export const turnsMethods = {
       active.tools.set(event.toolCallId, item);
       (active.toolInputs ??= new Map()).set(item.id, { name: event.toolName, args: event.args });
       (active.toolStartedAt ??= new Map()).set(item.id, Date.now());
-    } else if ((event.type === 'tool_execution_end' && toUserText(event.toolName, event.result?.details, event.isError) !== undefined) || (event.type === 'tool_execution_update' && event.toolName === 'message_user')) {
+    } else if (event.toolName === 'message_user' && (event.type === 'tool_execution_update' || event.type === 'tool_execution_end')) {
+      if (event.type === 'tool_execution_end') {
+        const started = active.toolStartedAt?.get(event.toolCallId);
+        (active.toolDurations ??= new Map()).set(event.toolCallId, event.durationMs ?? (started != null ? Date.now() - started : null));
+        active.toolStartedAt?.delete(event.toolCallId);
+      }
       return;
     } else if (event.type === 'tool_execution_update' || event.type === 'tool_execution_end') {
       const item = active.tools.get(event.toolCallId);
@@ -507,27 +782,35 @@ export const turnsMethods = {
   },
 
   async finish(active) {
-    if (active.finished) return;
+    if (active.finished || active.split) return;
     if (active.finishing) return active.finishing;
     return (active.finishing = (async () => {
       await active.acceptance;
       const busy = () => active.rpc.state.isStreaming || (active.compactionItem && active.rpc.state.isCompacting);
       let inputs, ends;
       do {
+        if (active.finished || active.split) return;
         inputs = active.inputs; await inputs;
         await active.stopping?.catch(() => {});
+        if (active.finished || active.split) return;
         await active.rpc.refresh();
-        while (active.priorEntries && !busy() && ends !== active.rpc.messageEnds) {
+        while (active.priorEntries && !active.finished && !active.split && !busy() && ends !== active.rpc.messageEnds) {
           ends = active.rpc.messageEnds;
-          this.recordUsers(active, (await this.rpcEntries(active.rpc)).entries);
+          const { entries } = await this.rpcEntries(active.rpc);
+          if (active.finished || active.split) return;
+          if (this.recordUsers(active, entries) || active.metaDirty) { active.metaDirty = false; await this.saveMetadata(); }
+        }
+        if (active.metaDirty && !active.finished && !active.split && !busy()) {
+          active.metaDirty = false;
           await this.saveMetadata();
         }
-        if (!busy() && inputs === active.inputs && active.deferred) {
+        if (!active.finished && !active.split && !busy() && inputs === active.inputs && active.deferred) {
           active.foldInto = await this.quietTarget(active);
+          if (active.finished || active.split) return;
           await active.rpc.refresh();
         }
-      } while (!busy() && inputs !== active.inputs);
-      if (active.rpc.state.isStreaming) return;
+      } while (!active.finished && !active.split && !busy() && inputs !== active.inputs);
+      if (active.finished || active.split || active.rpc.state.isStreaming) return;
       if (busy()) { active.finishAfterCompaction = true; return; }
       this.finishNotification(active);
     })().finally(() => { active.finishing = undefined; }));
@@ -558,6 +841,7 @@ export const turnsMethods = {
 
   finishNotification(active, split = false) {
     if (active.finished || (active.split && !split)) return;
+    if (active.metaDirty) { active.metaDirty = false; void this.saveMetadata().catch(() => {}); }
     if (active.foldInto && active.deferred && !active.interrupted && !active.error) return this.foldTurn(active);
     this.showTurn(active);
     active.finished = true;

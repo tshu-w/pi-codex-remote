@@ -29,7 +29,7 @@ export function toolItem(id, name, args, { cwd = '', namespace = null } = {}) {
       : name === 'grep' ? { type: 'search', command, query: args.pattern ?? null, path } : { type: 'listFiles', command, path };
     return cmdItem(id, command, cwd, { commandActions: fileQuery ? [action] : [] });
   }
-  return { type: 'dynamicToolCall', id, tool: name, arguments: args, namespace, contentItems: null, durationMs: null, status: 'inProgress', success: null };
+  return { type: 'dynamicToolCall', id, tool: name, arguments: args ?? null, namespace, contentItems: null, durationMs: null, status: 'inProgress', success: null };
 }
 
 function collabToolItem(id, name, args, result, senderThreadId) {
@@ -85,6 +85,7 @@ export function updateToolItem(item, result, { complete = false, isError = false
     item.result = { content: result?.content ?? [] };
     if (isError) item.error = { message: toolOutput(result) || 'MCP tool failed' };
   } else if (item.type === 'dynamicToolCall') {
+    if (item.arguments == null && args !== undefined) item.arguments = args;
     item.contentItems = (result?.content ?? []).flatMap(b => b.type === 'text' ? [{ type: 'inputText', text: b.text }] : b.type === 'image' ? [{ type: 'inputImage', imageUrl: `data:${b.mimeType};base64,${b.data}` }] : []);
     if (complete) item.success = !isError;
   }
