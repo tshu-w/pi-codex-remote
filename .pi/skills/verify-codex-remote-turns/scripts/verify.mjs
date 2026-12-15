@@ -1,8 +1,12 @@
 import { runSteerModel } from './steer-model.mjs';
 import { runNoticeModel } from './notice-model.mjs';
 import { runQueueModel } from './queue-model.mjs';
+import { runAnswersModel } from './answers-model.mjs';
+import { runJoinModel } from './join-model.mjs';
+import { runQuietModel } from './quiet-model.mjs';
+import { runProjectionModel } from './projection-model.mjs';
 
-const SYNC_COMMIT = '22e0513';
+const SYNC_COMMIT = 'd6c50b3+working-tree';
 const runMutations = process.argv.includes('--mutations');
 
 // Open findings in the current code. A run lists the invariants each finding breaks there:
@@ -11,14 +15,16 @@ const runMutations = process.argv.includes('--mutations');
 // breaks an invariant its run's baseline keeps.
 const FINDINGS = {
   F2: 'startExternalTurn() counts only messages as its own entries, so a compaction that ends before its first rpcEntries() returns lands in priorEntries and is never mapped ("Completed Pi compaction has no new persisted entry").',
-  F5: 'startTurn() keeps its initial user entry in active.users when Pi handles the prompt as a command (disposition: "handled"); a steer already chained on active.inputs then sees !isStreaming, sends prompt({ streamingBehavior: "steer" }), and Pi runs it into active.users[0] with startTurn\'s clientId and without steer: true (introduced in 29e1d2f).',
-  F6: 'When a steer S1 races with Pi settling, fails on !isStreaming && pendingMessageCount > 0, and drops itself while staying queued in Pi, a second steer S2 already chained on active.inputs sees !isStreaming and sends prompt({ streamingBehavior: "steer" }), starting a new Pi run in the same turn that consumes the failed S1 without a user slot (introduced in 29e1d2f).',
 };
 
 const runs = [
+  // ---- turn-steer (Inv_InputHasOneOwner, Inv_CompletedAfterOwnRecording, F5/F6 fixed)
   { run: () => runSteerModel({ steers: ['S1'], startHandled: false }) },
-  { run: () => runSteerModel({ steers: ['S1'], startHandled: true }), known: { Inv_UserClientId: 'F5', Inv_SteerStaysInTurn: 'F5' } },
-  { run: () => runSteerModel({ steers: ['S1', 'S2'], startHandled: false }), known: { Inv_UserClientId: 'F6', Inv_SteerStaysInTurn: 'F6', Inv_SteerResultHonest: 'F6', Inv_UserItemOnce: 'F6', Inv_CompletedAfterRecording: 'F6' } },
+  { run: () => runSteerModel({ steers: ['S1'], startHandled: true }) },
+  { run: () => runSteerModel({ steers: ['S1', 'S2'], startHandled: false }) },
+  { run: () => runSteerModel({ steers: ['S1'], startHandled: false, gateSplit: true }) },
+
+  // ---- notice-turns
   { run: () => runNoticeModel({ actions: ['N1', 'N2', 'RUN'] }) },
   { run: () => runNoticeModel({ actions: ['N1', 'AG', 'N2'] }) },
   { run: () => runNoticeModel({ actions: ['AG', 'RUN'] }) },
@@ -27,22 +33,65 @@ const runs = [
   { run: () => runNoticeModel({ actions: ['RUN', 'CMP', 'N1'] }), known: { Inv_PriorEntriesExcludeOwn: 'F2', Inv_LiveMatchesHistory: 'F2' } },
   // A compaction Pi starts with no turn, which a notice and a terminal run may join; no external turn sees it, so F2 cannot occur.
   { run: () => runNoticeModel({ actions: ['CMP', 'N1', 'RUN'], ordered: true }) },
+
+  // ---- durable-queue
   { run: () => runQueueModel({ requests: ['start', 'turnStart', 'interrupt'] }) },
   { run: () => runQueueModel({ requests: ['addB', 'reorder'] }) },
   { run: () => runQueueModel({ requests: ['addB', 'updateA', 'deleteA', 'reorder'] }) },
+
+  // ---- message-user-answers (Inv_AnswerOnceInRecordOrder)
+  { run: () => runAnswersModel({ scenario: 'ab-no-steer' }) },
+  { run: () => runAnswersModel({ scenario: 'ab-steer-stop' }) },
+  { run: () => runAnswersModel({ scenario: 'parallel-ooo' }) },
+  { run: () => runAnswersModel({ scenario: 'join-between-ab' }) },
+  { run: () => runAnswersModel({ scenario: 'invalid-results' }) },
+  { run: () => runAnswersModel({ scenario: 'mixed-final' }) },
+
+  // ---- join-external (Inv_JoinNoGapOrReplay)
+  { run: () => runJoinModel({ scenario: 'same-chunk' }) },
+  { run: () => runJoinModel({ scenario: 'hidden-notice-empty-proj' }) },
+  { run: () => runJoinModel({ scenario: 'in-flight-tools-visible' }) },
+  { run: () => runJoinModel({ scenario: 'in-flight-tools-deferred' }) },
+  { run: () => runJoinModel({ scenario: 'pre-watermark-ui-request' }) },
+  { run: () => runJoinModel({ scenario: 'unpersisted-prefix-delta' }) },
+  { run: () => runJoinModel({ scenario: 'replay-error' }) },
+  { run: () => runJoinModel({ scenario: 'join-failure' }) },
+
+  // ---- quiet-turns (Inv_QuietDispositionStable)
+  { run: () => runQuietModel({ scenario: 'cold-first-turn' }) },
+  { run: () => runQuietModel({ scenario: 'loadout-toggle' }) },
+  { run: () => runQuietModel({ scenario: 'hosts' }) },
+  { run: () => runQuietModel({ scenario: 'takeover-and-handled' }) },
+  { run: () => runQuietModel({ scenario: 'interrupt-across-stop' }) },
+  { run: () => runQuietModel({ scenario: 'join-after-stop-tools-removed' }) },
+
+  // ---- projection-anchors (Inv_ProjectionAndAnchorsStable)
+  { run: () => runProjectionModel() },
 ];
 
-const steer = (m) => runSteerModel({ steers: ['S1'], startHandled: false, ...m });
+const steer = (opts = {}) => (m) => runSteerModel({ steers: ['S1'], startHandled: false, ...opts, ...m });
 const notice = (actions, ordered = false) => (m) => runNoticeModel({ actions, ordered, ...m });
 const queue = (requests) => (m) => runQueueModel({ requests, ...m });
+const answers = (scenario) => (m) => runAnswersModel({ scenario, ...m });
+const join = (scenario) => (m) => runJoinModel({ scenario, ...m });
+const quiet = (scenario) => (m) => runQuietModel({ scenario, ...m });
+const proj = () => (m) => runProjectionModel(m);
+
 const mutations = [
-  { run: steer, mutateBug: 'lateSteerStartsNextTurn', expect: 'Inv_SteerStaysInTurn' },
-  { run: steer, mutateBug: 'dropSteerFlag', expect: 'Inv_SteerStaysInTurn' },
-  { run: steer, mutateBug: 'pushUserAfterResponse', expect: 'Inv_UserClientId' },
-  { run: steer, mutateBug: 'skipSettledQueueCheck', expect: 'Inv_SteerResultHonest' },
-  // Since 29e1d2f added await active.rpc.refresh() between the interrupted check and sending steer/prompt,
-  // turn/interrupt's await active.inputs is the sole guard keeping a steer from reaching Pi after abort.
-  { run: steer, mutateBug: 'dropInterruptInputsWait', expect: 'Inv_NoSteerAfterAbort' },
+  // ---- turn-steer
+  { run: steer(), mutateBug: 'lateSteerStartsNextTurn', expect: 'Inv_SteerStaysInTurn' },
+  { run: steer(), mutateBug: 'dropSteerFlag', expect: 'Inv_SteerStaysInTurn' },
+  { run: steer(), mutateBug: 'pushUserAfterResponse', expect: 'Inv_UserClientId' },
+  { run: steer(), mutateBug: 'skipSettledQueueCheck', expect: 'Inv_SteerResultHonest' },
+  { run: steer(), mutateBug: 'dropInterruptInputsWait', expect: 'Inv_NoSteerAfterAbort' },
+  { run: steer({ startHandled: true }), mutateBug: 'keepHandledInitialUser', expect: 'Inv_InputHasOneOwner' },
+  { run: steer({ steers: ['S1', 'S2'] }), mutateBug: 'skipIdlePendingCheck', expect: 'Inv_SteerResultHonest' },
+  { run: steer({ gateSplit: true }), mutateBug: 'skipPostRefreshGate', expect: 'Inv_InputHasOneOwner' },
+  { run: steer({ gateSplit: true }), mutateBug: 'oldTurnClaimsNewEntries', expect: 'Inv_InputHasOneOwner' },
+  { run: steer({ gateSplit: true }), mutateBug: 'steerReturnsStaleTurnId', expect: 'Inv_InputHasOneOwner' },
+  { run: steer({ gateSplit: true }), mutateBug: 'noticeSplitsCommittedSteer', expect: 'Inv_InputHasOneOwner' },
+
+  // ---- notice-turns
   { run: notice(['N1', 'AG', 'N2']), mutateBug: 'finishSkipsInputs', expect: 'Inv_NoItemAfterTurnCompleted' },
   { run: notice(['N1', 'N2', 'RUN']), mutateBug: 'finishReadsEntriesOnce', expect: 'Inv_LiveMatchesHistory' },
   { run: notice(['N1', 'N2', 'RUN']), mutateBug: 'externalTurnIgnoresOwnMessage', expect: 'Inv_PriorEntriesExcludeOwn' },
@@ -51,6 +100,8 @@ const mutations = [
   { run: notice(['N1', 'AG', 'RUN']), mutateBug: 'nextTurnSkipsHold', expect: 'Inv_TurnsInOrder' },
   { run: notice(['CMP', 'N1', 'RUN'], true), mutateBug: 'compactionTurnWithoutPrior', expect: 'Inv_LiveMatchesHistory' },
   { run: notice(['CMP', 'N1', 'RUN'], true), mutateBug: 'compactionTurnCountsOwnCompaction', expect: 'Inv_LiveMatchesHistory' },
+
+  // ---- durable-queue
   { run: queue(['start', 'turnStart', 'interrupt']), mutateBug: 'dispatchIgnoresIntent', expect: 'Inv_AtMostOnceSend' },
   { run: queue(['start', 'turnStart', 'interrupt']), mutateBug: 'promptBeforeIntent', expect: 'Inv_SentStaysUncertain' },
   { run: queue(['start', 'turnStart', 'interrupt']), mutateBug: 'removeBeforePrompt', expect: 'Inv_NoSilentLoss' },
@@ -58,6 +109,38 @@ const mutations = [
   { run: queue(['addB', 'updateA', 'deleteA', 'reorder']), mutateBug: 'deleteKeepsIntent', expect: 'Inv_IntentNamesQueuedItem' },
   { run: queue(['start', 'turnStart', 'interrupt']), mutateBug: 'queueFinishedNeverPauses', expect: 'Inv_NoAutoDispatchAfterHalt' },
   { run: queue(['addB', 'reorder']), mutateBug: 'scheduleIgnoresPausing', expect: 'Inv_NoAutoDispatchAfterHalt' },
+
+  // ---- message-user-answers
+  { run: answers('ab-no-steer'), mutateBug: 'cumulativePrefix', expect: 'Inv_AnswerOnceInRecordOrder' },
+  { run: answers('parallel-ooo'), mutateBug: 'orderByExecEnd', expect: 'Inv_AnswerOnceInRecordOrder' },
+  { run: answers('invalid-results'), mutateBug: 'allowWhitespaceAnswer', expect: 'Inv_AnswerOnceInRecordOrder' },
+  { run: answers('ab-no-steer'), mutateBug: 'summaryOnlyLastAnswer', expect: 'Inv_AnswerOnceInRecordOrder' },
+
+  // ---- join-external
+  { run: join('same-chunk'), mutateBug: 'joinDropsPostWatermark', expect: 'Inv_JoinNoGapOrReplay' },
+  { run: join('same-chunk'), mutateBug: 'joinReplaysPreWatermark', expect: 'Inv_JoinNoGapOrReplay' },
+  { run: join('join-failure'), mutateBug: 'joinLeavesHalfStateOnFail', expect: 'Inv_JoinNoGapOrReplay' },
+  { run: join('join-failure'), mutateBug: 'joinFailDropsBufferedUiCancel', expect: 'Inv_JoinNoGapOrReplay' },
+  { run: join('in-flight-tools-visible'), mutateBug: 'joinSkipsVisibleInFlightTools', expect: 'Inv_JoinNoGapOrReplay' },
+  { run: join('hidden-notice-empty-proj'), mutateBug: 'joinEmptyProjUsesEnd', expect: 'Inv_JoinNoGapOrReplay' },
+  { run: join('pre-watermark-ui-request'), mutateBug: 'joinDropsPreWatermarkUiRequest', expect: 'Inv_JoinNoGapOrReplay' },
+  { run: join('unpersisted-prefix-delta'), mutateBug: 'joinDropsOpenMessagePrefix', expect: 'Inv_JoinNoGapOrReplay' },
+  { run: join('replay-error'), mutateBug: 'joinReplayErrorLeavesActiveOrUi', expect: 'Inv_JoinNoGapOrReplay' },
+
+  // ---- quiet-turns
+  { run: quiet('cold-first-turn'), mutateBug: 'revealBeforeLoadoutKnown', expect: 'Inv_QuietDispositionStable' },
+  { run: quiet('hosts'), mutateBug: 'foldIntoFailedHost', expect: 'Inv_QuietDispositionStable' },
+  { run: quiet('loadout-toggle'), mutateBug: 'foldAcrossLoadoutChange', expect: 'Inv_QuietDispositionStable' },
+  { run: quiet('interrupt-across-stop'), mutateBug: 'interruptOverridesStop', expect: 'Inv_QuietDispositionStable' },
+  { run: quiet('takeover-and-handled'), mutateBug: 'takeoverSkipsFinishingWait', expect: 'Inv_QuietDispositionStable' },
+  { run: quiet('join-after-stop-tools-removed'), mutateBug: 'joinQuietUsesEndLoadout', expect: 'Inv_QuietDispositionStable' },
+
+  // ---- projection-anchors
+  { run: proj(), mutateBug: 'staleIncrementalOnMapping', expect: 'Inv_ProjectionAndAnchorsStable' },
+  { run: proj(), mutateBug: 'anchorDropOnFold', expect: 'Inv_ProjectionAndAnchorsStable' },
+  { run: proj(), mutateBug: 'searchOnlyLastAgentMessage', expect: 'Inv_ProjectionAndAnchorsStable' },
+  { run: proj(), mutateBug: 'globalSearchIgnoresLoadout', expect: 'Inv_ProjectionAndAnchorsStable' },
+  { run: proj(), mutateBug: 'globalSearchSkipsMarkdown', expect: 'Inv_ProjectionAndAnchorsStable' },
 ];
 
 let failed = false;
