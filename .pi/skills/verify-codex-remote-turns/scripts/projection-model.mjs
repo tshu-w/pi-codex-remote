@@ -40,11 +40,13 @@ const CHUNKS = [
     { id: 'n1', parentId: 'a3b', type: 'custom_message', customType: 'notice', display: true, timestamp: TS, content: 'bg check' },
     mkEntry('q1', 'n1', { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'quiet-note' }] }),
   ],
-  // 3: Turn 2 with user + steer + message_user C + pi-agents-agent custom entry
+  // 3: Turn 2 with user + stop (no message_user yet) + steer + message_user C + pi-agents-agent custom entry
   [
     mkEntry('u2', 'q1', { role: 'user', content: 'gamma request' }),
-    mkEntry('a4', 'u2', { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'muC', name: 'message_user', arguments: { text: 'needle-three' } }] }),
-    mkEntry('rC', 'a4', { role: 'toolResult', toolCallId: 'muC', toolName: 'message_user', isError: false, details: { toUser: { text: 'needle-three' } }, content: [{ type: 'text', text: 'needle-three' }] }),
+    mkEntry('a4', 'u2', { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'planning' }] }),
+    mkEntry('u2b', 'a4', { role: 'user', content: 'steer before answer' }),
+    mkEntry('a4b', 'u2b', { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'muC', name: 'message_user', arguments: { text: 'needle-three' } }] }),
+    mkEntry('rC', 'a4b', { role: 'toolResult', toolCallId: 'muC', toolName: 'message_user', isError: false, details: { toUser: { text: 'needle-three' } }, content: [{ type: 'text', text: 'needle-three' }] }),
     mkEntry('a5', 'rC', { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'done' }] }),
     { id: 'ag1', parentId: 'a5', type: 'custom', customType: 'pi-agents-agent', timestamp: TS, data: { id: 'sub-1', name: 'helper' } },
   ],
@@ -52,16 +54,19 @@ const CHUNKS = [
 
 const MAPPING_UPDATES = [
   { u1: { turnId: 'T1', itemId: 'item-u1', clientId: 'cid-1' }, u1b: { turnId: 'T1', itemId: 'item-u1b', clientId: 'cid-1b', steer: true } },
-  { u2: { turnId: 'T2', itemId: 'item-u2', clientId: 'cid-2' } },
+  { u2: { turnId: 'T2', itemId: 'item-u2', clientId: 'cid-2' }, u2b: { turnId: 'T2', itemId: 'item-u2b', clientId: 'cid-2b', steer: true } },
 ];
 
 // Mirrors Protocol.mergeTurns (src/protocol.mjs).
 function mergeTurns(projection, entryMappings, mutateBug) {
   const merged = [];
-  const quiet = new WeakMap();
+  const quiet = new WeakMap(), mergedAnswer = new WeakMap();
   let lastMapped;
   for (const p of projection.turns) {
-    const items = p.items.map((item) => {
+    const pAnswer = projection.answerItems?.get(p);
+    let segAnswerIdx = -1;
+    const items = p.items.map((item, idx) => {
+      if (item === pAnswer) segAnswerIdx = idx;
       const m = entryMappings[item.id];
       const clientId = item.type === 'userMessage' && m?.clientId ? m.clientId : item.clientId;
       return (m?.itemId ?? item.id) === item.id && clientId === item.clientId
@@ -73,8 +78,23 @@ function mergeTurns(projection, entryMappings, mutateBug) {
     const id = mapped !== lastMapped ? mapped : projection.answers.has(p.id) ? p.id : last.id;
     lastMapped = mapped;
     const status = p.status === 'inProgress' ? 'interrupted' : p.status;
-    if (last?.id === id) Object.assign(last, { items: [...last.items, ...items], status, error: p.error, completedAt: p.completedAt });
-    else merged.push({ ...p, id, items, status });
+    if (last?.id === id) {
+      const prevIdx = mergedAnswer.get(last);
+      let nextItems;
+      if (prevIdx !== undefined && segAnswerIdx >= 0) {
+        nextItems = [...last.items];
+        nextItems[prevIdx] = { ...nextItems[prevIdx], text: `${nextItems[prevIdx].text}\n\n${items[segAnswerIdx].text}` };
+        for (let j = 0; j < items.length; j++) if (j !== segAnswerIdx) nextItems.push(items[j]);
+      } else {
+        if (segAnswerIdx >= 0) mergedAnswer.set(last, last.items.length + segAnswerIdx);
+        nextItems = [...last.items, ...items];
+      }
+      Object.assign(last, { items: nextItems, status, error: p.error, completedAt: p.completedAt });
+    } else {
+      const next = { ...p, id, items, status };
+      if (segAnswerIdx >= 0) mergedAnswer.set(next, segAnswerIdx);
+      merged.push(next);
+    }
     if (projection.quiet?.has(p)) quiet.set(merged.at(-1), projection.quiet.get(p));
   }
   const folded = foldQuietTurns(merged, quiet, null);

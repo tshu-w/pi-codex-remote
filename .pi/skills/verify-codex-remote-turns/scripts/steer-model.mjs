@@ -34,6 +34,7 @@ function initialState(steers = STEERS) {
       users: [], // active.users: { k, steer, itemId }
       observed: 0, // active.observedUsers
       answered: false,
+      answerItem: false, // active.answerItem set by message_user
       interruptRequested: false,
       interrupted: false,
       finished: false,
@@ -45,20 +46,30 @@ function initialState(steers = STEERS) {
     },
     t2: {
       exists: false,
-      users: [], // users transferred from T1 by nextTurn()
+      users: [], // users transferred from T1 by nextTurn(), or fallback startTurn user
       observed: 0,
+      steeredStart: false,
+      awaitingSteerUser: false,
+      sent: false,
+      finished: false,
     },
     activeTurn: null, // 'T1' | 'T2' | null
+    steerSplit: false, // this.steerSplits.has(threadId)
+    queueScheduled: false, // scheduleQueue() called when steerSplits cleared on settle
+    fallback: null, // null | 'pending' | 'abandoned' | 'refresh' | 'done' | 'rejected'
+    fallbackKey: null, // 'S1' | 'S2' | null
+    extQueuedBeforeSteer: false,
     splitNotice: false,
     extUserAdded: false,
     st: 'pre', // startTurn pc
     chain: [], // active.inputs: { k, pc }
     steers: Object.fromEntries(steers.map((k) => [k, 'idle'])),
     steerReturnedTurn: {}, // k -> turnId returned by turn/steer
+    stranded: [], // steers rejected on settledWithQueue ("stays queued in Pi for the next turn")
     intr: 'idle',
-    live: [], // item/completed for user items, and { done } for turn/completed
+    live: [], // item/completed for user items, { started }, and { done } for turn/completed
     meta: {}, // this.meta.entries: entryId -> { turn, cid, itemId, steer }
-    ghost: { abortSent: false, steerAfterAbort: false, writeAfterDone: false },
+    ghost: { abortSent: false, steerAfterAbort: false, writeAfterDone: false, t2BeforeT1Done: false, fallbackRejectedAsBusy: false, steerSentAfterAnswer: false },
   };
 }
 
@@ -117,6 +128,10 @@ function finishNotification(n, split = false) {
 function onUserMessage(n, entryId, opts) {
   const { t, t2 } = n;
   if (n.activeTurn === 'T2') {
+    if (t2.awaitingSteerUser) {
+      if (!t2.sent && opts.mutateBug !== 'awaitingSteerUserClaimsForeignUser') return;
+      t2.awaitingSteerUser = false;
+    }
     const idx = t2.observed;
     t2.observed = idx + 1;
     const user = (t2.users[idx] ??= { k: null, steer: false, itemId: null });
@@ -200,12 +215,16 @@ function dropInitial(n) {
 const canSteer = (n) =>
   n.t.exists && !n.t.interrupted && !n.t.interruptRequested && !n.t.finished && !n.t.split && n.activeTurn === 'T1';
 
-export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled = true, gateSplit = false } = {}) {
+const hasPendingSteer = (n) =>
+  n.t.users.slice(n.t.observed).some((u) => u.steer && u.committed);
+
+export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled = true, gateSplit = false, answerSplit = false } = {}) {
   const opts = { mutateBug };
   const tag = [
     steers.length < STEERS.length ? `${steers.length} steer` : null,
     !startHandled ? 'prompt-only' : null,
     gateSplit ? 'gate-split' : null,
+    answerSplit ? 'answer-split' : null,
   ].filter(Boolean).join(', ');
   return explore({
     name: `turn-steer${tag ? ` [${tag}]` : ''}${mutateBug ? ` (mutation: ${mutateBug})` : ''}`,
@@ -318,6 +337,24 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
         if (c.pc === 'wait' && chainDone(s, i) && t.accepted !== null) {
           if (!t.accepted || !canSteer(s)) {
             step(`steer(${CID[c.k]}): acceptance -> no active turn to steer`, (n) => { set(n, 'err'); n.steers[c.k] = 'err'; });
+          } else if (t.answerItem && (!hasPendingSteer(s) || mutateBug === 'closeAnsweredTurnWithCommittedSteer')) {
+            if (mutateBug === 'answeredSteerSkipsClose') {
+              step(`steer(${CID[c.k]}): BUG active.answerItem -> return T2 without closing T1`, (n) => {
+                if (!n.t.finished) n.ghost.t2BeforeT1Done = true;
+                n.steerReturnedTurn[c.k] = 'T2';
+                set(n, 'ok');
+                n.steers[c.k] = 'ok';
+              });
+            } else {
+              step(`steer(${CID[c.k]}): active.answerItem -> closeAnsweredTurnForStart(T1) -> reject`, (n) => {
+                recordUsers(n, opts);
+                if (n.pi.run) n.steerSplit = true;
+                finishNotification(n);
+                set(n, 'err');
+                n.steers[c.k] = 'err';
+                if (answerSplit && n.fallback === null) { n.fallback = 'pending'; n.fallbackKey = c.k; }
+              });
+            }
           } else {
             step(`steer(${CID[c.k]}): get_commands + rpc.refresh()`, (n) => {
               set(n, 'preRefresh');
@@ -329,12 +366,22 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
             step(`steer(${CID[c.k]}): post-refresh gate -> no active turn to steer`, (n) => {
               set(n, 'err'); n.steers[c.k] = 'err';
             });
+          } else if (t.answerItem && (!hasPendingSteer(s) || mutateBug === 'closeAnsweredTurnWithCommittedSteer') && mutateBug !== 'skipPostRefreshAnswerCheck') {
+            step(`steer(${CID[c.k]}): post-refresh active.answerItem -> closeAnsweredTurnForStart(T1) -> reject`, (n) => {
+              recordUsers(n, opts);
+              if (n.pi.run) n.steerSplit = true;
+              finishNotification(n);
+              set(n, 'err');
+              n.steers[c.k] = 'err';
+              if (answerSplit && n.fallback === null) { n.fallback = 'pending'; n.fallbackKey = c.k; }
+            });
           } else if (mutateBug !== 'skipIdlePendingCheck' && !s.pi.run && s.pi.queue.length > 0) {
             step(`steer(${CID[c.k]}): post-refresh gate (idle + pending) -> reject`, (n) => {
               set(n, 'err'); n.steers[c.k] = 'err';
             });
           } else {
             const pushUser = (n) => {
+              if (n.t.answerItem && !hasPendingSteer(n)) n.ghost.steerSentAfterAnswer = true;
               if (mutateBug !== 'pushUserAfterResponse') n.t.users.push({ k: c.k, steer: mutateBug !== 'dropSteerFlag', itemId: null });
             };
             if (s.pi.run) {
@@ -385,7 +432,12 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
           const ownerIsT1 = ownerTurnOf(n, c.k) === 'T1';
           const intr = ownerIsT1 && (n.t.interrupted || n.t.interruptRequested);
           const settledWithQueue = !n.pi.run && n.pi.queue.length > 0 && !intr;
-          if (settledWithQueue && mutateBug !== 'skipSettledQueueCheck') { dropSteer(n, c.k); set(n, 'err'); n.steers[c.k] = 'err'; return; }
+          if (settledWithQueue && mutateBug !== 'skipSettledQueueCheck') {
+            dropSteer(n, c.k);
+            n.stranded.push(c.k);
+            set(n, 'err'); n.steers[c.k] = 'err';
+            return;
+          }
           finishSteerOk(n);
         });
       });
@@ -417,12 +469,69 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
       }
       if (t.stopping === 'abort') step('turn/interrupt: abort response', (n) => { n.t.stopping = 'done'; n.intr = 'done'; });
 
+      // ---- Scenario X fallback turn/start (or client abandonment) after closeAnsweredTurnForStart(T1) rejected turn/steer
+      if (answerSplit && s.fallback === 'pending' && s.st === 'done' && !s.activeTurn) {
+        const fk = s.fallbackKey;
+        if (s.steerSplit) {
+          step('client: abandons fallback turn/start while steerSplit active', (n) => {
+            n.fallback = 'abandoned';
+          });
+        }
+        if (mutateBug === 'steerSplitRejectsStartAsBusy' && s.steerSplit) {
+          step(`turn/start(${CID[fk]}) fallback: BUG rejected as Thread is already running during steerSplits`, (n) => {
+            n.fallback = 'rejected';
+            n.ghost.fallbackRejectedAsBusy = true;
+          });
+        } else {
+          step(`turn/start(${CID[fk]}) fallback: consume steerSplit=${s.steerSplit} -> startOperationTurn(T2)`, (n) => {
+            const hadSplit = n.steerSplit;
+            n.steerSplit = false;
+            n.activeTurn = 'T2';
+            n.t2.exists = true;
+            n.t2.users = [{ k: fk, steer: false, itemId: null }];
+            n.t2.steeredStart = hadSplit;
+            n.t2.awaitingSteerUser = hadSplit && n.pi.run;
+            n.t2.sent = false;
+            if (!n.t.finished) n.ghost.t2BeforeT1Done = true;
+            n.live.push({ started: 'T2' });
+            n.fallback = 'refresh';
+          });
+        }
+      }
+      if (answerSplit && s.fallback === 'refresh') {
+        const fk = s.fallbackKey;
+        const useSteer = s.t2.steeredStart && s.pi.run;
+        step(`startTurn(T2): rpc.refresh() -> send ${useSteer ? 'steer' : 'prompt'}`, (n) => {
+          n.t2.sent = true;
+          if (n.t2.steeredStart && n.pi.run) {
+            n.pi.queue.push(fk);
+          } else {
+            n.t2.awaitingSteerUser = false;
+            Object.assign(n.pi, { run: true, phase: 'start', promptSrc: fk });
+          }
+          n.fallback = 'done';
+        });
+      }
+      // External user arrives before T2 sends its steer RPC (!t2.sent).
+      if (answerSplit && s.activeTurn === 'T2' && s.t2.awaitingSteerUser && !s.t2.sent && !s.extQueuedBeforeSteer && pi.run) {
+        step('Pi: external user arrives before T2 sends steer (!t2.sent)', (n) => {
+          n.extQueuedBeforeSteer = true;
+          piMessage(n, 'user', 'EXT', opts);
+        });
+      }
+
       // ---- Pi run: takes steering input after tool results and after an answer.
       if (pi.run) {
         if (pi.phase === 'start') step(`Pi: message_end user (${pi.promptSrc === 'P' ? 'prompt' : `prompt-steer ${CID[pi.promptSrc]}`})`, (n) => { piMessage(n, 'user', n.pi.promptSrc, opts); n.pi.promptSrc = null; n.pi.phase = 'think'; });
         if (pi.phase === 'think') {
           if (pi.tools < MAX_TOOL_USE) step('Pi: message_end assistant (toolUse)', (n) => { onAssistant(n, 'toolUse'); n.pi.tools++; n.pi.phase = 'tool'; });
           step('Pi: message_end assistant (stop)', (n) => { onAssistant(n, 'stop'); n.pi.phase = 'answered'; });
+        }
+        if (answerSplit && pi.phase === 'tool' && !t.answerItem && s.activeTurn === 'T1') {
+          step('Pi: message_end toolResult (message_user -> active.answerItem)', (n) => {
+            n.t.answerItem = true;
+            n.pi.ends++;
+          });
         }
         if ((pi.phase === 'tool' || pi.phase === 'answered') && pi.queue.length) {
           step(`Pi: message_end user (steer ${CID[pi.queue[0]]})`, (n) => {
@@ -434,6 +543,15 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
         if (pi.phase === 'tool' && !pi.queue.length) step('Pi: tool result -> next model request', (n) => { n.pi.phase = 'think'; });
         if (pi.phase === 'answered' && !pi.queue.length) step('Pi: agent_settled', (n) => {
           Object.assign(n.pi, { run: false, phase: null });
+          if (!n.activeTurn && n.steerSplit) {
+            n.steerSplit = false;
+            if (mutateBug !== 'steerSplitSettleSkipsQueue') n.queueScheduled = true;
+            return;
+          }
+          if (answerSplit && n.activeTurn === 'T2') {
+            if (!n.t2.awaitingSteerUser) { n.t2.finished = true; n.live.push({ done: 'T2' }); n.activeTurn = null; }
+            return;
+          }
           startFinish(n);
         });
         if (pi.phase === 'aborting') step('Pi: message_end assistant (aborted)', (n) => { onAssistant(n, 'aborted'); n.pi.phase = 'settling'; });
@@ -484,12 +602,20 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
       {
         name: 'Inv_UserClientId',
         check(s) {
+          const done = s.live.findIndex((i) => i.done === 'T1');
+          const strandedAfterT1 = (entryId) => {
+            const src = entryOf(s, entryId)?.src;
+            if (!s.stranded.includes(src) || done < 0) return false;
+            const idx = s.live.findIndex((i) => i.entry === entryId);
+            return idx > done;
+          };
           for (const i of s.live) {
-            if (!i.entry) continue;
+            if (!i.entry || strandedAfterT1(i.entry)) continue;
             const want = CID[entryOf(s, i.entry).src];
             if (i.cid !== want) return `entry ${i.entry} from ${want} shown with clientId ${i.cid}`;
           }
           for (const [id, m] of Object.entries(s.meta)) {
+            if (strandedAfterT1(id)) continue;
             const want = CID[entryOf(s, id).src];
             if (m.cid !== want) return `entry ${id} from ${want} mapped with clientId ${m.cid}`;
           }
@@ -500,14 +626,20 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
         name: 'Inv_SteerStaysInTurn',
         check(s) {
           if (s.t.split && !s.splitNotice) return 'a turn with only Codex input was split by nextTurn()';
+          const done = s.live.findIndex((i) => i.done === 'T1');
           for (const i of s.live) {
             if (!i.entry || !STEERS.includes(entryOf(s, i.entry).src)) continue;
             const src = entryOf(s, i.entry).src;
+            if (s.fallback !== null && src === s.fallbackKey) continue;
+            if (s.stranded.includes(src) && done >= 0 && s.live.indexOf(i) > done) continue;
             const want = s.steerReturnedTurn[src] ?? ownerTurnOf(s, src);
             if (i.turn !== want) return `steer ${CID[src]} shown in ${i.turn}, not the turn ${want} that turn/steer returned`;
           }
           for (const [id, m] of Object.entries(s.meta)) {
-            if (STEERS.includes(entryOf(s, id).src) && !m.steer) return `steer entry ${id} mapped without steer: true, so history splits the turn`;
+            const src = entryOf(s, id).src;
+            if (s.fallback !== null && src === s.fallbackKey) continue;
+            if (s.stranded.includes(src) && done >= 0 && m.turn !== 'T1') continue;
+            if (STEERS.includes(src) && !m.steer) return `steer entry ${id} mapped without steer: true, so history splits the turn`;
           }
           return null;
         },
@@ -515,12 +647,23 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
       {
         name: 'Inv_InputHasOneOwner',
         check(s) {
+          if (s.ghost.t2BeforeT1Done) return 'T2 started or claimed input before answered T1 completed';
+          if (s.ghost.steerSentAfterAnswer) return 'turn/steer sent RPC into T1 after active.answerItem was set during async prep';
+          const done = s.live.findIndex((i) => i.done === 'T1');
           for (const e of s.pi.entries) {
             if (e.role !== 'user') continue;
-            const wantTurn = e.src === 'EXT' ? 'T2' : STEERS.includes(e.src) ? (s.steerReturnedTurn[e.src] ?? ownerTurnOf(s, e.src)) : 'T1';
-            const wantCid = CID[e.src];
             const items = s.live.filter((i) => i.entry === e.id);
             const m = s.meta[e.id];
+            if (e.src === 'EXT' && s.extQueuedBeforeSteer) {
+              // Ignored during awaitingSteerUser: must not emit live into T2 or create a T2 mapping.
+              if (items.length > 0 || m) return `foreign queued user ${e.id} was claimed during awaitingSteerUser`;
+              continue;
+            }
+            if (s.stranded.includes(e.src) && done >= 0 && items.every((i) => s.live.indexOf(i) > done) && (!m || m.turn !== 'T1')) continue;
+            const wantTurn = e.src === 'EXT' ? 'T2'
+              : (s.fallback !== null && e.src === s.fallbackKey) ? 'T2'
+                : STEERS.includes(e.src) ? (s.steerReturnedTurn[e.src] ?? ownerTurnOf(s, e.src)) : 'T1';
+            const wantCid = CID[e.src];
             if (items.length > 1) return `entry ${e.id} shown ${items.length} times`;
             if (items.length === 1 && (items[0].turn !== wantTurn || items[0].cid !== wantCid)) {
               return `entry ${e.id} owned by ${wantTurn}/${wantCid} shown as ${items[0].turn}/${items[0].cid}`;
@@ -544,7 +687,9 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
           if (s.live.slice(done + 1).some((i) => i.turn === 'T1')) return 'item/completed for T1 after turn/completed';
           const shown = new Set(s.live.slice(0, done).map((i) => i.entry));
           for (const e of s.pi.entries) {
-            if (e.role !== 'user') continue;
+            if (e.role !== 'user' || e.src === 'EXT') continue;
+            if (s.fallback !== null && e.src === s.fallbackKey) continue;
+            if (s.stranded.includes(e.src) && !shown.has(e.id)) continue;
             if (s.t.endEntries && !s.t.endEntries.includes(e.id)) continue;
             if (!shown.has(e.id)) return `own user entry ${e.id} not shown before turn/completed`;
             if (!s.meta[e.id] || s.meta[e.id].turn !== 'T1') return `own user entry ${e.id} not mapped to T1 at turn/completed`;
@@ -559,10 +704,18 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
       {
         name: 'Inv_SteerResultHonest',
         check(s) {
+          if (s.ghost.fallbackRejectedAsBusy) return 'fallback turn/start during steerSplits was rejected as Thread is already running';
+          if (s.fallback === 'abandoned' && !s.pi.run && !s.steerSplit && !s.activeTurn && !s.queueScheduled) {
+            return 'steerSplits cleared on agent_settled without calling scheduleQueue()';
+          }
           if (!s.t.finished || s.pi.run || s.chain.some((c) => !['ok', 'err'].includes(c.pc))) return null;
+          const done = s.live.findIndex((i) => i.done === 'T1');
           for (const k of steers) {
-            const taken = s.pi.entries.some((e) => e.src === k);
-            if (s.steers[k] === 'err' && taken) return `turn/steer(${CID[k]}) failed, but Pi took the input`;
+            if (s.fallback !== null && k === s.fallbackKey) continue;
+            const takenEntries = s.pi.entries.filter((e) => e.src === k);
+            const taken = takenEntries.length > 0;
+            const takenOnlyAfterT1 = s.stranded.includes(k) && done >= 0 && takenEntries.every((e) => s.live.findIndex((i) => i.entry === e.id) > done);
+            if (s.steers[k] === 'err' && taken && !takenOnlyAfterT1) return `turn/steer(${CID[k]}) failed, but Pi took the input`;
             const handled = s.chain.find((c) => c.k === k)?.disp === 'handled';
             if (s.steers[k] === 'ok' && !taken && !handled && !s.t.interrupted && !s.t.interruptRequested) return `turn/steer(${CID[k]}) succeeded, but Pi never took the input`;
           }

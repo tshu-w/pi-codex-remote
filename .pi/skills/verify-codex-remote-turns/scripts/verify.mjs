@@ -6,7 +6,7 @@ import { runJoinModel } from './join-model.mjs';
 import { runQuietModel } from './quiet-model.mjs';
 import { runProjectionModel } from './projection-model.mjs';
 
-const SYNC_COMMIT = 'd6c50b3+working-tree';
+const SYNC_COMMIT = '96dfb9c+working-tree';
 const runMutations = process.argv.includes('--mutations');
 
 // Open findings in the current code. A run lists the invariants each finding breaks there:
@@ -23,6 +23,8 @@ const runs = [
   { run: () => runSteerModel({ steers: ['S1'], startHandled: true }) },
   { run: () => runSteerModel({ steers: ['S1', 'S2'], startHandled: false }) },
   { run: () => runSteerModel({ steers: ['S1'], startHandled: false, gateSplit: true }) },
+  { run: () => runSteerModel({ steers: ['S1'], startHandled: false, answerSplit: true }) },
+  { run: () => runSteerModel({ steers: ['S1', 'S2'], startHandled: false, answerSplit: true }) },
 
   // ---- notice-turns
   { run: () => runNoticeModel({ actions: ['N1', 'N2', 'RUN'] }) },
@@ -42,6 +44,7 @@ const runs = [
   // ---- message-user-answers (Inv_AnswerOnceInRecordOrder)
   { run: () => runAnswersModel({ scenario: 'ab-no-steer' }) },
   { run: () => runAnswersModel({ scenario: 'ab-steer-stop' }) },
+  { run: () => runAnswersModel({ scenario: 'ab-user-split' }) },
   { run: () => runAnswersModel({ scenario: 'parallel-ooo' }) },
   { run: () => runAnswersModel({ scenario: 'join-between-ab' }) },
   { run: () => runAnswersModel({ scenario: 'invalid-results' }) },
@@ -90,6 +93,12 @@ const mutations = [
   { run: steer({ gateSplit: true }), mutateBug: 'oldTurnClaimsNewEntries', expect: 'Inv_InputHasOneOwner' },
   { run: steer({ gateSplit: true }), mutateBug: 'steerReturnsStaleTurnId', expect: 'Inv_InputHasOneOwner' },
   { run: steer({ gateSplit: true }), mutateBug: 'noticeSplitsCommittedSteer', expect: 'Inv_InputHasOneOwner' },
+  { run: steer({ answerSplit: true }), mutateBug: 'answeredSteerSkipsClose', expect: 'Inv_InputHasOneOwner' },
+  { run: steer({ answerSplit: true }), mutateBug: 'steerSplitRejectsStartAsBusy', expect: 'Inv_SteerResultHonest' },
+  { run: steer({ answerSplit: true }), mutateBug: 'skipPostRefreshAnswerCheck', expect: 'Inv_InputHasOneOwner' },
+  { run: steer({ answerSplit: true }), mutateBug: 'awaitingSteerUserClaimsForeignUser', expect: 'Inv_InputHasOneOwner' },
+  { run: steer({ answerSplit: true }), mutateBug: 'steerSplitSettleSkipsQueue', expect: 'Inv_SteerResultHonest' },
+  { run: steer({ steers: ['S1', 'S2'], answerSplit: true }), mutateBug: 'closeAnsweredTurnWithCommittedSteer', expect: 'Inv_InputHasOneOwner' },
 
   // ---- notice-turns
   { run: notice(['N1', 'AG', 'N2']), mutateBug: 'finishSkipsInputs', expect: 'Inv_NoItemAfterTurnCompleted' },
@@ -111,10 +120,12 @@ const mutations = [
   { run: queue(['addB', 'reorder']), mutateBug: 'scheduleIgnoresPausing', expect: 'Inv_NoAutoDispatchAfterHalt' },
 
   // ---- message-user-answers
-  { run: answers('ab-no-steer'), mutateBug: 'cumulativePrefix', expect: 'Inv_AnswerOnceInRecordOrder' },
+  { run: answers('ab-no-steer'), mutateBug: 'separateFinalAnswerIds', expect: 'Inv_AnswerOnceInRecordOrder' },
+  { run: answers('ab-no-steer'), mutateBug: 'duplicateCumulativeIds', expect: 'Inv_AnswerOnceInRecordOrder' },
+  { run: answers('ab-user-split'), mutateBug: 'mergeIgnoresAnswerBoundary', expect: 'Inv_AnswerOnceInRecordOrder' },
   { run: answers('parallel-ooo'), mutateBug: 'orderByExecEnd', expect: 'Inv_AnswerOnceInRecordOrder' },
   { run: answers('invalid-results'), mutateBug: 'allowWhitespaceAnswer', expect: 'Inv_AnswerOnceInRecordOrder' },
-  { run: answers('ab-no-steer'), mutateBug: 'summaryOnlyLastAnswer', expect: 'Inv_AnswerOnceInRecordOrder' },
+  { run: answers('mixed-final'), mutateBug: 'summaryOnlyLastAnswer', expect: 'Inv_AnswerOnceInRecordOrder' },
 
   // ---- join-external
   { run: join('same-chunk'), mutateBug: 'joinDropsPostWatermark', expect: 'Inv_JoinNoGapOrReplay' },
