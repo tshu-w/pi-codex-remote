@@ -950,7 +950,7 @@ test('message_user answers follow the order Pi records results, a joined turn ke
 });
 
 async function runMidTurnMessageUser(t, entries, secondPrompt) {
-  const { rpc, client } = await setup(t, { meta: { archives: {}, entries, parents: {} }, running: rpc => {
+  const { rpc, client, id } = await setup(t, { meta: { archives: {}, entries, parents: {} }, running: rpc => {
     rpc.user('u1', 'Report');
     rpc.message('a1', messageUserCall('m1'));
     rpc.message('r1', messageUserResult('m1', 'First.'));
@@ -959,11 +959,16 @@ async function runMidTurnMessageUser(t, entries, secondPrompt) {
     rpc.message('a3', messageUserCall('m2'));
     rpc.message('r2', messageUserResult('m2', 'Second.'));
   } });
+  const runningTurns = await client.turns(id, { sortDirection: 'asc' });
   rpc.message('a4', messageUserCall('m3'));
   rpc.message('r3', messageUserResult('m3', 'Third.'));
   rpc.emit({ type: 'agent_settled' });
   const { turn } = (await client.notification('turn/completed')).params;
+  const finalTurns = await client.turns(id, { sortDirection: 'asc' });
   return {
+    turnId: turn.id,
+    running: runningTurns.map(value => [value.id, value.items.filter(item => item.phase === 'final_answer').map(item => item.id)]),
+    final: finalTurns.map(value => [value.id, value.items.filter(item => item.phase === 'final_answer').map(item => item.id)]),
     live: client.completedItems().filter(item => item.type === 'agentMessage').map(item => [item.id, item.text]),
     summary: turn.items.map(item => [item.id, item.text]),
   };
@@ -972,6 +977,9 @@ async function runMidTurnMessageUser(t, entries, secondPrompt) {
 test('joining a host mid-turn after a Codex steer keeps what the turn said before the steer', async t => {
   const entries = { u1: { turnId: 't1', clientId: 'c-start', itemId: 'u1' }, u2: { turnId: 't1', clientId: 'c-late', itemId: 'u2', steer: true } };
   assert.deepEqual(await runMidTurnMessageUser(t, entries, 'And?'), {
+    turnId: 't1',
+    running: [['t1', ['m1', 'm2']]],
+    final: [['t1', ['m1', 'm2', 'm3']]],
     live: [['m3', 'Third.']],
     summary: [['m1', 'First.'], ['m2', 'Second.'], ['m3', 'Third.']],
   });
@@ -979,8 +987,11 @@ test('joining a host mid-turn after a Codex steer keeps what the turn said befor
 
 test('joining a host mid-turn takes no answer from an earlier turn that shares its stored turn', async t => {
   // Not steered, or steered into another turn.
-  for (const u2 of [{ turnId: 't1', itemId: 'u2' }, { turnId: 't2', itemId: 'u2', steer: true }]) {
+  for (const [u2, expectedTurnId] of [[{ turnId: 't1', itemId: 'u2' }, 'u2'], [{ turnId: 't2', itemId: 'u2', steer: true }, 't2']]) {
     assert.deepEqual(await runMidTurnMessageUser(t, { u1: { turnId: 't1', itemId: 'u1' }, u2 }, 'Next'), {
+      turnId: expectedTurnId,
+      running: [['t1', ['m1']], [expectedTurnId, ['m2']]],
+      final: [['t1', ['m1']], [expectedTurnId, ['m2', 'm3']]],
       live: [['m3', 'Third.']],
       summary: [['m2', 'Second.'], ['m3', 'Third.']],
     });
@@ -2373,5 +2384,81 @@ test('a turn split in the same chunk after an unrelated toolsAdded before initia
   assert.deepEqual(
     turns[0].items.filter(i => ['note 1', 'note 2'].includes(i.text)).map(i => [i.text, i.phase]),
     [['note 1', 'commentary'], ['note 2', 'commentary']],
+  );
+});
+
+test('joining a non-steer turn sharing a persisted turnId binds to its split turnId without duplicating items while running', async t => {
+  const entries = {
+    u1: { turnId: 't1', itemId: 'u1' },
+    u2: { turnId: 't1', itemId: 'u2' },
+    u3: { turnId: 't1', itemId: 'u3', steer: true },
+  };
+  const { protocol, rpc, client, id } = await setup(t, {
+    meta: { archives: {}, entries, parents: {} },
+    running: rpc => {
+      rpc.user('u1', 'First');
+      rpc.message('a1', messageUserCall('m1'));
+      rpc.message('r1', messageUserResult('m1', 'One.'));
+      rpc.answer('a2', 'Done 1');
+      rpc.user('u2', 'Second');
+      rpc.message('a3', messageUserCall('m2'));
+      rpc.message('r2', messageUserResult('m2', 'Two.'));
+      rpc.answer('a4', 'Done 2');
+      rpc.user('u3', 'Steer on second');
+    },
+  });
+  assert.equal(protocol.active.get(id)?.turn.id, 'u2');
+  const running = await client.turns(id, { sortDirection: 'asc' });
+  assert.deepEqual(
+    running.map(turn => [turn.id, turn.items.filter(item => item.phase === 'final_answer').map(item => item.id)]),
+    [['t1', ['m1']], ['u2', ['m2']]],
+  );
+  rpc.message('a5', messageUserCall('m3'));
+  rpc.message('r3', messageUserResult('m3', 'Three.'));
+  rpc.emit({ type: 'agent_settled' });
+  const { turn } = (await client.notification('turn/completed')).params;
+  assert.equal(turn.id, 'u2');
+  assert.deepEqual(turn.items.map(item => [item.id, item.text]), [['m2', 'Two.'], ['m3', 'Three.']]);
+  const liveM3 = client.records.find(r => r.method === 'item/completed' && r.params.item.id === 'm3');
+  assert.equal(liveM3?.params.turnId, 'u2');
+  const history = await client.turns(id, { sortDirection: 'asc' });
+  assert.deepEqual(
+    history.map(t => [t.id, t.items.filter(item => item.phase === 'final_answer').map(item => item.id)]),
+    [['t1', ['m1']], ['u2', ['m2', 'm3']]],
+  );
+});
+
+test('joining an empty-projection steered notice after a split turn keeps earlier answers of that turn', async t => {
+  const entries = {
+    u1: { turnId: 't1', itemId: 'u1' },
+    u2: { turnId: 't1', itemId: 'u2' },
+    n3: { turnId: 't1', itemId: 'n3', steer: true },
+  };
+  const { protocol, rpc, client, id } = await setup(t, {
+    meta: { archives: {}, entries, parents: {} },
+    running: rpc => {
+      rpc.user('u1', 'First');
+      rpc.message('a1', messageUserCall('m1'));
+      rpc.message('r1', messageUserResult('m1', 'One.'));
+      rpc.answer('a2', 'Done 1');
+      rpc.user('u2', 'Second');
+      rpc.message('a3', messageUserCall('m2'));
+      rpc.message('r2', messageUserResult('m2', 'Two.'));
+      rpc.answer('a4', 'Done 2');
+      // Invisible agent-message notice yields empty native projection while merging into u2 via steer.
+      rpc.notice('n3', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'steer', sender: { id: '0w', name: 'w' } } });
+    },
+  });
+  assert.equal(protocol.active.get(id)?.turn.id, 'u2');
+  rpc.message('a5', messageUserCall('m3'));
+  rpc.message('r3', messageUserResult('m3', 'Three.'));
+  rpc.emit({ type: 'agent_settled' });
+  const { turn } = (await client.notification('turn/completed')).params;
+  assert.equal(turn.id, 'u2');
+  assert.deepEqual(turn.items.map(item => [item.id, item.text]), [['m2', 'Two.'], ['m3', 'Three.']]);
+  const history = await client.turns(id, { sortDirection: 'asc' });
+  assert.deepEqual(
+    history.map(t => [t.id, t.items.filter(item => item.phase === 'final_answer').map(item => item.id)]),
+    [['t1', ['m1']], ['u2', ['m2', 'm3']]],
   );
 });

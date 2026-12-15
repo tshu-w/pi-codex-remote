@@ -402,12 +402,23 @@ export const turnsMethods = {
         const native = start && projected.at(-1)?.id === start.id ? projected.at(-1) : undefined;
         const first = start ? entries.findIndex(e => e.id === start.id) : entries.length;
         const own = entries.slice(first);
-        const parts = native ? [native] : [], turnOf = t => this.meta.entries[t.id]?.turnId ?? t.id;
-        if (native) for (let i = projected.length - 2; i >= 0 && this.meta.entries[parts[0].id]?.steer && turnOf(projected[i]) === turnOf(parts[0]); i--) parts.unshift(projected[i]);
+        const turnOf = id => this.meta.entries[id]?.turnId ?? id;
+        let lastMapped, mergedId;
+        const mergedIds = projected.map(p => {
+          const mapped = turnOf(p.id);
+          mergedId = mapped !== lastMapped ? mapped : history.answers.has(p.id) ? p.id : mergedId;
+          lastMapped = mapped;
+          return mergedId;
+        });
+        const turnId = !start ? undefined : native ? mergedId : (() => {
+          const mapped = turnOf(start.id);
+          return mapped !== lastMapped ? mapped : history.answers.has(start.id) ? start.id : mergedId;
+        })();
+        const parts = [];
+        if (turnId !== undefined) for (let i = projected.length - 1; i >= 0 && mergedIds[i] === turnId; i--) parts.unshift(projected[i]);
         const partItems = parts.flatMap(t => t.items);
         const startCapable = history.loadout.capable;
         const hasVisibleOrigin = own.some(e => e.message?.role === 'user') || partItems.some(i => i.type === 'userMessage') || answered(partItems);
-        const turnId = start ? this.meta.entries[start.id]?.turnId ?? start.id : undefined;
         const users = [], messages = [], notices = [], completed = new Set(), completedTools = new Set(), toolCalls = new Map();
         const priorEntries = new Set(entries.slice(0, first).map(e => e.id));
         for (const e of own) {
@@ -426,7 +437,7 @@ export const turnsMethods = {
         const turnAnswered = Boolean(answer) && !['toolUse', 'pending'].includes(answer.message.stopReason);
         const turnQuiet = Boolean(native && !userAfterAnswer && history.quiet.get(native));
         let maxMsgIndex = messages.length - 1;
-        if (parts.length > 1) {
+        if (parts.length && (!native || parts.length > 1)) {
           const turnFirst = history.branch.findIndex(e => e.id === parts[0].id);
           if (turnFirst >= 0) maxMsgIndex = Math.max(maxMsgIndex, history.branch.slice(turnFirst).filter(e => e.type === 'message' && e.message.role === 'assistant').length - 1);
         }
