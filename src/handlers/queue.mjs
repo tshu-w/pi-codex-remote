@@ -108,7 +108,7 @@ export const queueMethods = {
         if (this.queueClosing) return;
         if (pause) return await this.queuePause(threadId);
         const q = this.meta.queues?.[threadId];
-        if (!q?.items.length || q.paused || this.queuePausing?.has(threadId) || this.active.has(threadId) || !this.meta.owned?.[threadId] || this.meta.trashed?.[threadId] || this.meta.archives?.[threadId]) return;
+        if (!q?.items.length || q.paused || this.queuePausing?.has(threadId) || this.active.has(threadId) || this.steerSplits.has(threadId) || !this.meta.owned?.[threadId] || this.meta.trashed?.[threadId] || this.meta.archives?.[threadId]) return;
         await this.dispatchQueue(threadId);
       } catch (e) { this.notifyError(threadId, this.meta.queues?.[threadId]?.intent?.turnId ?? '', e.message); }
       finally { if (pause) this.queuePausing.delete(threadId); release?.(); void this.releaseIdle(); }

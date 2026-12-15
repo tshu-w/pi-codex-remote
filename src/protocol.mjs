@@ -33,7 +33,7 @@ export class Protocol {
       history: { ...history, projectTurns: (e, o) => history.projectTurns(e, previewed(o)), projectHistory: (e, o) => history.projectHistory(e, previewed(o)) },
       loaded: new Map(), opening: new Map(), catalog: new Map(), diskIds: new Set(), probes: new Map(),
       inputEligibility: new Map(), subscribers: new Map(), notificationFilters: new Map(), notificationBarriers: new Map(),
-      turnHolds: new Map(), waiting: new Map(), mutating: new Set(), mutationQueues: new Map(), active: new Map(), execProcesses: new Map(),
+      turnHolds: new Map(), waiting: new Map(), mutating: new Set(), mutationQueues: new Map(), active: new Map(), steerSplits: new Map(), execProcesses: new Map(),
       searches: new Map(), meta: { archives: {}, entries: {}, parents: {} }, runningAgents: new Map(), entryReads: new WeakMap(), joining: new WeakMap(),
       projections: new Map(), metaRevision: 0, saving: Promise.resolve(), lastUsed: new Map(), inUse: new Map(),
       probeUsed: new Map(), releases: new Map(),
@@ -232,7 +232,7 @@ export class Protocol {
 
   async entries(threadId) {
     const rpc = this.loaded.get(threadId);
-    if (rpc && (this.meta.owned?.[threadId] || this.active.has(threadId))) return this.rpcEntries(rpc);
+    if (rpc && (this.meta.owned?.[threadId] || this.active.has(threadId) || this.steerSplits.has(threadId))) return this.rpcEntries(rpc);
     const read = () => { const r = this.catalog.get(threadId); if (!r) throw invalid(`Thread not found: ${threadId}`); return this.history.loadSession(r.path); };
     const history = await read().catch(async e => { if (e.code !== 'ENOENT') throw e; await this.discover(); return read(); });
     this.checkHistory(history.header, threadId, 'displaying');
@@ -243,19 +243,42 @@ export class Protocol {
   mergeTurns(projection, active) {
     const deferred = Boolean(active?.deferred);
     let merged = [], lastMapped;
-    const quiet = new WeakMap();
+    const quiet = new WeakMap(), mergedAnswer = new WeakMap();
     for (const p of projection.turns) {
       // A turn still waiting to show, as live.
       if (deferred && active.priorEntries && !active.priorEntries.has(p.id)) continue;
-      const items = p.items.map(item => {
-        const m = this.meta.entries[item.id], clientId = item.type === 'userMessage' && m?.clientId ? m.clientId : item.clientId;
-        return (m?.itemId ?? item.id) === item.id && clientId === item.clientId ? item : { ...item, id: m?.itemId ?? item.id, ...(item.type === 'userMessage' ? { clientId } : {}) };
-      });
       const last = merged.at(-1), mapped = this.meta.entries[p.id]?.turnId ?? p.id;
       const id = mapped !== lastMapped ? mapped : projection.answers.has(p.id) ? p.id : last.id;
       lastMapped = mapped;
-      const status = p.status === 'inProgress' && id !== active?.turn.id ? 'interrupted' : p.status;
-      last?.id === id ? Object.assign(last, { items: [...last.items, ...items], status, error: p.error, completedAt: p.completedAt }) : merged.push({ ...p, id, items, status });
+      const doneSplit = Boolean(this.meta.completedTurns?.[id] && id !== active?.turn.id);
+      const status = p.status === 'inProgress' && id !== active?.turn.id ? (doneSplit ? 'completed' : 'interrupted') : p.status;
+      const pAnswer = projection.answerItems?.get(p);
+      let segAnswerIdx = -1;
+      const items = p.items.map((item, idx) => {
+        if (item === pAnswer) segAnswerIdx = idx;
+        const m = this.meta.entries[item.id], clientId = item.type === 'userMessage' && m?.clientId ? m.clientId : item.clientId;
+        const fail = doneSplit && item.status === 'inProgress';
+        return (m?.itemId ?? item.id) === item.id && clientId === item.clientId && !fail
+          ? item
+          : { ...item, id: m?.itemId ?? item.id, ...(item.type === 'userMessage' ? { clientId } : {}), ...(fail ? { status: 'failed', ...(item.type === 'dynamicToolCall' ? { success: false } : {}) } : {}) };
+      });
+      if (last?.id === id) {
+        const prevIdx = mergedAnswer.get(last);
+        let nextItems;
+        if (prevIdx !== undefined && segAnswerIdx >= 0) {
+          nextItems = [...last.items];
+          nextItems[prevIdx] = { ...nextItems[prevIdx], text: `${nextItems[prevIdx].text}\n\n${items[segAnswerIdx].text}` };
+          for (let j = 0; j < items.length; j++) if (j !== segAnswerIdx) nextItems.push(items[j]);
+        } else {
+          if (segAnswerIdx >= 0) mergedAnswer.set(last, last.items.length + segAnswerIdx);
+          nextItems = [...last.items, ...items];
+        }
+        Object.assign(last, { items: nextItems, status, error: p.error, completedAt: p.completedAt });
+      } else {
+        const next = { ...p, id, items, status };
+        if (segAnswerIdx >= 0) mergedAnswer.set(next, segAnswerIdx);
+        merged.push(next);
+      }
       if (projection.quiet?.has(p)) quiet.set(merged.at(-1), projection.quiet.get(p));
     }
     return foldQuietTurns(merged, quiet, active?.turn.id);
@@ -404,7 +427,7 @@ export class Protocol {
 
   releasable(id, rpc) {
     const q = this.meta.queues?.[id], saved = !this.sessions.hosted && [...this.sessions.persistedPaths.values()].includes(rpc);
-    return this.loaded.get(id) === rpc && !rpc.failure && !rpc.closing && !this.active.has(id) && !this.inUse.has(id) && !this.opening.has(id)
+    return this.loaded.get(id) === rpc && !rpc.failure && !rpc.closing && !this.active.has(id) && !this.steerSplits.has(id) && !this.inUse.has(id) && !this.opening.has(id)
       && !rpc.state.isStreaming && !rpc.state.isCompacting && !rpc.state.pendingMessageCount && !(q?.items.length && !q.paused)
       && (saved || (!this.subscribers.has(id) && Date.now() - (this.lastUsed.get(id) ?? 0) >= this.releaseDelayMs));
   }

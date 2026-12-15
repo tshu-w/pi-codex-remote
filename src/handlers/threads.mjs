@@ -421,6 +421,7 @@ export const threadsMethods = {
     try { await stat(r.path); } catch (e) { if (e.code === 'ENOENT') throw invalid('Session history is not on disk. Send a message first, or refresh the list if it was removed.'); throw e; }
     if ((await this.history.readHistory(r.path)).header.id !== threadId) throw invalid('Session history identity changed. Refresh the list before archiving.');
     const rpc = this.loaded.get(threadId), active = this.active.get(threadId);
+    this.steerSplits.delete(threadId);
     if (this.sessions.hosted) {
       const prev = this.meta.archives[threadId];
       this.meta.archives[threadId] = true; (this.meta.trashPending ??= {})[threadId] = { path: r.path };

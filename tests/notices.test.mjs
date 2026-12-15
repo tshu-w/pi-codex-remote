@@ -350,20 +350,22 @@ test("live, what message_user said is the turn's answer and the text after it co
   assert.deepEqual(quietHistory.items.filter(item => item.type === 'agentMessage').map(item => item.phase), said);
 });
 
-test("a session that has message_user answers only with what it said, each call as its own answer, and one that does not with its last text", () => {
+test("a session that has message_user merges same-turn calls, splits on user input after an answer, and plain sessions use last text", () => {
   const system = (id, added, removed = []) => ({ type: 'message', id, timestamp, message: { role: 'system', content: '', toolsAdded: added.map(name => ({ name })), toolsRemoved: removed.map(name => ({ name })), timestamp: 0 } });
   const answers = turn => turn.items.filter(item => item.type === 'agentMessage').map(item => [item.id, item.text, item.phase]);
   const turns = projectTurns(chain([
     system('s1', ['read', 'message_user']),
-    user('u1', 'Report'), ...told('m1', 'Long report'), user('u2', 'and test'), ...told('m2', 'Test message'), assistant('a1', 'stop', [text('Closing')]),
+    user('u1', 'Report'), ...told('m1', 'Long report'), ...told('m1b', 'More details'),
+    user('u2', 'and test'), ...told('m2', 'Test message'), assistant('a1', 'stop', [text('Closing')]),
     user('u3', 'Quiet'), assistant('a2', 'stop', [text('Nothing to say')]),
     system('s2', [], ['message_user']),
     user('u4', 'Plain'), assistant('a3', 'stop', [text('Answer')]),
   ]));
-  assert.deepEqual(turns.map(answers), [
-    [['m1', 'Long report', 'final_answer'], ['m2', 'Test message', 'final_answer'], ['a1:0', 'Closing', 'commentary']],
-    [['a2:0', 'Nothing to say', 'commentary']],
-    [['a3:0', 'Answer', 'final_answer']],
+  assert.deepEqual(turns.map(t => [t.id, t.status, answers(t)]), [
+    ['u1', 'completed', [['m1', 'Long report\n\nMore details', 'final_answer']]],
+    ['u2', 'completed', [['m2', 'Test message', 'final_answer'], ['a1:0', 'Closing', 'commentary']]],
+    ['u3', 'completed', [['a2:0', 'Nothing to say', 'commentary']]],
+    ['u4', 'completed', [['a3:0', 'Answer', 'final_answer']]],
   ]);
 });
 
@@ -406,6 +408,44 @@ test("a history read again at each step after a Codex steer matches one read onc
   for (let length = 1; length <= all.length; length++) previous = projectHistory(all.slice(0, length), { ...options, previous });
   assert.deepEqual(answersOf(previous.turns), answersOf(projectHistory(all, options).turns));
   assert.deepEqual(answersOf(previous.turns), [['m1', 'First'], ['m2', 'Second']]);
+  assert.equal(previous.answers.has('u2'), false);
+});
+
+test("multiple message_user calls in a turn merge onto the first call ID incrementally as on a cold read", () => {
+  const all = chain([user('u1', 'Report'), ...told('m1', 'Part A'), ...told('m2', 'Part B'), ...told('m3', 'Part C'), assistant('a1', 'stop', [text('Closing')])]);
+  let previous;
+  for (let length = 1; length <= all.length; length++) previous = projectHistory(all.slice(0, length), { previous });
+  const cold = projectHistory(all);
+  assert.deepEqual(previous.turns, cold.turns);
+  assert.deepEqual(answersOf(cold.turns), [['m1', 'Part A\n\nPart B\n\nPart C']]);
+});
+
+test("same-run user input splits after a valid message_user answer unless already committed as a steer in the same turn", () => {
+  const withAnswer = chain([user('u1', 'First'), ...told('m1', 'A'), user('u2', 'Second'), ...told('m2', 'B'), assistant('a1', 'stop', [text('Done')])]);
+  for (const entryMappings of [{}, { u1: { turnId: 't1' }, u2: { turnId: 't2' } }]) {
+    let prev;
+    for (let len = 1; len <= withAnswer.length; len++) prev = projectHistory(withAnswer.slice(0, len), { entryMappings, previous: prev });
+    const cold = projectHistory(withAnswer, { entryMappings });
+    assert.deepEqual(prev.turns, cold.turns);
+    assert.deepEqual(cold.turns.map(t => [t.id, t.status, answersOf([t])]), [
+      ['u1', 'completed', [['m1', 'A']]],
+      ['u2', 'completed', [['m2', 'B']]],
+    ]);
+    assert.ok(cold.answers.has('u2'));
+  }
+  // A steer already committed to the same turn before message_user ran stays in that turn.
+  const committedSteer = { u1: { turnId: 't1' }, u2: { turnId: 't1', steer: true } };
+  let prevSteer;
+  for (let len = 1; len <= withAnswer.length; len++) prevSteer = projectHistory(withAnswer.slice(0, len), { entryMappings: committedSteer, previous: prevSteer });
+  const coldSteer = projectHistory(withAnswer, { entryMappings: committedSteer });
+  assert.deepEqual(prevSteer.turns, coldSteer.turns);
+  assert.deepEqual(coldSteer.turns.map(t => [t.id, t.status, answersOf([t])]), [['u1', 'completed', [['m1', 'A\n\nB']]]]);
+  assert.equal(coldSteer.answers.has('u2'), false);
+  // Before any valid message_user answer (including a failed message_user), same-run user input stays in the turn.
+  const withoutAnswer = chain([user('u1', 'First'), ...told('m1', 'Nope', { isError: true }), user('u2', 'Steer'), assistant('a1', 'stop', [text('Done')])]);
+  const single = projectHistory(withoutAnswer);
+  assert.equal(single.turns.length, 1);
+  assert.deepEqual(single.turns[0].items.filter(i => i.type === 'userMessage').map(i => i.id), ['u1', 'u2']);
 });
 
 test("a message from another Agent recorded before details listed its sender and note shows nothing, nor the note", () => {

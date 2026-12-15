@@ -296,11 +296,11 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
   } else agents = sessionAgents(branch);
   const turns = resume ? previous.turns.slice(0, previous.frozen) : [], tools = new Map();
   const inputs = resume ? previous.inputs : new Map(), answers = resume ? previous.answers : new Set();
-  let start = resume ? previous.start : 0, turn, ended = false, answered = false, notices = false;
+  let start = resume ? previous.start : 0, turn, ended = false, answered = false, notices = false, answerItem;
   const loadout = resume && previous.loadout ? previous.loadout.clone() : messageUserLoadout();
   let startLoadout = loadout.clone();
   // Turns whose run answered with a stop while the session spoke through message_user, which Protocol.turns may fold.
-  const quiet = resume ? previous.quiet : new WeakMap();
+  const quiet = resume ? previous.quiet : new WeakMap(), answerItems = resume ? previous.answerItems : new WeakMap();
   const turnOf = id => entryMappings[id]?.turnId ?? id;
 
   for (let i = start; i < branch.length; i++) {
@@ -309,13 +309,16 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
     const visibleCustom = entry.type === 'custom_message' && entry.display, notice = visibleCustom || (role === 'custom' && msg.display !== false);
     if (!msg && !visibleCustom && entry.type !== 'compaction' && entry.type !== 'branch_summary') continue;
     const mapping = entryMappings[entry.id], curTurnId = turn ? turnOf(turn.id) : undefined;
-    const newTurn = (role === 'user' && (ended || notices)) || (notice && ended) || !turn
+    const newTurn = (role === 'user' && (ended || notices || (Boolean(answerItem) && !(mapping?.steer && (!mapping.turnId || mapping.turnId === curTurnId))))) || (notice && ended) || !turn
       || ((role === 'user' || notice) && mapping?.turnId && mapping.turnId !== curTurnId)
       || (role === 'bashExecution' && !(mapping && !mapping.turnId))
       || (entry.type === 'compaction' && mapping?.turnId && (mapping.compactionTurn || mapping.turnId !== curTurnId));
     if (newTurn) {
-      if ((turn && !turn.items.length && answers.delete(turn.id)) || (answered && (notice || role === 'user') && !mapping?.steer)) answers.add(entry.id);
-      ended = role !== 'user' && !notice; answered = false; notices = notice;
+      if ((turn && !turn.items.length && answers.delete(turn.id))
+        || (role === 'user' && Boolean(answerItem) && !mapping?.steer)
+        || (answered && (notice || role === 'user') && !mapping?.steer)) answers.add(entry.id);
+      if (turn?.status === 'inProgress' && answerItem && role === 'user') turn.status = 'completed';
+      ended = role !== 'user' && !notice; answered = false; notices = notice; answerItem = undefined;
       if (turn?.items.length) turns.push(turn);
       start = i; startLoadout = loadout.clone(); tools.clear();
       turn = { id: entry.id, items: [], itemsView: 'full', status: 'completed', error: null, startedAt: Math.floor(Date.parse(entry.timestamp) / 1000), completedAt: null, durationMs: null };
@@ -339,7 +342,12 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
     } else if (role === 'toolResult') {
       const toUser = toUserText(msg.toolName, msg.details, msg.isError);
       if (toUser !== undefined) {
-        turn.items.push(agentItem(msg.toolCallId, toUser, 'final_answer'));
+        if (answerItem) answerItem.text = `${answerItem.text}\n\n${toUser}`;
+        else {
+          answerItem = agentItem(msg.toolCallId, toUser, 'final_answer');
+          turn.items.push(answerItem);
+          answerItems.set(turn, answerItem);
+        }
         loadout.see(msg);
       } else {
         const call = inputs.get(msg.toolCallId);
@@ -356,5 +364,5 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
   }
   const frozen = turns.length;
   if (turn?.items.length) turns.push(turn);
-  return { turns, branch, start, frozen, inputs, answers, agents: agents.length, agentsList: agents, loadout: startLoadout, linear, quiet };
+  return { turns, branch, start, frozen, inputs, answers, agents: agents.length, agentsList: agents, loadout: startLoadout, linear, quiet, answerItems };
 }

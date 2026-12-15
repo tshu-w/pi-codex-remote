@@ -36,11 +36,20 @@ export const turnsHandlers = {
     const drop = () => { for (let t = active; t; t = t.next) { const i = t.users.indexOf(user); if (i >= 0) t.users.splice(i, 1); } };
     const steering = active.inputs.then(async () => {
       if (!await active.acceptance) throw invalid('The initial prompt was not accepted.');
+      const hasPendingSteer = () => active.users.slice(active.observedUsers ?? 0).some(u => u.steer && u.committed);
       if (active.interrupted || active.interruptRequested || active.finished || active.split || this.active.get(p.threadId) !== active) throw invalidRequest('no active turn to steer');
+      if (active.answerItem && !hasPendingSteer()) {
+        await this.closeAnsweredTurnForStart(active);
+        throw invalidRequest('no active turn to steer');
+      }
       const cmd = prompt.message.startsWith('/') ? prompt.message.slice(1).split(' ')[0] : undefined;
       const ext = cmd !== undefined && (await active.rpc.request('get_commands')).commands.some(c => c.source === 'extension' && c.name === cmd);
       await active.rpc.refresh();
       if (active.interrupted || active.interruptRequested || active.finished || active.split || this.active.get(p.threadId) !== active) throw invalidRequest('no active turn to steer');
+      if (active.answerItem && !hasPendingSteer()) {
+        await this.closeAnsweredTurnForStart(active);
+        throw invalidRequest('no active turn to steer');
+      }
       const idlePrompt = !active.rpc.state.isStreaming && !ext;
       if (idlePrompt && active.rpc.state.pendingMessageCount > 0) throw invalidRequest('no active turn to steer');
       active.users.push(user);
@@ -150,6 +159,41 @@ export const turnsMethods = {
   finishSafe(active) { void this.finish(active).catch(e => { active.error = e.message; this.finishNotification(active); }); },
   emitItem(active, item) { return this.completeItem(active, this.startItem(active, item)); },
 
+  async closeAnsweredTurnForStart(active) {
+    const { rpc } = active, threadId = rpc.id;
+    const gone = () => active.interrupted || active.interruptRequested || active.finished || active.split || this.active.get(threadId) !== active;
+    let dirty = active.metaDirty;
+    if (active.priorEntries) {
+      const { entries } = await this.rpcEntries(rpc);
+      if (gone()) return;
+      if (this.recordUsers(active, entries)) dirty = true;
+    }
+    if (gone()) return;
+    await rpc.refresh();
+    if (gone()) return;
+    if (!active.error) { (this.meta.completedTurns ??= {})[active.turn.id] = true; dirty = true; }
+    if (dirty) { active.metaDirty = false; await this.saveMetadata(); }
+    if (gone()) {
+      if (active.interrupted || active.interruptRequested || active.error) {
+        delete this.meta.completedTurns?.[active.turn.id];
+        void this.saveMetadata().catch(() => {});
+      }
+      return;
+    }
+    if (rpc.state.isStreaming) {
+      const tools = new Map(), toolInputs = new Map(), toolStartedAt = new Map(), started = new Set();
+      for (const [callId, item] of active.tools) {
+        if (active.completed.has(callId)) continue;
+        tools.set(callId, item);
+        if (active.toolStartedAt?.has(callId)) toolStartedAt.set(callId, active.toolStartedAt.get(callId));
+        if (active.started.has(callId)) started.add(callId);
+      }
+      for (const [callId, input] of active.toolInputs ?? []) if (!active.completed.has(callId)) toolInputs.set(callId, input);
+      this.steerSplits.set(threadId, { rpc, turnId: active.turn.id, answerItem: active.answerItem, tools, toolInputs, toolStartedAt, started });
+    }
+    this.finishNotification(active);
+  },
+
   async startTurn(p, emit, { turnId = randomUUID() } = {}) {
     p = normalizeTurnParams(p);
     const effort = executionSettings(p), prompt = inputPrompt(p.input, this.attachments, emit);
@@ -162,34 +206,62 @@ export const turnsMethods = {
     if (waiting?.deferred) {
       workspaceSettings(p, waiting.rpc.cwd); providerSettings(p, waiting.rpc);
       await this.applyRpcSettings(waiting.rpc, p.model, effort, { checkActive: true });
-      const { turnId: targetId } = await turnsHandlers['turn/steer'].call(this, { threadId: p.threadId, expectedTurnId: waiting.turn.id, input: p.input, clientUserMessageId: p.clientUserMessageId }, emit);
-      let target = waiting;
-      for (let t = waiting; t; t = t.next) if (t.turn.id === targetId) { target = t; break; }
-      return structuredClone(turnView(target.turn, 'notLoaded'));
+      try {
+        const { turnId: targetId } = await turnsHandlers['turn/steer'].call(this, { threadId: p.threadId, expectedTurnId: waiting.turn.id, input: p.input, clientUserMessageId: p.clientUserMessageId }, emit);
+        let target = waiting;
+        for (let t = waiting; t; t = t.next) if (t.turn.id === targetId) { target = t; break; }
+        return structuredClone(turnView(target.turn, 'notLoaded'));
+      } catch (e) {
+        if (e.code !== -32600 || e.message !== 'no active turn to steer' || this.active.has(p.threadId)) throw e;
+      }
     }
     if (this.active.has(p.threadId)) throw invalid('Thread is already running. Use turn/steer.');
+    let split = this.steerSplits.get(p.threadId);
+    if (split && (this.loaded.get(p.threadId) !== split.rpc || split.rpc.failure)) { this.steerSplits.delete(p.threadId); split = undefined; }
     const external = !this.meta.owned?.[p.threadId];
-    const rpc = external ? await this.takeover(p, effort, prompt) : await this.rpc(p.threadId);
+    const rpc = split ? await this.rpc(p.threadId) : external ? await this.takeover(p, effort, prompt) : await this.rpc(p.threadId);
     workspaceSettings(p, rpc.cwd); providerSettings(p, rpc);
-    if (!external) await this.applyRpcSettings(rpc, p.model, effort, { force: true });
+    if (split) {
+      if (rpc.state.isStreaming) await this.applyRpcSettings(rpc, p.model, effort, { checkActive: true, checkBusy: true });
+      else await this.applyRpcSettings(rpc, p.model, effort, { force: true });
+      if (external) { (this.meta.owned ??= {})[p.threadId] = true; await this.saveMetadata(); }
+    } else if (!external) await this.applyRpcSettings(rpc, p.model, effort, { force: true });
     if (prompt.images?.length && !rpc.state.model?.input?.includes('image')) throw invalid('The selected Pi model does not support image input.');
     if (this.active.has(p.threadId)) throw invalid('Thread is already running. Use turn/steer.');
     const initialUser = { clientId: p.clientUserMessageId ?? null };
     const active = this.startOperationTurn(rpc, undefined, turnId, { users: [initialUser], notify: false });
+    if (split) {
+      this.steerSplits.delete(p.threadId);
+      active.splitFrom = split;
+      active.steeredStart = true;
+      if (rpc.state.isStreaming) active.awaitingSteerUser = true;
+    }
     active.acceptance = new Promise(r => { active.accept = r; });
     const dropInitial = () => { const i = active.users.indexOf(initialUser); if (i >= (active.observedUsers ?? 0)) active.users.splice(i, 1); };
     try {
-      const { entries } = await this.rpcEntries(rpc);
+      const snap = await this.rpcEntries(rpc), { entries } = snap;
       this.rememberAgents(rpc, entries);
       active.priorEntries = new Set(entries.map(e => e.id));
+      active.priorSeq = rpc.eventSeqAt?.get(snap) ?? (rpc.eventSeq ?? 0);
       active.startCapable = rpc.loadout?.capable;
       this.notify(rpc.id, 'thread/status/changed', { threadId: rpc.id, status: { type: 'active', activeFlags: [] } });
       this.notify(rpc.id, 'turn/started', { threadId: rpc.id, turn: { ...active.turn, items: [], itemsView: 'notLoaded' } });
       const interrupted = Boolean(active.interrupted || active.interruptRequested);
-      const res = interrupted ? { disposition: 'handled' } : await rpc.request('prompt', prompt);
+      if (!interrupted && split) await rpc.refresh();
+      const useSteer = Boolean(split && rpc.state.isStreaming);
+      if (split) active.preSendUsers = (active.preSendUserSeqs ?? []).filter(s => s > active.priorSeq).length;
+      if (!useSteer) { active.awaitingSteerUser = false; if (split) active.startCapable = rpc.loadout?.capable; }
+      active.sent = useSteer ? 'steer' : 'prompt';
+      const res = interrupted ? { disposition: 'handled' } : await rpc.request(useSteer ? 'steer' : 'prompt', prompt);
       if (interrupted) active.interrupted = true;
       if (res?.disposition === 'handled' && active.imageRejection) throw invalid(active.imageRejection);
-      if (res?.disposition === 'handled') dropInitial();
+      if (res?.disposition === 'handled') { active.awaitingSteerUser = false; dropInitial(); }
+      if (useSteer && res?.disposition === 'queued') {
+        await rpc.refresh();
+        if (!rpc.state.isStreaming && rpc.state.pendingMessageCount > 0 && !active.interrupted && !active.interruptRequested) {
+          throw invalid('Pi settled before steering input could be consumed. It stays queued in Pi for the next turn.');
+        }
+      }
       active.accept(true);
       if (res?.disposition === 'handled') await this.finish(active);
       else if (!active.finished && !active.split) {
@@ -252,7 +324,7 @@ export const turnsMethods = {
 
   reconcileEntries(active, entries) {
     if (!active.priorEntries || active.finished || (active.split && !active.endEntries)) return false;
-    let changed = false, ui = 0, mi = 0, si = 0, ni = 0;
+    let changed = false, ui = 0, mi = 0, si = 0, ni = 0, started = !active.steeredStart, skip = active.preSendUsers ?? 0;
     const map = (id, v) => {
       const prev = this.meta.entries[id];
       if (prev?.turnId && v.turnId && prev.turnId !== v.turnId) return;
@@ -260,6 +332,11 @@ export const turnsMethods = {
     };
     for (const e of entries) {
       if (active.priorEntries.has(e.id) || (active.endEntries && !active.endEntries.has(e.id))) continue;
+      if (!started) {
+        if (e.type !== 'message' || e.message.role !== 'user') continue;
+        if (skip > 0) { skip--; continue; }
+        started = true;
+      }
       if (e.type === 'custom_message' && e.display) {
         const n = active.notices?.[ni++];
         if (n) map(e.id, { itemId: n.id, turnId: active.turn.id, ...(n.steer || this.meta.entries[e.id]?.steer ? { steer: true } : {}) });
@@ -278,10 +355,10 @@ export const turnsMethods = {
     if (!active.priorEntries || active.finished || (active.split && !active.endEntries)) return changed;
     for (const e of entries) {
       if (active.priorEntries.has(e.id) || (active.endEntries && !active.endEntries.has(e.id)) || e.type !== 'message' || e.message.role !== 'user') continue;
+      const m = this.meta.entries[e.id];
+      if (!m || m.turnId !== active.turn.id || active.completed.has(m.itemId)) continue;
       this.showTurn(active);
       active.quiet = false;
-      const m = this.meta.entries[e.id];
-      if (!m || active.completed.has(m.itemId)) continue;
       this.emitItem(active, Object.assign(this.history.projectTurns([e], { senderThreadId: active.rpc.id })[0].items[0], { id: m.itemId, clientId: m.clientId }));
     }
     return changed;
@@ -460,14 +537,24 @@ export const turnsMethods = {
           const id = this.meta.entries[item.id]?.itemId;
           return id && id !== item.id ? { ...item, id } : item;
         };
-        for (const raw of partItems.filter(i => i.type === 'agentMessage' && i.phase === 'final_answer' && i.text.trim())) {
-          const item = remap(raw);
-          active.started.add(item.id); active.turn.items.push(item); active.completed.add(item.id);
+        for (const part of parts) {
+          const pAnswer = history.answerItems?.get(part);
+          for (const raw of part.items) {
+            if (raw.type !== 'agentMessage' || raw.phase !== 'final_answer' || !raw.text.trim()) continue;
+            const item = { ...remap(raw) };
+            if (raw === pAnswer) {
+              if (active.answerItem) active.answerItem.text = `${active.answerItem.text}\n\n${item.text}`;
+              else { active.answerItem = item; active.started.add(item.id); active.turn.items.push(item); active.completed.add(item.id); }
+            } else {
+              active.started.add(item.id); active.turn.items.push(item); active.completed.add(item.id);
+            }
+          }
         }
+        const nativeAnswer = native && history.answerItems?.get(native);
         // Restore items and running tools for both deferred and visible joins so in-flight tools still complete.
         for (const raw of native?.items ?? []) {
           const item = remap(raw);
-          if (active.started.has(item.id)) continue;
+          if (raw === nativeAnswer || active.started.has(item.id)) continue;
           if (item.status !== 'inProgress') {
             if (active.deferred) this.emitItem(active, item);
             else { active.started.add(item.id); active.completed.add(item.id); }
@@ -625,26 +712,150 @@ export const turnsMethods = {
       }
     }
     if (event.type === 'message_end' && event.message.role === 'system') seeLoadout(event.message);
-    if (event.type === 'process_exit') { this.loaded.delete(rpc.id); this.setRunningAgents(rpc.id, new Set()); }
+    const failSplitTools = split => {
+      if (!split?.tools) return;
+      for (const item of split.tools.values()) {
+        if (!split.started.has(item.id)) continue;
+        item.status = 'failed';
+        if (item.type === 'dynamicToolCall') item.success = false;
+        if (item.type !== 'fileChange') item.durationMs = Date.now() - (split.toolStartedAt?.get(item.id) ?? Date.now());
+        this.notify(rpc.id, 'item/completed', { threadId: rpc.id, turnId: split.turnId, item, completedAtMs: Date.now() });
+      }
+      split.tools.clear();
+    };
+    if (event.type === 'process_exit') {
+      this.loaded.delete(rpc.id);
+      this.setRunningAgents(rpc.id, new Set());
+      const split = this.steerSplits.get(rpc.id);
+      if (split) {
+        this.steerSplits.delete(rpc.id);
+        failSplitTools(split);
+        this.scheduleQueue(rpc.id);
+      }
+    }
     if ((event.type === 'tool_execution_end' && event.toolName === 'agent') || (event.type === 'message_end' && event.message.customType === 'pi-agents')) {
       void this.rpcEntries(rpc).then(({ entries }) => { if (this.loaded.get(rpc.id) === rpc) this.rememberAgents(rpc, entries); }, () => {});
     }
     if (event.type === 'request_failed') return active && this.reconcileTurn(active);
+    const handleSplitEvent = (split, e) => {
+      if (!split) return;
+      if (e.type === 'message_end') {
+        const msg = e.message;
+        if (msg?.role === 'assistant' && split.answerItem) {
+          for (const c of msg.content ?? []) if (c.type === 'toolCall' && !split.toolInputs.has(c.id)) split.toolInputs.set(c.id, { name: c.name, args: c.arguments });
+          return;
+        }
+        if (msg?.role === 'custom' && msg.display !== false && split.answerItem) {
+          const id = randomUUID();
+          for (const item of noticeItems(id, msg, { cwd: rpc.cwd, agents: rpc.agents })) {
+            this.notify(rpc.id, 'item/started', { threadId: rpc.id, turnId: split.turnId, item, startedAtMs: Date.now() });
+            this.notify(rpc.id, 'item/completed', { threadId: rpc.id, turnId: split.turnId, item, completedAtMs: Date.now() });
+          }
+          return;
+        }
+        if (msg?.role !== 'toolResult' || msg.toolName !== 'message_user') return;
+        const text = toUserText(msg.toolName, msg.details, msg.isError);
+        if (text !== undefined) {
+          seeLoadout(msg);
+          if (split.answerItem) {
+            split.answerItem.text = `${split.answerItem.text}\n\n${text}`;
+            this.notify(rpc.id, 'item/completed', { threadId: rpc.id, turnId: split.turnId, item: split.answerItem, completedAtMs: Date.now() });
+          }
+        } else if (split.answerItem) {
+          const input = split.toolInputs?.get(msg.toolCallId);
+          const item = split.tools?.get(msg.toolCallId) ?? toolItem(msg.toolCallId, msg.toolName, input?.args ?? null, { cwd: rpc.cwd, senderThreadId: rpc.id });
+          const durationMs = msg.durationMs ?? (split.toolStartedAt?.has(msg.toolCallId) ? Date.now() - split.toolStartedAt.get(msg.toolCallId) : null);
+          updateToolItem(item, msg, { complete: true, isError: msg.isError, durationMs, cwd: rpc.cwd, senderThreadId: rpc.id, name: msg.toolName, args: input?.args });
+          if (!split.started.has(item.id)) {
+            split.started.add(item.id);
+            this.notify(rpc.id, 'item/started', { threadId: rpc.id, turnId: split.turnId, item, startedAtMs: Date.now() });
+          }
+          this.notify(rpc.id, 'item/completed', { threadId: rpc.id, turnId: split.turnId, item, completedAtMs: Date.now() });
+          split.tools?.delete(msg.toolCallId); split.toolInputs?.delete(msg.toolCallId); split.toolStartedAt?.delete(msg.toolCallId);
+        }
+      } else if (e.type === 'tool_execution_start' && e.toolName !== 'message_user' && !e.parentToolCallId && split.answerItem) {
+        const item = toolItem(e.toolCallId, e.toolName, e.args, { cwd: rpc.cwd, senderThreadId: rpc.id });
+        const collab = e.toolName === 'agent' && ['spawn', 'send', 'interrupt', 'abort', 'wait', 'list'].includes(e.args?.action);
+        if (!collab && !['read', 'edit', 'write', 'message_user'].includes(e.toolName) && !e.toolName.startsWith('mcp__')) {
+          split.started.add(item.id);
+          this.notify(rpc.id, 'item/started', { threadId: rpc.id, turnId: split.turnId, item, startedAtMs: Date.now() });
+        }
+        split.tools.set(e.toolCallId, item);
+        split.toolInputs.set(item.id, { name: e.toolName, args: e.args });
+        split.toolStartedAt.set(item.id, Date.now());
+      } else if ((e.type === 'tool_execution_update' || e.type === 'tool_execution_end') && e.toolName !== 'message_user' && !e.parentToolCallId) {
+        const item = split.tools?.get(e.toolCallId);
+        if (!item) return;
+        const complete = e.type === 'tool_execution_end', prevOut = item.aggregatedOutput ?? '';
+        updateToolItem(item, complete ? e.result : e.partialResult, {
+          complete, isError: e.isError, cwd: rpc.cwd, senderThreadId: rpc.id, ...split.toolInputs?.get(item.id),
+          durationMs: e.durationMs ?? Date.now() - (split.toolStartedAt?.get(item.id) ?? Date.now()),
+        });
+        if (complete && !split.started.has(item.id)) {
+          split.started.add(item.id);
+          this.notify(rpc.id, 'item/started', { threadId: rpc.id, turnId: split.turnId, item, startedAtMs: Date.now() });
+        }
+        if (item.type === 'commandExecution' && split.started.has(item.id)) {
+          const delta = commandOutputDelta(prevOut, item.aggregatedOutput);
+          if (delta) this.notify(rpc.id, 'item/commandExecution/outputDelta', { threadId: rpc.id, turnId: split.turnId, itemId: item.id, delta });
+        }
+        if (complete) {
+          if (item.tool === 'spawnAgent') (rpc.agents ??= []).push({ id: item.receiverThreadIds[0], name: e.result.details.name });
+          split.tools.delete(item.id); split.toolStartedAt?.delete(item.id); split.toolInputs?.delete(item.id);
+          this.notify(rpc.id, 'item/completed', { threadId: rpc.id, turnId: split.turnId, item, completedAtMs: Date.now() });
+        }
+      }
+    };
+    if (!active && this.steerSplits.has(rpc.id)) {
+      if (event.type === 'agent_settled') { this.steerSplits.delete(rpc.id); this.scheduleQueue(rpc.id); void this.releaseIdle(); return; }
+      if (event.type === 'agent_start') this.steerSplits.delete(rpc.id);
+      else if (event.type === 'message_end' && event.message.role === 'user') { this.steerSplits.delete(rpc.id); active = this.startExternalTurn(rpc, 1); }
+      else {
+        handleSplitEvent(this.steerSplits.get(rpc.id), event);
+        return;
+      }
+    }
     if (event.type === 'agent_start' && !active) return void this.startExternalTurn(rpc);
-    if (event.type === 'compaction_start') {
-      const op = active ?? (() => { const a = this.startOperationTurn(rpc, 'compaction'); this.readPriorEntries(a, 0); return a; })();
+    if (event.type === 'compaction_start' && !active) {
+      const op = this.startOperationTurn(rpc, 'compaction');
+      this.readPriorEntries(op, 0);
       op.compactionItem = this.startItem(op, { type: 'contextCompaction', id: randomUUID() });
       return;
     }
     if (event.type === 'message_end' && !active && event.message.role === 'custom' && event.message.display && noticeItems('', event.message).length) active = this.startExternalTurn(rpc, 1);
     if (!active) return;
+    if (active.awaitingSteerUser) {
+      if (event.type === 'message_end' && event.message.role === 'user') {
+        if (!active.sent) {
+          (active.preSendUserSeqs ??= []).push(rpc.eventSeq ?? 0);
+          if (active.splitFrom) active.splitFrom.answerItem = undefined;
+          return;
+        }
+        active.awaitingSteerUser = false;
+        active.startCapable = rpc.loadout?.capable;
+      } else if (event.type === 'agent_settled') {
+        if (active.sent) this.finishSafe(active);
+        return;
+      } else if (event.type !== 'process_exit') {
+        handleSplitEvent(active.splitFrom, event);
+        return;
+      }
+    }
+    if (event.type === 'compaction_start') {
+      active.compactionItem = this.startItem(active, { type: 'contextCompaction', id: randomUUID() });
+      return;
+    }
     let steerNotice = false;
-    if (active.answered && !active.kind && event.type === 'message_end') {
-      if (event.message.role === 'user' && active.users[active.observedUsers ?? 0]?.steer) active.answered = false;
-      else if (event.message.role === 'custom' && event.message.display && active.users.slice(active.observedUsers ?? 0).some(u => u.steer && u.committed)) {
-        active.answered = false;
-        steerNotice = true;
-      } else if (event.message.role === 'user' || (event.message.role === 'custom' && event.message.display)) active = this.nextTurn(active);
+    if (!active.kind && event.type === 'message_end') {
+      const nextUser = active.users[active.observedUsers ?? 0];
+      if (event.message.role === 'user' && nextUser?.steer) active.answered = false;
+      else if (event.message.role === 'user' && active.answerItem) active = this.nextTurn(active);
+      else if (active.answered) {
+        if (event.message.role === 'custom' && event.message.display && active.users.slice(active.observedUsers ?? 0).some(u => u.steer && u.committed)) {
+          active.answered = false;
+          steerNotice = true;
+        } else if (event.message.role === 'user' || (event.message.role === 'custom' && event.message.display)) active = this.nextTurn(active);
+      }
     }
     if (event.type === 'entry_appended' && event.entry.type === 'compaction') {
       if (active.completed.has(event.entry.id)) return;
@@ -721,7 +932,13 @@ export const turnsMethods = {
         const durationMs = msg.durationMs ?? active.toolDurations?.get(msg.toolCallId) ?? (active.toolStartedAt?.has(msg.toolCallId) ? Date.now() - active.toolStartedAt.get(msg.toolCallId) : null);
         if (text !== undefined) {
           if (active.startCapable !== undefined) this.showTurn(active);
-          this.emitItem(active, agentItem(msg.toolCallId, text, 'final_answer'));
+          if (active.answerItem) {
+            active.answerItem.text = `${active.answerItem.text}\n\n${text}`;
+            this.notify(rpc.id, 'item/completed', { threadId: rpc.id, turnId: active.turn.id, item: active.answerItem, completedAtMs: Date.now() });
+          } else {
+            active.answerItem = agentItem(msg.toolCallId, text, 'final_answer');
+            this.emitItem(active, active.answerItem);
+          }
           seeLoadout(msg);
         } else {
           const input = active.toolInputs?.get(msg.toolCallId);
@@ -779,6 +996,7 @@ export const turnsMethods = {
       }
     } else if (event.type === 'agent_settled') this.finishSafe(active);
     else if (event.type === 'process_exit') {
+      failSplitTools(active.splitFrom);
       active.error ||= 'Pi process exited before completing the turn.';
       for (const item of active.tools.values()) {
         if (active.completed.has(item.id)) continue;

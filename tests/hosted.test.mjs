@@ -901,8 +901,11 @@ test('after message_user, a terminal turn\'s closing text is commentary live, al
     await client.notification('turn/completed');
     const live = client.completedItems().filter(item => item.type === 'agentMessage').map(item => [item.id, item.text, item.phase]);
     assert.deepEqual(live, joined
-      ? [['m2', 'More.', 'final_answer'], [live.at(-1)[0], 'Closing note', 'commentary']]
-      : [['m1', 'It is done.', 'final_answer'], ['m2', 'More.', 'final_answer'], [live.at(-1)[0], 'Closing note', 'commentary']], `joined: ${joined}`);
+      ? [['m1', 'It is done.\n\nMore.', 'final_answer'], [live.at(-1)[0], 'Closing note', 'commentary']]
+      : [['m1', 'It is done.', 'final_answer'], ['m1', 'It is done.\n\nMore.', 'final_answer'], [live.at(-1)[0], 'Closing note', 'commentary']], `joined: ${joined}`);
+    assert.deepEqual(client.records.filter(r => r.method === 'item/started' && r.params.item.phase === 'final_answer').map(r => r.params.item.id), joined ? [] : ['m1'], `joined: ${joined}`);
+    const [turn] = await client.turns(rpc.id, { sortDirection: 'asc' });
+    assert.deepEqual(turn.items.filter(item => item.phase === 'final_answer').map(item => [item.id, item.text]), [['m1', 'It is done.\n\nMore.']], `joined: ${joined}`);
   }
 });
 
@@ -919,8 +922,9 @@ test('message_user answers follow the order Pi records results, a joined turn ke
     rpc.message('r1', messageUserResult('m1', 'First.'));
     rpc.message('r2', messageUserResult('m2', 'Second.'));
     rpc.emit({ type: 'agent_settled' });
-    await client.notification('turn/completed');
-    assert.deepEqual(client.completedItems().filter(item => item.type === 'agentMessage').map(item => [item.id, item.text]), [['m1', 'First.'], ['m2', 'Second.']]);
+    const { turn } = (await client.notification('turn/completed')).params;
+    assert.deepEqual(client.completedItems().filter(item => item.type === 'agentMessage').map(item => [item.id, item.text]), [['m1', 'First.'], ['m1', 'First.\n\nSecond.']]);
+    assert.deepEqual(turn.items.map(item => [item.id, item.text]), [['m1', 'First.\n\nSecond.']]);
   }
   {
     const { rpc, client } = await setup(t, { running: rpc => {
@@ -974,14 +978,14 @@ async function runMidTurnMessageUser(t, entries, secondPrompt) {
   };
 }
 
-test('joining a host mid-turn after a Codex steer keeps what the turn said before the steer', async t => {
+test('joining a host mid-turn after a committed Codex steer merges message_user answers onto the first call ID', async t => {
   const entries = { u1: { turnId: 't1', clientId: 'c-start', itemId: 'u1' }, u2: { turnId: 't1', clientId: 'c-late', itemId: 'u2', steer: true } };
   assert.deepEqual(await runMidTurnMessageUser(t, entries, 'And?'), {
     turnId: 't1',
-    running: [['t1', ['m1', 'm2']]],
-    final: [['t1', ['m1', 'm2', 'm3']]],
-    live: [['m3', 'Third.']],
-    summary: [['m1', 'First.'], ['m2', 'Second.'], ['m3', 'Third.']],
+    running: [['t1', ['m1']]],
+    final: [['t1', ['m1']]],
+    live: [['m1', 'First.\n\nSecond.\n\nThird.']],
+    summary: [['m1', 'First.\n\nSecond.\n\nThird.']],
   });
 });
 
@@ -991,9 +995,9 @@ test('joining a host mid-turn takes no answer from an earlier turn that shares i
     assert.deepEqual(await runMidTurnMessageUser(t, { u1: { turnId: 't1', itemId: 'u1' }, u2 }, 'Next'), {
       turnId: expectedTurnId,
       running: [['t1', ['m1']], [expectedTurnId, ['m2']]],
-      final: [['t1', ['m1']], [expectedTurnId, ['m2', 'm3']]],
-      live: [['m3', 'Third.']],
-      summary: [['m2', 'Second.'], ['m3', 'Third.']],
+      final: [['t1', ['m1']], [expectedTurnId, ['m2']]],
+      live: [['m2', 'Second.\n\nThird.']],
+      summary: [['m2', 'Second.\n\nThird.']],
     });
   }
 });
@@ -2397,38 +2401,31 @@ test('joining a non-steer turn sharing a persisted turnId binds to its split tur
     meta: { archives: {}, entries, parents: {} },
     running: rpc => {
       rpc.user('u1', 'First');
-      rpc.message('a1', messageUserCall('m1'));
-      rpc.message('r1', messageUserResult('m1', 'One.'));
-      rpc.answer('a2', 'Done 1');
+      rpc.answer('a2', 'One.');
       rpc.user('u2', 'Second');
-      rpc.message('a3', messageUserCall('m2'));
-      rpc.message('r2', messageUserResult('m2', 'Two.'));
-      rpc.answer('a4', 'Done 2');
+      rpc.answer('a4', 'Two.');
       rpc.user('u3', 'Steer on second');
     },
   });
   assert.equal(protocol.active.get(id)?.turn.id, 'u2');
   const running = await client.turns(id, { sortDirection: 'asc' });
   assert.deepEqual(
-    running.map(turn => [turn.id, turn.items.filter(item => item.phase === 'final_answer').map(item => item.id)]),
-    [['t1', ['m1']], ['u2', ['m2']]],
+    running.map(turn => [turn.id, turn.items.filter(item => item.phase === 'final_answer').map(item => item.text)]),
+    [['t1', ['One.']], ['u2', ['Two.']]],
   );
-  rpc.message('a5', messageUserCall('m3'));
-  rpc.message('r3', messageUserResult('m3', 'Three.'));
+  rpc.answer('a5', 'Three.');
   rpc.emit({ type: 'agent_settled' });
   const { turn } = (await client.notification('turn/completed')).params;
   assert.equal(turn.id, 'u2');
-  assert.deepEqual(turn.items.map(item => [item.id, item.text]), [['m2', 'Two.'], ['m3', 'Three.']]);
-  const liveM3 = client.records.find(r => r.method === 'item/completed' && r.params.item.id === 'm3');
-  assert.equal(liveM3?.params.turnId, 'u2');
+  assert.deepEqual(turn.items.map(item => item.text), ['Two.', 'Three.']);
   const history = await client.turns(id, { sortDirection: 'asc' });
   assert.deepEqual(
-    history.map(t => [t.id, t.items.filter(item => item.phase === 'final_answer').map(item => item.id)]),
-    [['t1', ['m1']], ['u2', ['m2', 'm3']]],
+    history.map(t => [t.id, t.items.filter(item => item.phase === 'final_answer').map(item => item.text)]),
+    [['t1', ['One.']], ['u2', ['Two.', 'Three.']]],
   );
 });
 
-test('joining an empty-projection steered notice after a split turn keeps earlier answers of that turn', async t => {
+test('joining an empty-projection steered notice after a split turn merges message_user answers onto the first call ID', async t => {
   const entries = {
     u1: { turnId: 't1', itemId: 'u1' },
     u2: { turnId: 't1', itemId: 'u2' },
@@ -2455,10 +2452,756 @@ test('joining an empty-projection steered notice after a split turn keeps earlie
   rpc.emit({ type: 'agent_settled' });
   const { turn } = (await client.notification('turn/completed')).params;
   assert.equal(turn.id, 'u2');
-  assert.deepEqual(turn.items.map(item => [item.id, item.text]), [['m2', 'Two.'], ['m3', 'Three.']]);
-  const history = await client.turns(id, { sortDirection: 'asc' });
+  assert.deepEqual(turn.items.map(item => [item.id, item.text]), [['m2', 'Two.\n\nThree.']]);
+  assert.deepEqual(client.records.filter(r => r.method === 'item/started' && r.params.item.phase === 'final_answer'), []);
+  // Repeated reads must keep the same merged text without mutating cached projections.
+  for (let i = 0; i < 2; i++) {
+    const history = await client.turns(id, { sortDirection: 'asc' });
+    assert.deepEqual(
+      history.map(t => [t.id, t.items.filter(item => item.phase === 'final_answer').map(item => [item.id, item.text])]),
+      [['t1', [['m1', 'One.']]], ['u2', [['m2', 'Two.\n\nThree.']]]],
+    );
+  }
+});
+
+test('Scenario X: steering after a message_user answer closes T1, rejects steer, and fallback turn/start steers running Pi into T2', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+  const { turn: t1 } = await client.request('turn/start', { threadId: id, clientUserMessageId: 'c-u1', input: [{ type: 'text', text: 'u1' }] });
+  rpc.emit({ type: 'agent_start' });
+  rpc.user('u1', 'u1');
+  // Before any valid message_user answer (including a failed one), turn/steer stays in T1.
+  rpc.message('a0', messageUserCall('m0', 'bad'));
+  rpc.message('r0', { role: 'toolResult', toolCallId: 'm0', toolName: 'message_user', content: [{ type: 'text', text: 'err' }], isError: true, timestamp: Date.now() });
+  assert.deepEqual(await client.request('turn/steer', { threadId: id, expectedTurnId: t1.id, input: [{ type: 'text', text: 'u1-steer' }] }), { turnId: t1.id });
+  rpc.user('u1b', 'u1-steer');
+
+  // Now T1 emits a valid message_user answer A while Pi keeps streaming.
+  rpc.message('a1', messageUserCall('m1', 'A'));
+  rpc.message('r1', messageUserResult('m1', 'A'));
+  const steerRes = await client.raw('turn/steer', { threadId: id, expectedTurnId: t1.id, clientUserMessageId: 'c-u2', input: [{ type: 'text', text: 'u2' }] });
+  assert.equal(steerRes.error?.code, -32600);
+  assert.equal(steerRes.error?.message, 'no active turn to steer');
+  const t1Done = client.records.find(r => r.method === 'turn/completed' && r.params.turn.id === t1.id);
+  assert.equal(t1Done?.params.turn.status, 'completed');
+  assert.deepEqual(t1Done?.params.turn.items.map(i => [i.id, i.text]), [['m1', 'A']]);
+  assert.equal(protocol.active.has(id), false);
+
+  // Interim commentary from T1 before fallback turn/start does not leak or leave dirty state.
+  rpc.emit({ type: 'message_start', message: { role: 'assistant', content: [] } });
+  rpc.answer('a1-tail-gap', 'Gap commentary');
+
+  // Fallback turn/start recognizes the streaming split and sends steer to Pi instead of rejecting.
+  const reqBefore = rpc.requests.length;
+  const { turn: t2 } = await client.request('turn/start', { threadId: id, clientUserMessageId: 'c-u2', input: [{ type: 'text', text: 'u2' }] });
+  assert.notEqual(t2.id, t1.id);
+  assert.ok(rpc.requests.slice(reqBefore).includes('steer'));
+  assert.ok(!rpc.requests.slice(reqBefore).includes('prompt'));
+  assert.equal(protocol.steerSplits.size, 0);
+
+  // Trailing T1 stop before Pi consumes u2 must not pollute or split T2.
+  rpc.answer('a1-tail-pre-u2', 'Tail before u2');
+  rpc.user('u2', 'u2');
+  rpc.message('a2', messageUserCall('m2', 'B'));
+  rpc.message('r2', messageUserResult('m2', 'B'));
+  rpc.answer('a3', 'Closing T2');
+  rpc.emit({ type: 'agent_settled' });
+  const { turn: t2Done } = (await client.notification('turn/completed', params => params.turn.id === t2.id)).params;
+  assert.equal(t2Done.status, 'completed');
+  assert.deepEqual(t2Done.items.map(i => [i.id, i.text]), [['m2', 'B']]);
+  assert.equal(protocol.meta.entries.u2?.turnId, t2.id);
+  assert.equal(protocol.meta.entries.u2?.steer, undefined);
+
+  // Live items in T2 contain only T2's u2, m2(B), and Closing T2 (no T1 tail).
+  const t2LiveTexts = client.records.filter(r => r.method === 'item/completed' && r.params.turnId === t2.id && r.params.item.type === 'agentMessage').map(r => [r.params.item.id, r.params.item.text, r.params.item.phase]);
+  assert.deepEqual(t2LiveTexts.map(([, text, phase]) => [text, phase]), [['B', 'final_answer'], ['Closing T2', 'commentary']]);
+
+  // History and thread/read match [T1(u1, A), T2(u2, B)].
+  const turns = await client.turns(id, { sortDirection: 'asc' });
+  const read = (await client.request('thread/read', { threadId: id, includeTurns: true })).thread.turns;
+  for (const list of [turns, read]) {
+    assert.deepEqual(
+      list.map(turn => [turn.id, turn.status, turn.items.filter(i => i.type === 'userMessage').map(i => i.content[0].text), turn.items.filter(i => i.phase === 'final_answer').map(i => [i.id, i.text])]),
+      [
+        [t1.id, 'completed', ['u1', 'u1-steer'], [['m1', 'A']]],
+        [t2.id, 'completed', ['u2'], [['m2', 'B']]],
+      ],
+    );
+  }
+});
+
+test('Scenario X: if Pi settles before fallback turn/start, transitional state clears and turn/start sends prompt', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+  const { turn: t1 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u1' }] });
+  rpc.emit({ type: 'agent_start' });
+  rpc.user('u1', 'u1');
+  rpc.message('a1', messageUserCall('m1', 'A'));
+  rpc.message('r1', messageUserResult('m1', 'A'));
+
+  const steerRes = await client.raw('turn/steer', { threadId: id, expectedTurnId: t1.id, input: [{ type: 'text', text: 'u2' }] });
+  assert.equal(steerRes.error?.code, -32600);
+  assert.equal(protocol.steerSplits.has(id), true);
+
+  // Pi settles before fallback turn/start arrives.
+  rpc.answer('a1-done', 'Done');
+  rpc.emit({ type: 'agent_settled' });
+  assert.equal(protocol.steerSplits.size, 0);
+
+  const reqBefore = rpc.requests.length;
+  const { turn: t2 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u2' }] });
+  assert.notEqual(t2.id, t1.id);
+  assert.ok(rpc.requests.slice(reqBefore).includes('prompt'));
+  assert.ok(!rpc.requests.slice(reqBefore).includes('steer'));
+  rpc.emit({ type: 'agent_start' });
+  rpc.user('u2', 'u2');
+  rpc.message('a2', messageUserCall('m2', 'B'));
+  rpc.message('r2', messageUserResult('m2', 'B'));
+  rpc.answer('a3', 'Done 2');
+  rpc.emit({ type: 'agent_settled' });
+  await client.notification('turn/completed', params => params.turn.id === t2.id);
+
+  assert.equal(protocol.meta.entries.u2?.steer, undefined);
+  const turns = await client.turns(id, { sortDirection: 'asc' });
   assert.deepEqual(
-    history.map(t => [t.id, t.items.filter(item => item.phase === 'final_answer').map(item => item.id)]),
-    [['t1', ['m1']], ['u2', ['m2', 'm3']]],
+    turns.map(turn => [turn.id, turn.status, turn.items.filter(i => i.type === 'userMessage').map(i => i.content[0].text), turn.items.filter(i => i.phase === 'final_answer').map(i => [i.id, i.text])]),
+    [
+      [t1.id, 'completed', ['u1'], [['m1', 'A']]],
+      [t2.id, 'completed', ['u2'], [['m2', 'B']]],
+    ],
   );
+});
+
+test('Scenario X: joining mid-run after u1 -> message_user(A) -> u2 produces [T1(u1, A), T2(u2, B)]', async t => {
+  const { protocol, rpc, client, id } = await setup(t, {
+    running: rpc => {
+      rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+      rpc.user('u1', 'u1');
+      rpc.message('a1', messageUserCall('m1', 'A'));
+      rpc.message('r1', messageUserResult('m1', 'A'));
+      rpc.user('u2', 'u2');
+    },
+  });
+  assert.equal(protocol.active.get(id)?.turn.id, 'u2');
+  assert.equal(protocol.active.get(id)?.answerItem, undefined);
+  rpc.message('a2', messageUserCall('m2', 'B'));
+  rpc.message('r2', messageUserResult('m2', 'B'));
+  rpc.answer('a3', 'Closing');
+  rpc.emit({ type: 'agent_settled' });
+  const { turn } = (await client.notification('turn/completed')).params;
+  assert.equal(turn.id, 'u2');
+  assert.deepEqual(turn.items.map(i => [i.id, i.text]), [['m2', 'B']]);
+  const turns = await client.turns(id, { sortDirection: 'asc' });
+  assert.deepEqual(
+    turns.map(t => [t.id, t.status, t.items.filter(i => i.type === 'userMessage').map(i => i.content[0].text), t.items.filter(i => i.phase === 'final_answer').map(i => [i.id, i.text])]),
+    [
+      ['u1', 'completed', ['u1'], [['m1', 'A']]],
+      ['u2', 'completed', ['u2'], [['m2', 'B']]],
+    ],
+  );
+});
+
+test('Scenario Y: multiple message_user calls in one turn reuse m1 in place across live, join, and history', async t => {
+  for (const joined of [false, true]) {
+    const { rpc, client, id } = await setup(t, joined ? {
+      running: rpc => {
+        rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+        rpc.user('u1', 'u1');
+        rpc.message('a1', messageUserCall('m1', 'A'));
+        rpc.message('r1', messageUserResult('m1', 'A'));
+      },
+    } : {});
+    if (!joined) {
+      rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+      await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u1' }] });
+      rpc.emit({ type: 'agent_start' });
+      rpc.user('u1', 'u1');
+      rpc.message('a1', messageUserCall('m1', 'A'));
+      rpc.message('r1', messageUserResult('m1', 'A'));
+    }
+    rpc.message('a2', messageUserCall('m2', 'B'));
+    rpc.message('r2', messageUserResult('m2', 'B'));
+    rpc.answer('a3', 'Closing');
+    rpc.emit({ type: 'agent_settled' });
+    const { turn } = (await client.notification('turn/completed')).params;
+    assert.deepEqual(
+      client.records.filter(r => r.method === 'item/started' && r.params.item.phase === 'final_answer').map(r => r.params.item.id),
+      joined ? [] : ['m1'],
+      `joined: ${joined}`,
+    );
+    assert.deepEqual(
+      client.records.filter(r => r.method === 'item/completed' && r.params.item.phase === 'final_answer').map(r => [r.params.item.id, r.params.item.text]),
+      joined ? [['m1', 'A\n\nB']] : [['m1', 'A'], ['m1', 'A\n\nB']],
+      `joined: ${joined}`,
+    );
+    assert.deepEqual(turn.items.map(i => [i.id, i.text]), [['m1', 'A\n\nB']], `joined: ${joined}`);
+    const turns = await client.turns(id, { sortDirection: 'asc' });
+    const read = (await client.request('thread/read', { threadId: id, includeTurns: true })).thread.turns;
+    for (const list of [turns, read]) {
+      assert.equal(list.length, 1, `joined: ${joined}`);
+      assert.deepEqual(list[0].items.filter(i => i.phase === 'final_answer').map(i => [i.id, i.text]), [['m1', 'A\n\nB']], `joined: ${joined}`);
+    }
+  }
+});
+
+test('turn/steer re-checks active.answerItem after async prep, and a committed steer stays in T1 when message_user arrives before consumption', async t => {
+  // Part A: message_user arrives during turn/steer async prep (get_state/refresh).
+  {
+    const { protocol, rpc, client, id } = await setup(t);
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    const { turn: t1 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u1' }] });
+    rpc.emit({ type: 'agent_start' });
+    rpc.user('u1', 'u1');
+    const origRequest = rpc.request.bind(rpc);
+    let injected = false;
+    rpc.request = async (type, params) => {
+      if (type === 'get_state' && !injected) {
+        injected = true;
+        rpc.message('a1', messageUserCall('m1', 'Late A'));
+        rpc.message('r1', messageUserResult('m1', 'Late A'));
+      }
+      return origRequest(type, params);
+    };
+    const steerRes = await client.raw('turn/steer', { threadId: id, expectedTurnId: t1.id, input: [{ type: 'text', text: 'u2' }] });
+    assert.equal(steerRes.error?.code, -32600);
+    assert.equal(steerRes.error?.message, 'no active turn to steer');
+    assert.ok(!rpc.requests.includes('steer'));
+    assert.equal(protocol.active.has(id), false);
+    assert.equal(protocol.steerSplits.get(id)?.turnId, t1.id);
+    rpc.emit({ type: 'agent_settled' });
+  }
+  // Part B: steer already committed to T1 stays in T1 when message_user arrives before Pi consumes the steer.
+  {
+    const { protocol, rpc, client, id } = await setup(t);
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    const { turn: t1 } = await client.request('turn/start', { threadId: id, clientUserMessageId: 'c-u1', input: [{ type: 'text', text: 'u1' }] });
+    rpc.emit({ type: 'agent_start' });
+    rpc.user('u1', 'u1');
+    const origRequest = rpc.request.bind(rpc);
+    rpc.request = async (type, params) => type === 'steer' ? { disposition: 'queued' } : origRequest(type, params);
+    assert.deepEqual(await client.request('turn/steer', { threadId: id, expectedTurnId: t1.id, clientUserMessageId: 'c-steer', input: [{ type: 'text', text: 'u2-steered' }] }), { turnId: t1.id });
+    // Pi emits message_user(A) before consuming u2-steered.
+    rpc.message('a1', messageUserCall('m1', 'A'));
+    rpc.message('r1', messageUserResult('m1', 'A'));
+    rpc.user('u2', 'u2-steered');
+    rpc.message('a2', messageUserCall('m2', 'B'));
+    rpc.message('r2', messageUserResult('m2', 'B'));
+    rpc.answer('a3', 'Closing');
+    rpc.emit({ type: 'agent_settled' });
+    const { turn } = (await client.notification('turn/completed', params => params.turn.id === t1.id)).params;
+    assert.deepEqual(turn.items.map(i => [i.id, i.text]), [['m1', 'A\n\nB']]);
+    assert.equal(protocol.meta.entries.u2?.turnId, t1.id);
+    assert.equal(protocol.meta.entries.u2?.steer, true);
+    const turns = await client.turns(id, { sortDirection: 'asc' });
+    assert.equal(turns.length, 1);
+    assert.equal(turns[0].id, t1.id);
+    assert.deepEqual(turns[0].items.filter(i => i.type === 'userMessage').map(i => [i.content[0].text, i.clientId]), [['u1', 'c-u1'], ['u2-steered', 'c-steer']]);
+    assert.deepEqual(turns[0].items.filter(i => i.phase === 'final_answer').map(i => [i.id, i.text]), [['m1', 'A\n\nB']]);
+  }
+});
+
+test('Scenario X fallback turn/start ignores an external user arriving before the steer RPC is sent', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+  const { turn: t1 } = await client.request('turn/start', { threadId: id, clientUserMessageId: 'c-u1', input: [{ type: 'text', text: 'u1' }] });
+  rpc.emit({ type: 'agent_start' });
+  rpc.user('u1', 'u1');
+  rpc.message('a1', messageUserCall('m1', 'A'));
+  rpc.message('r1', messageUserResult('m1', 'A'));
+
+  const steerRes = await client.raw('turn/steer', { threadId: id, expectedTurnId: t1.id, clientUserMessageId: 'c-phone', input: [{ type: 'text', text: 'from phone' }] });
+  assert.equal(steerRes.error?.code, -32600);
+
+  // An external user message and its reply arrive during startTurn's pre-send rpc.refresh(), before steer is sent.
+  const origRequest = rpc.request.bind(rpc);
+  let stateCalls = 0;
+  rpc.request = async (type, params) => {
+    const res = await origRequest(type, params);
+    if (type === 'get_state' && ++stateCalls === 2) {
+      rpc.user('u-ext', 'from terminal');
+      rpc.message('a-ext', messageUserCall('m-ext', 'Ext reply'));
+      rpc.message('r-ext', messageUserResult('m-ext', 'Ext reply'));
+    }
+    return res;
+  };
+  const { turn: t2 } = await client.request('turn/start', { threadId: id, clientUserMessageId: 'c-phone', input: [{ type: 'text', text: 'from phone' }] });
+
+  // Now Pi consumes the phone's steered message.
+  rpc.user('u-phone', 'from phone');
+  rpc.message('a2', messageUserCall('m2', 'Phone reply'));
+  rpc.message('r2', messageUserResult('m2', 'Phone reply'));
+  rpc.answer('a3', 'Closing');
+  rpc.emit({ type: 'agent_settled' });
+  await client.notification('turn/completed', params => params.turn.id === t2.id);
+
+  assert.equal(protocol.meta.entries['u-ext'], undefined);
+  assert.equal(protocol.meta.entries['u-phone']?.turnId, t2.id);
+  assert.equal(protocol.meta.entries['u-phone']?.clientId, 'c-phone');
+  // m-ext must not have been appended to T1 after u-ext arrived.
+  assert.deepEqual(
+    client.records.filter(r => r.method === 'item/completed' && r.params.turnId === t1.id && r.params.item.phase === 'final_answer').map(r => [r.params.item.id, r.params.item.text]),
+    [['m1', 'A']],
+  );
+  const t2Users = client.records.filter(r => r.method === 'item/completed' && r.params.turnId === t2.id && r.params.item.type === 'userMessage').map(r => [r.params.item.content[0].text, r.params.item.clientId]);
+  assert.deepEqual(t2Users, [['from phone', 'c-phone']]);
+  const turns = await client.turns(id, { sortDirection: 'asc' });
+  assert.deepEqual(
+    turns.map(turn => [turn.id, turn.status, turn.items.filter(i => i.type === 'userMessage').map(i => [i.content[0].text, i.clientId]), turn.items.filter(i => i.phase === 'final_answer').map(i => [i.id, i.text])]),
+    [
+      [t1.id, 'completed', [['u1', 'c-u1']], [['m1', 'A']]],
+      ['u-ext', 'completed', [['from terminal', null]], [['m-ext', 'Ext reply']]],
+      [t2.id, 'completed', [['from phone', 'c-phone']], [['m2', 'Phone reply']]],
+    ],
+  );
+});
+
+test('Scenario X window isolates compaction_start from T2, updates T1 in place on late message_user, and keeps T1 completed on process_exit', async t => {
+  // Part A: compaction_start/end and late message_user(B)/(C) in steerSplits + awaitingSteerUser window.
+  {
+    const { rpc, client, id } = await setup(t);
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    const { turn: t1 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u1' }] });
+    rpc.emit({ type: 'agent_start' });
+    rpc.user('u1', 'u1');
+    rpc.message('a1', messageUserCall('m1', 'A'));
+    rpc.message('r1', messageUserResult('m1', 'A'));
+
+    const steerRes = await client.raw('turn/steer', { threadId: id, expectedTurnId: t1.id, input: [{ type: 'text', text: 'u2' }] });
+    assert.equal(steerRes.error?.code, -32600);
+    // Late message_user(B) during steerSplits gap updates T1's m1 in place.
+    rpc.message('a1b', messageUserCall('m1b', 'B'));
+    rpc.message('r1b', messageUserResult('m1b', 'B'));
+
+    const { turn: t2 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u2' }] });
+    // Compaction and another late message_user(C) before u2 arrive during T2.awaitingSteerUser.
+    rpc.emit({ type: 'compaction_start' });
+    rpc.emit({ type: 'compaction_end', result: { summary: 's', firstKeptEntryId: 'u1' } });
+    rpc.message('a1c', messageUserCall('m1c', 'C'));
+    rpc.message('r1c', messageUserResult('m1c', 'C'));
+
+    rpc.user('u2', 'u2');
+    rpc.message('a2', messageUserCall('m2', 'D'));
+    rpc.message('r2', messageUserResult('m2', 'D'));
+    rpc.answer('a3', 'Closing');
+    rpc.emit({ type: 'agent_settled' });
+    await client.notification('turn/completed', params => params.turn.id === t2.id);
+
+    // T2 must not have received an orphaned contextCompaction item.
+    assert.deepEqual(client.records.filter(r => r.params?.turnId === t2.id && r.params?.item?.type === 'contextCompaction'), []);
+    // T1 received in-place updates A -> A\n\nB -> A\n\nB\n\nC under m1.
+    assert.deepEqual(
+      client.records.filter(r => r.method === 'item/completed' && r.params.turnId === t1.id && r.params.item.phase === 'final_answer').map(r => [r.params.item.id, r.params.item.text]),
+      [['m1', 'A'], ['m1', 'A\n\nB'], ['m1', 'A\n\nB\n\nC']],
+    );
+    const turns = await client.turns(id, { sortDirection: 'asc' });
+    assert.deepEqual(
+      turns.map(turn => [turn.id, turn.status, turn.items.filter(i => i.phase === 'final_answer').map(i => [i.id, i.text])]),
+      [
+        [t1.id, 'completed', [['m1', 'A\n\nB\n\nC']]],
+        [t2.id, 'completed', [['m2', 'D']]],
+      ],
+    );
+  }
+  // Part B: process_exit with no new user keeps live-completed T1 as completed in history (never interrupted).
+  {
+    const { protocol, rpc, client, id } = await setup(t);
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    const { turn: t1 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u1' }] });
+    rpc.emit({ type: 'agent_start' });
+    rpc.user('u1', 'u1');
+    rpc.message('a1', messageUserCall('m1', 'A'));
+    rpc.message('r1', messageUserResult('m1', 'A'));
+    const steerRes = await client.raw('turn/steer', { threadId: id, expectedTurnId: t1.id, input: [{ type: 'text', text: 'u2' }] });
+    assert.equal(steerRes.error?.code, -32600);
+    // Persist the session JSONL as Pi has it on disk, then emit process_exit before any u2/stop.
+    const header = { type: 'session', version: 3, id, cwd: rpc.cwd, timestamp: new Date().toISOString() };
+    await writeFile(rpc.sessionFile, [header, ...rpc.entries].map(e => JSON.stringify(e)).join('\n') + '\n');
+    rpc.emit({ type: 'process_exit', code: 1 });
+    assert.equal(protocol.steerSplits.size, 0);
+    const turns = await client.turns(id, { sortDirection: 'asc' });
+    assert.deepEqual(turns.map(turn => [turn.id, turn.status, turn.items.filter(i => i.phase === 'final_answer').map(i => [i.id, i.text])]), [
+      [t1.id, 'completed', [['m1', 'A']]],
+    ]);
+  }
+});
+
+test('durable queue resumes when agent_settled or process_exit clears steerSplits without a fallback turn/start', async t => {
+  for (const trigger of ['agent_settled', 'process_exit']) {
+    const { protocol, rpc, client, id } = await setup(t);
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    const { turn: t1 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u1' }] });
+    rpc.emit({ type: 'agent_start' });
+    rpc.user('u1', 'u1');
+    rpc.message('a1', messageUserCall('m1', 'A'));
+    rpc.message('r1', messageUserResult('m1', 'A'));
+    await client.request('thread/queue/add', { threadId: id, clientUserMessageId: 'c-q1', input: [{ type: 'text', text: 'queued-msg' }] });
+
+    const steerRes = await client.raw('turn/steer', { threadId: id, expectedTurnId: t1.id, input: [{ type: 'text', text: 'u2' }] });
+    assert.equal(steerRes.error?.code, -32600);
+    assert.equal(protocol.steerSplits.has(id), true);
+    // Queue must not dispatch while Pi is still streaming under steerSplits.
+    assert.equal(protocol.meta.queues[id]?.items.length, 1);
+
+    if (trigger === 'agent_settled') {
+      rpc.answer('a1-done', 'Done');
+      rpc.emit({ type: 'agent_settled' });
+    } else {
+      const header = { type: 'session', version: 3, id, cwd: rpc.cwd, timestamp: new Date().toISOString() };
+      await writeFile(rpc.sessionFile, [header, ...rpc.entries].map(e => JSON.stringify(e)).join('\n') + '\n');
+      rpc.state.isStreaming = false;
+      rpc.emit({ type: 'process_exit', code: 1 });
+    }
+
+    await waitFor(() => protocol.meta.queues[id]?.items.length === 0, 2000);
+    assert.equal(protocol.steerSplits.size, 0);
+    assert.ok(protocol.active.has(id), `trigger: ${trigger}`);
+  }
+});
+
+test('a second turn/steer after message_user does not close T1 while an earlier committed steer is still unconsumed', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+  const { turn: t1 } = await client.request('turn/start', { threadId: id, clientUserMessageId: 'c-u1', input: [{ type: 'text', text: 'u1' }] });
+  rpc.emit({ type: 'agent_start' });
+  rpc.user('u1', 'u1');
+  const origRequest = rpc.request.bind(rpc);
+  rpc.request = async (type, params) => type === 'steer' ? { disposition: 'queued' } : origRequest(type, params);
+
+  // S1 commits to T1 before message_user runs, and has not been consumed by Pi yet.
+  assert.deepEqual(await client.request('turn/steer', { threadId: id, expectedTurnId: t1.id, clientUserMessageId: 'c-s1', input: [{ type: 'text', text: 's1' }] }), { turnId: t1.id });
+  rpc.message('a1', messageUserCall('m1', 'A'));
+  rpc.message('r1', messageUserResult('m1', 'A'));
+
+  // S2 arrives while S1 is still unconsumed: T1 must remain open so S1 keeps its T1 ownership and clientId.
+  assert.deepEqual(await client.request('turn/steer', { threadId: id, expectedTurnId: t1.id, clientUserMessageId: 'c-s2', input: [{ type: 'text', text: 's2' }] }), { turnId: t1.id });
+  assert.equal(protocol.active.get(id)?.turn.id, t1.id);
+  assert.equal(protocol.steerSplits.size, 0);
+
+  rpc.user('u-s1', 's1');
+  rpc.user('u-s2', 's2');
+  rpc.message('a2', messageUserCall('m2', 'B'));
+  rpc.message('r2', messageUserResult('m2', 'B'));
+  rpc.answer('a3', 'Done');
+  rpc.emit({ type: 'agent_settled' });
+  const { turn } = (await client.notification('turn/completed', params => params.turn.id === t1.id)).params;
+  assert.deepEqual(turn.items.map(i => [i.id, i.text]), [['m1', 'A\n\nB']]);
+  assert.equal(protocol.meta.entries['u-s1']?.turnId, t1.id);
+  assert.equal(protocol.meta.entries['u-s1']?.clientId, 'c-s1');
+  assert.equal(protocol.meta.entries['u-s2']?.turnId, t1.id);
+  assert.equal(protocol.meta.entries['u-s2']?.clientId, 'c-s2');
+  const turns = await client.turns(id, { sortDirection: 'asc' });
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0].items.filter(i => i.type === 'userMessage').map(i => [i.content[0].text, i.clientId]), [['u1', 'c-u1'], ['s1', 'c-s1'], ['s2', 'c-s2']]);
+  assert.deepEqual(turns[0].items.filter(i => i.phase === 'final_answer').map(i => [i.id, i.text]), [['m1', 'A\n\nB']]);
+});
+
+test('compaction_start during steerSplits gap preserves the split, updates T1 on late message_user, and allows fallback turn/start', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+  const { turn: t1 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u1' }] });
+  rpc.emit({ type: 'agent_start' });
+  rpc.user('u1', 'u1');
+  rpc.message('a1', messageUserCall('m1', 'A'));
+  rpc.message('r1', messageUserResult('m1', 'A'));
+
+  const steerRes = await client.raw('turn/steer', { threadId: id, expectedTurnId: t1.id, input: [{ type: 'text', text: 'u2' }] });
+  assert.equal(steerRes.error?.code, -32600);
+  assert.equal(protocol.steerSplits.has(id), true);
+
+  // Compaction and a late message_user(B) arrive during the steerSplits gap before fallback turn/start.
+  rpc.emit({ type: 'compaction_start' });
+  rpc.emit({ type: 'compaction_end', result: { summary: 's', firstKeptEntryId: 'u1' } });
+  assert.equal(protocol.steerSplits.has(id), true);
+  assert.equal(protocol.active.has(id), false);
+  rpc.message('a1b', messageUserCall('m1b', 'B'));
+  rpc.message('r1b', messageUserResult('m1b', 'B'));
+
+  // Fallback turn/start must succeed and steer Pi into T2.
+  const { turn: t2 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u2' }] });
+  assert.notEqual(t2.id, t1.id);
+  rpc.user('u2', 'u2');
+  rpc.message('a2', messageUserCall('m2', 'C'));
+  rpc.message('r2', messageUserResult('m2', 'C'));
+  rpc.answer('a3', 'Closing');
+  rpc.emit({ type: 'agent_settled' });
+  await client.notification('turn/completed', params => params.turn.id === t2.id);
+
+  assert.deepEqual(
+    client.records.filter(r => r.method === 'item/completed' && r.params.turnId === t1.id && r.params.item.phase === 'final_answer').map(r => [r.params.item.id, r.params.item.text]),
+    [['m1', 'A'], ['m1', 'A\n\nB']],
+  );
+  const turns = await client.turns(id, { sortDirection: 'asc' });
+  assert.deepEqual(
+    turns.map(turn => [turn.id, turn.status, turn.items.filter(i => i.phase === 'final_answer').map(i => [i.id, i.text])]),
+    [
+      [t1.id, 'completed', [['m1', 'A\n\nB']]],
+      [t2.id, 'completed', [['m2', 'C']]],
+    ],
+  );
+});
+
+test('Scenario X fallback turn/start binds T2 with queued follow-up and with template-expanded user text', async t => {
+  // Part A: low-priority follow-up already queued (pendingMessageCount > 0) does not skip phone steer.
+  {
+    const { protocol, rpc, client, id } = await setup(t);
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    const { turn: t1 } = await client.request('turn/start', { threadId: id, clientUserMessageId: 'c-u1', input: [{ type: 'text', text: 'u1' }] });
+    rpc.emit({ type: 'agent_start' });
+    rpc.user('u1', 'u1');
+    rpc.message('a1', messageUserCall('m1', 'A'));
+    rpc.message('r1', messageUserResult('m1', 'A'));
+
+    const steerRes = await client.raw('turn/steer', { threadId: id, expectedTurnId: t1.id, clientUserMessageId: 'c-phone', input: [{ type: 'text', text: 'urgent steer' }] });
+    assert.equal(steerRes.error?.code, -32600);
+
+    // Lower-priority followUp is queued in Pi (pendingMessageCount === 1); steer still runs ahead of it.
+    rpc.state.pendingMessageCount = 1;
+    const { turn: t2 } = await client.request('turn/start', { threadId: id, clientUserMessageId: 'c-phone', input: [{ type: 'text', text: 'urgent steer' }] });
+    rpc.user('u2', 'urgent steer');
+    rpc.message('a2', messageUserCall('m2', 'B'));
+    rpc.message('r2', messageUserResult('m2', 'B'));
+    rpc.answer('a3', 'Done');
+    rpc.emit({ type: 'agent_settled' });
+    const { turn: t2Done } = (await client.notification('turn/completed', params => params.turn.id === t2.id)).params;
+    assert.deepEqual(t2Done.items.map(i => [i.id, i.text]), [['m2', 'B']]);
+    assert.equal(protocol.meta.entries.u2?.turnId, t2.id);
+    assert.equal(protocol.meta.entries.u2?.clientId, 'c-phone');
+    const t2Live = client.records.filter(r => r.method === 'item/completed' && r.params.turnId === t2.id && r.params.item.phase === 'final_answer').map(r => [r.params.item.id, r.params.item.text]);
+    assert.deepEqual(t2Live, [['m2', 'B']]);
+  }
+  // Part B: Pi expands a /skill or prompt template so emitted user text differs from raw input; T2 still binds and streams live.
+  {
+    const { protocol, rpc, client, id } = await setup(t);
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    const { turn: t1 } = await client.request('turn/start', { threadId: id, clientUserMessageId: 'c-u1', input: [{ type: 'text', text: 'u1' }] });
+    rpc.emit({ type: 'agent_start' });
+    rpc.user('u1', 'u1');
+    rpc.message('a1', messageUserCall('m1', 'A'));
+    rpc.message('r1', messageUserResult('m1', 'A'));
+
+    const steerRes = await client.raw('turn/steer', { threadId: id, expectedTurnId: t1.id, clientUserMessageId: 'c-tpl', input: [{ type: 'text', text: '/review src/index.ts' }] });
+    assert.equal(steerRes.error?.code, -32600);
+    const { turn: t2 } = await client.request('turn/start', { threadId: id, clientUserMessageId: 'c-tpl', input: [{ type: 'text', text: '/review src/index.ts' }] });
+
+    // Pi expands the prompt template before emitting message_end(user).
+    rpc.user('u2', 'Expanded review template for src/index.ts');
+    rpc.message('a2', messageUserCall('m2', 'Review done'));
+    rpc.message('r2', messageUserResult('m2', 'Review done'));
+    rpc.answer('a3', 'Closing');
+    rpc.emit({ type: 'agent_settled' });
+    const { turn: t2Done } = (await client.notification('turn/completed', params => params.turn.id === t2.id)).params;
+    assert.deepEqual(t2Done.items.map(i => [i.id, i.text]), [['m2', 'Review done']]);
+    assert.equal(protocol.meta.entries.u2?.turnId, t2.id);
+    assert.equal(protocol.meta.entries.u2?.clientId, 'c-tpl');
+    const t2Live = client.records.filter(r => r.method === 'item/completed' && r.params.turnId === t2.id && r.params.item.phase === 'final_answer').map(r => [r.params.item.id, r.params.item.text]);
+    assert.deepEqual(t2Live, [['m2', 'Review done']]);
+    const turns = await client.turns(id, { sortDirection: 'asc' });
+    assert.deepEqual(
+      turns.map(turn => [turn.id, turn.status, turn.items.filter(i => i.type === 'userMessage').map(i => [i.content[0].text, i.clientId]), turn.items.filter(i => i.phase === 'final_answer').map(i => [i.id, i.text])]),
+      [
+        [t1.id, 'completed', [['u1', 'c-u1']], [['m1', 'A']]],
+        [t2.id, 'completed', [['Expanded review template for src/index.ts', 'c-tpl']], [['m2', 'Review done']]],
+      ],
+    );
+  }
+});
+
+test('in-flight T1 tool completes under T1 across steerSplits and awaitingSteerUser windows', async t => {
+  const { rpc, client, id } = await setup(t);
+  rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+  const { turn: t1 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u1' }] });
+  rpc.emit({ type: 'agent_start' });
+  rpc.user('u1', 'u1');
+  rpc.message('a1', {
+    role: 'assistant',
+    content: [
+      { type: 'toolCall', id: 'm1', name: 'message_user', arguments: { text: 'A' } },
+      { type: 'toolCall', id: 'bash1', name: 'bash', arguments: { command: 'echo ok' } },
+    ],
+    stopReason: 'toolUse',
+    timestamp: Date.now(),
+  });
+  rpc.message('r1', messageUserResult('m1', 'A'));
+  rpc.emit({ type: 'tool_execution_start', toolCallId: 'bash1', toolName: 'bash', args: { command: 'echo ok' } });
+
+  // turn/steer closes T1 while bash1 is still running.
+  const steerRes = await client.raw('turn/steer', { threadId: id, expectedTurnId: t1.id, input: [{ type: 'text', text: 'u2' }] });
+  assert.equal(steerRes.error?.code, -32600);
+
+  // Output update arrives during steerSplits gap; completion arrives during T2.awaitingSteerUser.
+  rpc.emit({ type: 'tool_execution_update', toolCallId: 'bash1', toolName: 'bash', partialResult: { content: [{ type: 'text', text: 'o' }] } });
+  const { turn: t2 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u2' }] });
+  rpc.emit({ type: 'tool_execution_end', toolCallId: 'bash1', toolName: 'bash', result: { content: [{ type: 'text', text: 'ok\n' }], details: { exitCode: 0 } }, isError: false });
+  rpc.message('r-bash1', { role: 'toolResult', toolCallId: 'bash1', toolName: 'bash', content: [{ type: 'text', text: 'ok\n' }], details: { exitCode: 0 }, isError: false, timestamp: Date.now() });
+
+  rpc.user('u2', 'u2');
+  rpc.message('a2', messageUserCall('m2', 'B'));
+  rpc.message('r2', messageUserResult('m2', 'B'));
+  rpc.answer('a3', 'Closing');
+  rpc.emit({ type: 'agent_settled' });
+  await client.notification('turn/completed', params => params.turn.id === t2.id);
+
+  const deltas = client.records.filter(r => r.method === 'item/commandExecution/outputDelta' && r.params.itemId === 'bash1').map(r => [r.params.turnId, r.params.delta]);
+  assert.deepEqual(deltas, [[t1.id, 'o'], [t1.id, 'k\n']]);
+  const completedBash = client.records.find(r => r.method === 'item/completed' && r.params.item.id === 'bash1');
+  assert.equal(completedBash?.params.turnId, t1.id);
+  assert.equal(completedBash?.params.item.status, 'completed');
+  assert.equal(completedBash?.params.item.aggregatedOutput, 'ok\n');
+  const turns = await client.turns(id, { sortDirection: 'asc' });
+  assert.deepEqual(
+    turns.map(turn => [turn.id, turn.status, turn.items.filter(i => i.phase === 'final_answer').map(i => [i.id, i.text])]),
+    [
+      [t1.id, 'completed', [['m1', 'A']]],
+      [t2.id, 'completed', [['m2', 'B']]],
+    ],
+  );
+  assert.equal(turns[0].items.find(i => i.id === 'bash1')?.status, 'completed');
+});
+
+test('split window handles sequential tool_execution_start and fails started split tools on process_exit', async t => {
+  // Part A: sequential tool starting during steerSplits completes under T1 during awaitingSteerUser.
+  {
+    const { rpc, client, id } = await setup(t);
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    const { turn: t1 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u1' }] });
+    rpc.emit({ type: 'agent_start' });
+    rpc.user('u1', 'u1');
+    rpc.message('a1', {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'm1', name: 'message_user', arguments: { text: 'A' } },
+        { type: 'toolCall', id: 'bash2', name: 'bash', arguments: { command: 'echo seq' } },
+      ],
+      stopReason: 'toolUse',
+      timestamp: Date.now(),
+    });
+    rpc.message('r1', messageUserResult('m1', 'A'));
+
+    const steerRes = await client.raw('turn/steer', { threadId: id, expectedTurnId: t1.id, input: [{ type: 'text', text: 'u2' }] });
+    assert.equal(steerRes.error?.code, -32600);
+
+    // bash2 starts AFTER T1 closed, inside steerSplits gap, then finishes inside T2.awaitingSteerUser.
+    rpc.emit({ type: 'tool_execution_start', toolCallId: 'bash2', toolName: 'bash', args: { command: 'echo seq' } });
+    const { turn: t2 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u2' }] });
+    rpc.emit({ type: 'tool_execution_end', toolCallId: 'bash2', toolName: 'bash', result: { content: [{ type: 'text', text: 'seq\n' }], details: { exitCode: 0 } }, isError: false });
+    rpc.message('r-bash2', { role: 'toolResult', toolCallId: 'bash2', toolName: 'bash', content: [{ type: 'text', text: 'seq\n' }], details: { exitCode: 0 }, isError: false, timestamp: Date.now() });
+    rpc.user('u2', 'u2');
+    rpc.message('a2', messageUserCall('m2', 'B'));
+    rpc.message('r2', messageUserResult('m2', 'B'));
+    rpc.answer('a3', 'Done');
+    rpc.emit({ type: 'agent_settled' });
+    await client.notification('turn/completed', params => params.turn.id === t2.id);
+
+    assert.equal(client.records.find(r => r.method === 'item/started' && r.params.item.id === 'bash2')?.params.turnId, t1.id);
+    const doneBash2 = client.records.find(r => r.method === 'item/completed' && r.params.item.id === 'bash2');
+    assert.equal(doneBash2?.params.turnId, t1.id);
+    assert.equal(doneBash2?.params.item.status, 'completed');
+    assert.equal(doneBash2?.params.item.aggregatedOutput, 'seq\n');
+  }
+  // Part B: process_exit during steerSplits and during T2.awaitingSteerUser fails started split tools under T1.
+  for (const afterStart of [false, true]) {
+    const { rpc, client, id } = await setup(t);
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    const { turn: t1 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u1' }] });
+    rpc.emit({ type: 'agent_start' });
+    rpc.user('u1', 'u1');
+    rpc.message('a1', {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'm1', name: 'message_user', arguments: { text: 'A' } },
+        { type: 'toolCall', id: 'bash-exit', name: 'bash', arguments: { command: 'sleep 10' } },
+      ],
+      stopReason: 'toolUse',
+      timestamp: Date.now(),
+    });
+    rpc.message('r1', messageUserResult('m1', 'A'));
+    rpc.emit({ type: 'tool_execution_start', toolCallId: 'bash-exit', toolName: 'bash', args: { command: 'sleep 10' } });
+
+    const steerRes = await client.raw('turn/steer', { threadId: id, expectedTurnId: t1.id, input: [{ type: 'text', text: 'u2' }] });
+    assert.equal(steerRes.error?.code, -32600);
+    if (afterStart) await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u2' }] });
+    const header = { type: 'session', version: 3, id, cwd: rpc.cwd, timestamp: new Date().toISOString() };
+    await writeFile(rpc.sessionFile, [header, ...rpc.entries].map(e => JSON.stringify(e)).join('\n') + '\n');
+    rpc.emit({ type: 'process_exit', code: 1 });
+
+    const failedBash = client.records.find(r => r.method === 'item/completed' && r.params.item.id === 'bash-exit');
+    assert.equal(failedBash?.params.turnId, t1.id, `afterStart: ${afterStart}`);
+    assert.equal(failedBash?.params.item.status, 'failed', `afterStart: ${afterStart}`);
+    // History read after process_exit must also converge uncompleted T1 tool items to failed.
+    const turns = await client.turns(id, { sortDirection: 'asc' });
+    assert.equal(turns[0].id, t1.id, `afterStart: ${afterStart}`);
+    assert.equal(turns[0].status, 'completed', `afterStart: ${afterStart}`);
+    assert.equal(turns[0].items.find(i => i.id === 'bash-exit')?.status, 'failed', `afterStart: ${afterStart}`);
+  }
+  // Part C: failed or invalid message_user in split window emits tool card under T1 matching history.
+  {
+    const { rpc, client, id } = await setup(t);
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    const { turn: t1 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u1' }] });
+    rpc.emit({ type: 'agent_start' });
+    rpc.user('u1', 'u1');
+    rpc.message('a1', messageUserCall('m1', 'A'));
+    rpc.message('r1', messageUserResult('m1', 'A'));
+
+    const steerRes = await client.raw('turn/steer', { threadId: id, expectedTurnId: t1.id, input: [{ type: 'text', text: 'u2' }] });
+    assert.equal(steerRes.error?.code, -32600);
+
+    // Failed message_user arrives during steerSplits gap; invalid non-string arrives during awaitingSteerUser.
+    rpc.message('a1-fail', messageUserCall('m-fail', 'oops'));
+    rpc.message('r1-fail', { role: 'toolResult', toolCallId: 'm-fail', toolName: 'message_user', content: [{ type: 'text', text: 'boom' }], isError: true, timestamp: Date.now() });
+    const { turn: t2 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u2' }] });
+    rpc.message('a1-bad', { role: 'assistant', content: [{ type: 'toolCall', id: 'm-bad', name: 'message_user', arguments: { text: 123 } }], stopReason: 'toolUse', timestamp: Date.now() });
+    rpc.message('r1-bad', { role: 'toolResult', toolCallId: 'm-bad', toolName: 'message_user', content: [{ type: 'text', text: 'bad' }], details: { toUser: { text: 123 } }, isError: false, timestamp: Date.now() });
+
+    rpc.user('u2', 'u2');
+    rpc.message('a2', messageUserCall('m2', 'B'));
+    rpc.message('r2', messageUserResult('m2', 'B'));
+    rpc.answer('a3', 'Done');
+    rpc.emit({ type: 'agent_settled' });
+    await client.notification('turn/completed', params => params.turn.id === t2.id);
+
+    for (const [cid, expectedArgs] of [['m-fail', { text: 'oops' }], ['m-bad', { text: 123 }]]) {
+      const started = client.records.find(r => r.method === 'item/started' && r.params.item.id === cid);
+      const completed = client.records.find(r => r.method === 'item/completed' && r.params.item.id === cid);
+      assert.equal(started?.params.turnId, t1.id);
+      assert.equal(completed?.params.turnId, t1.id);
+      assert.equal(completed?.params.item.type, 'dynamicToolCall');
+      assert.deepEqual(completed?.params.item.arguments, expectedArgs);
+    }
+    const turns = await client.turns(id, { sortDirection: 'asc' });
+    assert.deepEqual(
+      turns[0].items.filter(i => ['m-fail', 'm-bad'].includes(i.id)).map(i => [i.id, i.type, i.arguments]),
+      [['m-fail', 'dynamicToolCall', { text: 'oops' }], ['m-bad', 'dynamicToolCall', { text: 123 }]],
+    );
+  }
+  // Part D: visible custom notices arriving during steerSplits and awaitingSteerUser emit under T1 matching history.
+  {
+    const { rpc, client, id } = await setup(t);
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    const { turn: t1 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u1' }] });
+    rpc.emit({ type: 'agent_start' });
+    rpc.user('u1', 'u1');
+    rpc.message('a1', messageUserCall('m1', 'A'));
+    rpc.message('r1', messageUserResult('m1', 'A'));
+
+    const steerRes = await client.raw('turn/steer', { threadId: id, expectedTurnId: t1.id, input: [{ type: 'text', text: 'u2' }] });
+    assert.equal(steerRes.error?.code, -32600);
+
+    rpc.notice('n-gap', { customType: 'ext-note', content: 'Gap notice' });
+    const { turn: t2 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u2' }] });
+    rpc.notice('n-wait', { customType: 'ext-note', content: 'Wait notice' });
+
+    rpc.user('u2', 'u2');
+    rpc.message('a2', messageUserCall('m2', 'B'));
+    rpc.message('r2', messageUserResult('m2', 'B'));
+    rpc.answer('a3', 'Done');
+    rpc.emit({ type: 'agent_settled' });
+    await client.notification('turn/completed', params => params.turn.id === t2.id);
+
+    const liveNotices = client.records.filter(r => r.method === 'item/completed' && r.params.turnId === t1.id && r.params.item.phase === 'commentary' && /notice/.test(r.params.item.text)).map(r => r.params.item.text);
+    assert.deepEqual(liveNotices, ['Gap notice', 'Wait notice']);
+    const turns = await client.turns(id, { sortDirection: 'asc' });
+    const histNotices = turns[0].items.filter(i => i.phase === 'commentary' && /notice/.test(i.text)).map(i => i.text);
+    assert.deepEqual(histNotices, liveNotices);
+  }
 });
