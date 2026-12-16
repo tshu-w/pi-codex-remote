@@ -11,14 +11,15 @@ async function sessionPath(file) {
 
 const refreshCmds = new Set(['fork', 'clone', 'switch_session', 'new_session', 'set_model', 'set_thinking_level', 'set_session_name']);
 const countedRoles = new Set(['user', 'assistant', 'toolResult', 'custom', 'system']);
+const compactionAware = new Set(['prompt', 'compact']);
 const stateFlags = { agent_start: ['isStreaming', true], agent_settled: ['isStreaming', false], compaction_start: ['isCompacting', true], compaction_end: ['isCompacting', false] };
 const missingError = file => new Error(`Pi session history is no longer on disk: ${file}. Refresh the history list; restore the file locally before retrying if needed.`);
 
 export class RpcSession {
-  constructor(child, { cwd, ephemeral = false, requestTimeoutMs, shutdownTimeoutMs, onState, onClose }) {
+  constructor(child, { cwd, ephemeral = false, requestTimeoutMs, compactionTimeoutMs = 15 * 60_000, shutdownTimeoutMs, onState, onClose }) {
     Object.assign(this, {
-      child, cwd, ephemeral, state: {}, initializing: true, pending: new Map(), listeners: new Set(),
-      nextId: 0, eventSeq: 0, eventSeqAt: new WeakMap(), messageEnds: 0, messageEndsAt: new WeakMap(), requestTimeoutMs, shutdownTimeoutMs, onState, stderr: '',
+      child, cwd, ephemeral, state: {}, compacting: false, initializing: true, pending: new Map(), listeners: new Set(),
+      nextId: 0, eventSeq: 0, eventSeqAt: new WeakMap(), messageEnds: 0, messageEndsAt: new WeakMap(), requestTimeoutMs, compactionTimeoutMs, shutdownTimeoutMs, onState, stderr: '',
     });
     let fragments = [];
     child.stdout.setEncoding('utf8');
@@ -85,6 +86,14 @@ export class RpcSession {
     if (stateFlags[r.type]) this.state[stateFlags[r.type][0]] = stateFlags[r.type][1];
     else if (r.type === 'session_info_changed') this.state.sessionName = r.name;
     else if (r.type === 'thinking_level_changed') this.state.thinkingLevel = r.level;
+    if (r.type === 'compaction_start' || r.type === 'compaction_end') {
+      const compacting = this.compacting = r.type === 'compaction_start';
+      for (const p of this.pending.values()) {
+        if (!compactionAware.has(p.type) || p.compacting === compacting) continue;
+        p.compacting = compacting;
+        this.arm(p, compacting ? Math.max(p.timeoutMs, this.compactionTimeoutMs) : p.timeoutMs);
+      }
+    }
     for (const l of this.listeners) l(r);
   }
 
@@ -106,13 +115,19 @@ export class RpcSession {
     if (this.closing) throw new Error('Pi RPC session is closing');
     const id = params.id ?? `remote-${++this.nextId}`;
     const data = await new Promise((res, rej) => {
-      const timer = setTimeout(() => { this.fail(new Error('Pi did not respond in time. The action may have run; check the thread before retrying.')); void this.close(); }, timeoutMs);
-      this.pending.set(id, { type, resolve: res, reject: rej, timer });
+      const p = { type, resolve: res, reject: rej, timeoutMs, compacting: compactionAware.has(type) && this.compacting };
+      this.pending.set(id, p);
+      this.arm(p, p.compacting ? Math.max(timeoutMs, this.compactionTimeoutMs) : timeoutMs);
       this.send({ ...params, id, type }).catch(e => this.fail(e));
     });
     if (type === 'get_state') await this.onState(this);
     else if (refreshCmds.has(type) && !data?.cancelled) await this.refresh();
     return data;
+  }
+
+  arm(p, ms) {
+    clearTimeout(p.timer);
+    p.timer = setTimeout(() => { this.fail(new Error('Pi did not respond in time. The action may have run; check the thread before retrying.')); void this.close(); }, ms);
   }
 
   refresh() { return this.request('get_state'); }
@@ -129,8 +144,8 @@ export class RpcSession {
 }
 
 export class Sessions {
-  constructor({ command = 'pi', args = [], hosted, requestTimeoutMs = 120000, shutdownTimeoutMs = 5000 } = {}) {
-    Object.assign(this, { command, args, hosted, requestTimeoutMs, shutdownTimeoutMs, paths: new Map(), aliases: new Map(), persistedPaths: new Map(), opening: new Map(), sessions: new Set() });
+  constructor({ command = 'pi', args = [], hosted, requestTimeoutMs = 120000, compactionTimeoutMs, shutdownTimeoutMs = 5000 } = {}) {
+    Object.assign(this, { command, args, hosted, requestTimeoutMs, compactionTimeoutMs, shutdownTimeoutMs, paths: new Map(), aliases: new Map(), persistedPaths: new Map(), opening: new Map(), sessions: new Set() });
   }
 
   async open(options = {}) {
@@ -169,7 +184,7 @@ export class Sessions {
     });
     const drop = (m, rpc) => { for (const [k, v] of m) if (v === rpc) m.delete(k); };
     const session = new RpcSession(child, {
-      cwd: resolve(cwd), ephemeral, requestTimeoutMs: this.requestTimeoutMs, shutdownTimeoutMs: this.shutdownTimeoutMs,
+      cwd: resolve(cwd), ephemeral, requestTimeoutMs: this.requestTimeoutMs, compactionTimeoutMs: this.compactionTimeoutMs, shutdownTimeoutMs: this.shutdownTimeoutMs,
       onState: async rpc => {
         drop(this.paths, rpc);
         if (!rpc.sessionFile) return;

@@ -61,3 +61,64 @@ test('a failed session stops its Pi', async t => {
   child.emit('close', 0, null);
   await rpc.closing;
 });
+
+test('prompt and compact outlast requestTimeoutMs only while Pi compacts', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const session = () => {
+    const { child, rpc } = fakeRpc(t, { requestTimeoutMs: 30, compactionTimeoutMs: 150 });
+    const write = record => { child.stdout.write(`${JSON.stringify(record)}\n`); return flush(); };
+    const request = (type, params) => {
+      const status = { state: 'pending' };
+      rpc.request(type, params).then(data => Object.assign(status, { state: 'resolved', data }), e => Object.assign(status, { state: 'rejected', error: e.message }));
+      return status;
+    };
+    return { request, event: type => write({ type }), respond: (id, data) => write({ type: 'response', id, success: true, data }) };
+  };
+  const after = async (ms, status, state) => { t.mock.timers.tick(ms); await flush(); assert.equal(status.state, state); };
+
+  // Once a compaction that outlasted requestTimeoutMs ends, prompts get requestTimeoutMs again.
+  let s = session();
+  const answered = s.request('prompt', { message: 'a' }), stuck = s.request('prompt', { message: 'b' });
+  await s.event('compaction_start');
+  await after(60, stuck, 'pending');
+  await s.event('compaction_end');
+  await s.respond('remote-1', { disposition: 'started' });
+  assert.deepEqual(answered.data, { disposition: 'started' });
+  await after(29, stuck, 'pending');
+  await after(1, stuck, 'rejected');
+  assert.match(stuck.error, /did not respond in time/);
+
+  // A stray compaction_end does not extend a prompt, nor a repeated compaction_start its limit.
+  s = session();
+  const prompt = s.request('prompt', { message: 'a' });
+  await after(20, prompt, 'pending');
+  await s.event('compaction_end');
+  await after(10, prompt, 'rejected');
+  s = session();
+  const compact = s.request('compact');
+  await s.event('compaction_start');
+  await after(100, compact, 'pending');
+  await s.event('compaction_start');
+  await after(50, compact, 'rejected');
+
+  // A prompt sent during compaction starts with compactionTimeoutMs; other requests keep requestTimeoutMs.
+  s = session();
+  await s.event('compaction_start');
+  const late = s.request('prompt', { message: 'a' });
+  await after(149, late, 'pending');
+  await after(1, late, 'rejected');
+  s = session();
+  const state = s.request('get_state');
+  await after(10, state, 'pending');
+  await s.event('compaction_start');
+  await after(20, state, 'rejected');
+
+  // Pi reports isCompacting during tree navigation too, which ends without compaction_end.
+  s = session();
+  const navigating = s.request('get_state');
+  await s.respond('remote-1', { isCompacting: true });
+  assert.deepEqual(navigating.data, { isCompacting: true });
+  const navPrompt = s.request('prompt', { message: 'a' });
+  await after(30, navPrompt, 'rejected');
+});
