@@ -134,7 +134,7 @@ const SCENARIOS = {
       { type: 'assistant_calls', id: 'a3', calls: [{ id: 'mu2', text: 'MU2' }] },
       { type: 'exec_end', id: 'mu2', text: 'MU2' },
       { type: 'tool_result', id: 'r2', callId: 'mu2', text: 'MU2' },
-      { type: 'assistant_stop', id: 'a4', text: 'trailing commentary' },
+      { type: 'assistant_stop', id: 'a4', text: 'trailing internal text' },
     ],
   },
 };
@@ -291,8 +291,7 @@ function applyStep(n, st, mutateBug) {
   if (st.type === 'assistant_stop') {
     const msg = { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: st.text }] };
     appendEntry(n.entries, st.id, msg);
-    const phase = n.capable ? 'commentary' : completedTextPhase(msg, 0, 0);
-    if (phase === 'final_answer' && st.text.trim()) {
+    if (!n.capable && completedTextPhase(msg, 0, 0) === 'final_answer' && st.text.trim()) {
       curLiveTurn(n).answers.push({ id: `${st.id}:0`, text: st.text });
     }
     return;

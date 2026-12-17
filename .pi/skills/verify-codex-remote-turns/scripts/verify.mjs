@@ -6,7 +6,7 @@ import { runJoinModel } from './join-model.mjs';
 import { runQuietModel } from './quiet-model.mjs';
 import { runProjectionModel } from './projection-model.mjs';
 
-const SYNC_COMMIT = '96dfb9c+working-tree';
+const SYNC_COMMIT = '948b135';
 const runMutations = process.argv.includes('--mutations');
 
 // Open findings in the current code. A run lists the invariants each finding breaks there:
@@ -140,7 +140,9 @@ const mutations = [
 
   // ---- quiet-turns
   { run: quiet('cold-first-turn'), mutateBug: 'revealBeforeLoadoutKnown', expect: 'Inv_QuietDispositionStable' },
+  { run: quiet('cold-first-turn'), mutateBug: 'keepHiddenTextOnResolve', expect: 'Inv_QuietDispositionStable' },
   { run: quiet('hosts'), mutateBug: 'foldIntoFailedHost', expect: 'Inv_QuietDispositionStable' },
+  { run: quiet('hosts'), mutateBug: 'showEmptyQuietTurnWithoutHost', expect: 'Inv_QuietDispositionStable' },
   { run: quiet('loadout-toggle'), mutateBug: 'foldAcrossLoadoutChange', expect: 'Inv_QuietDispositionStable' },
   { run: quiet('interrupt-across-stop'), mutateBug: 'interruptOverridesStop', expect: 'Inv_QuietDispositionStable' },
   { run: quiet('takeover-and-handled'), mutateBug: 'takeoverSkipsFinishingWait', expect: 'Inv_QuietDispositionStable' },

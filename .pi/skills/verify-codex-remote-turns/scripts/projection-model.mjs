@@ -20,11 +20,11 @@ const clone = (s) => JSON.parse(JSON.stringify(s));
 const mkEntry = (id, parentId, message) => ({ id, parentId, type: 'message', timestamp: TS, message });
 
 const CHUNKS = [
-  // 0: system loadout + user1 + assistant commentary + message_user A
+  // 0: system loadout + user1 + hidden assistant text + message_user A
   [
     mkEntry('sys0', null, { role: 'system', toolsAdded: [{ name: 'message_user' }] }),
     mkEntry('u1', 'sys0', { role: 'user', content: 'alpha request' }),
-    mkEntry('a1', 'u1', { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'text', text: 'secret-commentary' }, { type: 'toolCall', id: 'muA', name: 'message_user', arguments: { text: 'needle-one [hello](https://example.com) world' } }] }),
+    mkEntry('a1', 'u1', { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'text', text: 'secret-text' }, { type: 'toolCall', id: 'muA', name: 'message_user', arguments: { text: 'needle-one [hello](https://example.com) world' } }] }),
     mkEntry('rA', 'a1', { role: 'toolResult', toolCallId: 'muA', toolName: 'message_user', isError: false, details: { toUser: { text: 'needle-one [hello](https://example.com) world' } }, content: [{ type: 'text', text: 'needle-one [hello](https://example.com) world' }] }),
   ],
   // 1: message_user B + assistant stop + steer user message
@@ -35,10 +35,10 @@ const CHUNKS = [
     mkEntry('u1b', 'a3', { role: 'user', content: 'delta steer' }),
     mkEntry('a3b', 'u1b', { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'after-steer' }] }),
   ],
-  // 2: quiet external turn (notice + assistant commentary stop) -> folds into Turn 1
+  // 2: quiet external turn (notice + assistant thinking & hidden text stop) -> folds into Turn 1
   [
     { id: 'n1', parentId: 'a3b', type: 'custom_message', customType: 'notice', display: true, timestamp: TS, content: 'bg check' },
-    mkEntry('q1', 'n1', { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'quiet-note' }] }),
+    mkEntry('q1', 'n1', { role: 'assistant', stopReason: 'stop', content: [{ type: 'thinking', thinking: 'quiet-thought' }, { type: 'text', text: 'quiet-note' }] }),
   ],
   // 3: Turn 2 with user + stop (no message_user yet) + steer + message_user C + pi-agents-agent custom entry
   [
@@ -275,13 +275,16 @@ export function runProjectionModel({ mutateBug = null } = {}) {
             }
           }
 
-          // Commentary in a message_user-capable session must NOT match searchOccurrences or global searchableText.
-          for (const hidden of ['secret-commentary', 'hidden-stop', 'quiet-note']) {
+          // Plain assistant text in a message_user-capable session stays hidden from projected turns, searchOccurrences, and global searchableText.
+          for (const hidden of ['secret-text', 'hidden-stop', 'quiet-note']) {
+            if (inc.some((t) => t.items.some((i) => i.type === 'agentMessage' && i.text?.includes(hidden)))) {
+              return `projected turn leaked hidden assistant text "${hidden}"`;
+            }
             if (searchOccurrences(inc, hidden, mutateBug).length > 0) {
-              return `searchOccurrences leaked hidden commentary "${hidden}"`;
+              return `searchOccurrences leaked hidden assistant text "${hidden}"`;
             }
             if (globalText.includes(hidden)) {
-              return `global searchableText leaked hidden commentary "${hidden}"`;
+              return `global searchableText leaked hidden assistant text "${hidden}"`;
             }
           }
 

@@ -70,8 +70,8 @@ const SCENARIOS = {
     mode: 'toggle',
   },
   'hosts': {
-    // Tests no-host, consecutive quiet turns Q1+Q2, and failed previous turn F.
-    hostCases: ['no-host', 'consecutive-quiet', 'failed-prev'],
+    // Tests no-host, empty-no-host (only hidden plain text), consecutive quiet turns Q1+Q2, and failed previous turn F.
+    hostCases: ['no-host', 'empty-no-host', 'consecutive-quiet', 'failed-prev'],
     mode: 'hosts',
   },
   'takeover-and-handled': {
@@ -123,17 +123,25 @@ export function runQuietModel({ scenario = 'cold-first-turn', mutateBug = null }
         const liveStatus = asStatus ?? (a.interrupted ? 'interrupted' : 'completed');
         const historyStatus = a.stopReason === 'aborted' ? 'interrupted' : 'completed';
         const liveTurnObj = { id: a.id, status: liveStatus, items: [...a.items] };
-        const histTurnObj = { id: a.id, status: historyStatus, items: [...a.items] };
+        const histItems = a.endCapable ? a.items.filter((it) => it.type !== 'agentMessage') : [...a.items];
+        const histTurnObj = { id: a.id, status: historyStatus, items: histItems };
         const isQuiet = mutateBug === 'foldAcrossLoadoutChange'
           ? (a.stopReason === 'stop' && Boolean(a.endCapable || a.startCapable))
           : Boolean(a.quiet);
         const foldable = a.deferred && !a.interrupted && canFoldQuietTurn(liveTurnObj, isQuiet);
         const hostId = foldable ? hostIdFor(n.historyTurns, n.historyQuiet, mutateBug) : null;
 
-        n.historyTurns.push(histTurnObj);
-        n.historyQuiet.push(Boolean(a.startCapable && a.endCapable && a.stopReason === 'stop'));
+        // Mirrors projectHistory's shown(t): omit a completed message_user turn with no visible items.
+        const histShown = histTurnObj.items.length > 0 || histTurnObj.status === 'failed' || histTurnObj.status === 'interrupted' || !a.startCapable;
+        if (histShown) {
+          n.historyTurns.push(histTurnObj);
+          n.historyQuiet.push(Boolean(a.startCapable && a.endCapable && a.stopReason === 'stop'));
+        }
 
-        if (hostId) {
+        // Mirrors finishNotification: a deferred turn with nothing to show (not interrupted/failed) drops via foldTurn.
+        if (mutateBug !== 'showEmptyQuietTurnWithoutHost' && a.deferred && !a.interrupted && liveStatus !== 'failed' && liveTurnObj.items.length === 0) {
+          // foldTurn with no items: nothing appended, no turn emitted.
+        } else if (hostId) {
           // foldTurn: items append to host in liveTurns without a new turn.
           const host = n.liveTurns.find((t) => t.id === hostId);
           if (host) host.items.push(...liveTurnObj.items);
@@ -168,10 +176,12 @@ export function runQuietModel({ scenario = 'cold-first-turn', mutateBug = null }
           step('Pi: message_end assistant (stop)', (n) => {
             const na = n.active;
             na.stopReason = 'stop';
-            // While startCapable is unknown, phase is provisionally commentary unless mutated.
-            const phase = na.priorResolved ? (na.startCapable ? 'commentary' : 'final_answer') : 'commentary';
-            na.items.push({ type: 'agentMessage', id: 'a1', phase, text: 'hello' });
-            if (phase === 'final_answer') { na.answered = true; na.deferred = false; }
+            // While startCapable is unknown, plain text is provisionally held (deferred); once
+            // message_user capability is known, hideText() skips plain text in message_user mode.
+            if (!na.priorResolved || !na.startCapable) {
+              na.items.push({ type: 'agentMessage', id: 'a1', phase: 'final_answer', text: 'hello' });
+              if (na.priorResolved) { na.answered = true; na.deferred = false; }
+            }
             if (mutateBug === 'revealBeforeLoadoutKnown' && !na.priorResolved) {
               na.deferred = false;
               n.ghost.prematureReveal = true;
@@ -185,7 +195,12 @@ export function runQuietModel({ scenario = 'cold-first-turn', mutateBug = null }
             na.priorResolved = true;
             na.startCapable = na.histCapable;
             na.endCapable = na.histCapable;
-            if (!na.startCapable) {
+            if (na.startCapable) {
+              // Mirrors dropText(): withdraw plain text provisionally held while loadout was unknown.
+              if (mutateBug !== 'keepHiddenTextOnResolve') {
+                na.items = na.items.filter((it) => it.type !== 'agentMessage');
+              }
+            } else {
               for (const it of na.items) if (it.type === 'agentMessage') it.phase = 'final_answer';
               if (na.items.length) na.answered = true;
               na.deferred = false;
@@ -233,12 +248,10 @@ export function runQuietModel({ scenario = 'cold-first-turn', mutateBug = null }
           step('Pi: message_end assistant (stop)', (n) => {
             const na = n.active;
             na.stopReason = 'stop';
-            // For `remove`, assistant stops with empty text (unanswered, stays deferred) so only the
-            // startCapable && endCapable guard prevents folding; for `add`, assistant emits commentary.
-            const text = s.branch === 'remove' ? '' : 'status';
-            const phase = na.endCapable ? 'commentary' : 'final_answer';
-            na.items.push({ type: 'agentMessage', id: 'a1', phase, text });
-            if (phase === 'final_answer' && text.trim()) { na.answered = true; na.deferred = false; }
+            // Plain text is hidden in message_user mode; model a visible non-answer reasoning step
+            // so both `add` (not deferred) and `remove` (deferred, unanswered) stay non-empty and
+            // only the startCapable && endCapable guard prevents folding.
+            na.items.push({ type: 'reasoning', id: 'r1', summary: ['status'] });
             na.quiet = Boolean(na.startCapable && na.endCapable);
           });
         }
@@ -257,7 +270,7 @@ export function runQuietModel({ scenario = 'cold-first-turn', mutateBug = null }
           for (const hc of spec.hostCases) {
             step(`init host case: ${hc}`, (n) => {
               n.branch = hc;
-              const prior = hc === 'no-host' ? [] : hc === 'failed-prev' ? [FAILED_HOST] : [HOST_TURN];
+              const prior = (hc === 'no-host' || hc === 'empty-no-host') ? [] : hc === 'failed-prev' ? [FAILED_HOST] : [HOST_TURN];
               n.historyTurns = clone(prior);
               n.historyQuiet = prior.map(() => false);
               n.liveTurns = clone(prior);
@@ -268,10 +281,11 @@ export function runQuietModel({ scenario = 'cold-first-turn', mutateBug = null }
         }
         if (s.phase === 'q1') {
           step('Q1: quiet turn runs and settles', (n) => {
+            const items = n.branch === 'empty-no-host' ? [] : [{ type: 'reasoning', id: 'q1r', summary: ['quiet 1'] }];
             n.active = {
               id: 'Q1', deferred: true, startCapable: true, endCapable: true,
               stopReason: 'stop', quiet: true, interrupted: false, finishing: false,
-              hasUser: false, answered: false, items: [{ type: 'agentMessage', id: 'q1a', phase: 'commentary', text: 'quiet 1' }],
+              hasUser: false, answered: false, items,
             };
             finalizeActive(n);
             n.phase = n.branch === 'consecutive-quiet' ? 'q2' : 'done';
@@ -282,7 +296,7 @@ export function runQuietModel({ scenario = 'cold-first-turn', mutateBug = null }
             n.active = {
               id: 'Q2', deferred: true, startCapable: true, endCapable: true,
               stopReason: 'stop', quiet: true, interrupted: false, finishing: false,
-              hasUser: false, answered: false, items: [{ type: 'agentMessage', id: 'q2a', phase: 'commentary', text: 'quiet 2' }],
+              hasUser: false, answered: false, items: [{ type: 'reasoning', id: 'q2r', summary: ['quiet 2'] }],
             };
             finalizeActive(n);
             n.phase = 'done';
@@ -301,7 +315,7 @@ export function runQuietModel({ scenario = 'cold-first-turn', mutateBug = null }
             n.active = {
               id: 'Q1', deferred: true, startCapable: true, endCapable: true,
               stopReason: null, quiet: false, interrupted: false, finishing: false,
-              hasUser: false, answered: false, items: [{ type: 'agentMessage', id: 'q1a', phase: 'commentary', text: 'thinking' }],
+              hasUser: false, answered: false, items: [{ type: 'reasoning', id: 'q1r', summary: ['thinking'] }],
             };
             n.phase = 'running';
           });
@@ -372,7 +386,7 @@ export function runQuietModel({ scenario = 'cold-first-turn', mutateBug = null }
             n.active = {
               id: 'Q1', deferred: true, startCapable: true, endCapable: true,
               stopReason: 'toolUse', quiet: false, interrupted: false, finishing: false,
-              hasUser: false, answered: false, items: [{ type: 'agentMessage', id: 'q1a', phase: 'commentary', text: 'working' }],
+              hasUser: false, answered: false, items: [{ type: 'reasoning', id: 'q1r', summary: ['working'] }],
             };
             n.phase = 'toolUse';
           });
@@ -426,7 +440,7 @@ export function runQuietModel({ scenario = 'cold-first-turn', mutateBug = null }
               { id: 'rH', parentId: 'aH0', type: 'message', timestamp: TS, message: { role: 'toolResult', toolCallId: 'muH', toolName: 'message_user', isError: false, details: { toUser: { text: 'host answer' } }, content: [{ type: 'text', text: 'host answer' }] } },
               { id: 'aH1', parentId: 'rH', type: 'message', timestamp: TS, message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'done' }] } },
               { id: 'nQ1', parentId: 'aH1', type: 'custom_message', customType: 'notice', display: true, timestamp: TS, content: 'bg tick' },
-              { id: 'aQ1', parentId: 'nQ1', type: 'message', timestamp: TS, message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'quiet check' }] } },
+              { id: 'aQ1', parentId: 'nQ1', type: 'message', timestamp: TS, message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'thinking', thinking: 'quiet check' }, { type: 'text', text: 'hidden internal note' }] } },
               { id: 'sys1', parentId: 'aQ1', type: 'message', timestamp: TS, message: { role: 'system', toolsRemoved: [{ name: 'message_user' }] } },
             ];
             n.phase = 'pre-join';
@@ -487,7 +501,7 @@ export function runQuietModel({ scenario = 'cold-first-turn', mutateBug = null }
             const expected = spec.mode === 'join-stop-removed'
               ? (() => { const h = projectHistory(s.entries); return foldQuietTurns(h.turns, h.quiet, null); })()
               : coldReread(s.historyTurns, s.historyQuiet);
-            const norm = (ts) => JSON.stringify(ts.map((t) => ({ id: t.id, status: t.status, items: t.items.map((i) => [i.id, i.phase ?? null]) })));
+            const norm = (ts) => JSON.stringify(ts.map((t) => ({ id: t.id, status: t.status, items: t.items.map((i) => [i.id, i.type, i.phase ?? null]) })));
             if (norm(s.liveTurns) !== norm(expected)) {
               return `live disposition ${norm(s.liveTurns)} != cold re-read ${norm(expected)}`;
             }
