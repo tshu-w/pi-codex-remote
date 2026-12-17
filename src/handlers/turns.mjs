@@ -128,7 +128,8 @@ export const turnsMethods = {
     };
     this.active.set(rpc.id, active);
     // In a session that speaks through message_user (or whose loadout is not yet known), a turn no user started waits to show
-    // once it answers or the user joins it; if it answers nothing, its items show in the latest turn that answered (finish).
+    // once it answers or the user joins it; if it answers nothing, its items show in the latest turn that answered (finish),
+    // and with nothing to show it never shows.
     if (defer && (startCapable === undefined || startCapable)) { active.deferred = []; this.waiting.set(turnId, active); }
     this.turnHolds.get(rpc.id)?.turns.push({ id: turnId });
     if (notify) {
@@ -154,6 +155,17 @@ export const turnsMethods = {
     const first = (await this.rpcEntries(active.rpc)).entries.find(e => active.priorEntries && !active.priorEntries.has(e.id) && (!active.endEntries || active.endEntries.has(e.id)));
     const prev = first && (await this.turnsBefore(active.rpc.id, first.id)).at(-1);
     return quietHost(prev) ? prev.id : undefined;
+  },
+
+  /** Withdraws the plain text items a waiting turn holds in `blocks`. */
+  dropText(active, blocks) {
+    for (const [idx, item] of blocks) {
+      if (item.type !== 'agentMessage') continue;
+      blocks.delete(idx); active.started.delete(item.id); active.completed.delete(item.id);
+      const i = active.turn.items.indexOf(item);
+      if (i >= 0) active.turn.items.splice(i, 1);
+      if (active.deferred) active.deferred = active.deferred.filter(([, p]) => (p.item?.id ?? p.itemId) !== item.id);
+    }
   },
 
   finishSafe(active) { void this.finish(active).catch(e => { active.error = e.message; this.finishNotification(active); }); },
@@ -398,11 +410,14 @@ export const turnsMethods = {
         const turnLoadout = startLoadout.clone();
         const snapSeq = rpc.eventSeqAt?.get(snap) ?? (rpc.eventSeq ?? 0);
         let mi = 0, stopQuiet;
+        // Plain text the turn held while its loadout was unknown shows only outside message_user sessions.
+        const dropText = blocks => this.dropText(active, blocks);
         const applyAssistant = (blocks, msg) => {
           const lastText = (msg.content ?? []).findLastIndex(c => c.type === 'text');
+          if (turnLoadout.capable) dropText(blocks);
           for (const [idx, item] of blocks) {
             if (item.type !== 'agentMessage') continue;
-            const phase = turnLoadout.capable ? 'commentary' : completedTextPhase(msg, idx, lastText);
+            const phase = completedTextPhase(msg, idx, lastText);
             item.phase = phase;
             for (const [, params] of active.deferred ?? []) if (params.item?.id === item.id) params.item.phase = phase;
           }
@@ -425,6 +440,7 @@ export const turnsMethods = {
           else turnLoadout.see(entry.msg);
         }
         active.pendingTimeline = undefined;
+        if (active.inMessage && turnLoadout.capable) dropText(active.blocks);
         if (active.stopReason === 'stop') active.quiet = mi === active.messages.length && stopQuiet !== undefined ? stopQuiet : Boolean(active.startCapable && rpc.loadout?.capable);
         if (!active.finished && (!active.startCapable || answered(active.turn.items) || active.turn.items.some(i => i.type === 'userMessage'))) this.showTurn(active);
       }
@@ -529,7 +545,10 @@ export const turnsMethods = {
         }
         const active = joined = Object.assign(
           this.startOperationTurn(rpc, undefined, turnId, { users, defer: !hasVisibleOrigin, startCapable }),
-          { external: true, priorEntries, messages, observedUsers: users.length, messageIndex: maxMsgIndex, answered: turnAnswered, stopReason: answer?.message.stopReason, quiet: turnQuiet },
+          { external: true, priorEntries, messages, observedUsers: users.length, messageIndex: maxMsgIndex, answered: turnAnswered, stopReason: answer?.message.stopReason, quiet: turnQuiet,
+            // As message_end would have set them.
+            error: answer?.message.stopReason === 'error' ? answer.message.errorMessage || 'Pi model request failed' : undefined,
+            modelError: answer?.message.stopReason === 'error', interrupted: turnAnswered && answer.message.stopReason === 'aborted' },
         );
         if (notices.length) active.notices = notices;
         for (const id of completed) active.completed.add(id);
@@ -690,6 +709,8 @@ export const turnsMethods = {
     }
     let active = this.active.get(rpc.id);
     const phase = b => rpc.loadout?.capable ? 'commentary' : textPhase(b);
+    // A session that speaks through message_user shows no plain text; a waiting turn whose loadout is unknown holds it until known.
+    const hideText = () => rpc.loadout?.capable && (active.startCapable !== undefined || !active.deferred);
     const seeLoadout = m => {
       (rpc.loadout ??= messageUserLoadout()).see(m);
       if (rpc.loadoutFromHistory) rpc.loadoutEvents = (rpc.loadoutEvents ?? 0) + 1;
@@ -909,6 +930,7 @@ export const turnsMethods = {
             continue;
           }
           if (c.type !== 'text' && c.type !== 'thinking') continue;
+          if (c.type === 'text' && hideText()) continue;
           const item = ensureBlock(idx, c.type === 'thinking', c);
           if (c.type === 'text') {
             item.text = c.text;
@@ -952,7 +974,7 @@ export const turnsMethods = {
       }
     } else if (event.type === 'message_update') {
       const u = event.assistantMessageEvent, thinking = u.type.startsWith('thinking_');
-      if (!thinking && !u.type.startsWith('text_')) return;
+      if (!thinking && (!u.type.startsWith('text_') || hideText())) return;
       const partial = u.partial?.content?.[u.contentIndex], item = ensureBlock(u.contentIndex, thinking, partial);
       if (!thinking) item.phase = phase(partial);
       if (u.type.endsWith('_delta')) {
@@ -1045,7 +1067,7 @@ export const turnsMethods = {
     })().finally(() => { active.finishing = undefined; }));
   },
 
-  /** Shows a finished turn that answered nothing as part of the latest turn that answered, without a turn of its own. */
+  /** Shows a finished turn that answered nothing as part of the latest turn that answered, or, with nothing to show, not at all. */
   foldTurn(active) {
     const { id } = active.rpc, events = active.deferred;
     active.deferred = undefined; active.finished = true; this.waiting.delete(active.turn.id);
@@ -1071,7 +1093,9 @@ export const turnsMethods = {
   finishNotification(active, split = false) {
     if (active.finished || (active.split && !split)) return;
     if (active.metaDirty) { active.metaDirty = false; void this.saveMetadata().catch(() => {}); }
-    if (active.foldInto && active.deferred && !active.interrupted && !active.error) return this.foldTurn(active);
+    // Plain text held while the loadout stayed unknown may belong to a session that speaks through message_user.
+    if (active.deferred && active.startCapable === undefined) for (const blocks of [...active.messages, active.blocks]) this.dropText(active, blocks);
+    if (active.deferred && !active.interrupted && !active.error && (active.foldInto || !active.turn.items.length)) return this.foldTurn(active);
     this.showTurn(active);
     active.finished = true;
     active.turn.status = active.interrupted ? 'interrupted' : active.error ? 'failed' : 'completed';

@@ -3,7 +3,7 @@ import "./isolated.mjs";
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { projectHistory, projectTurns, runningAgents } from '../src/history.mjs';
+import { projectHistory, projectTurns, runningAgents, searchableText } from '../src/history.mjs';
 import { model, setup, waitFor } from './harness.mjs';
 
 const timestamp = new Date(0).toISOString();
@@ -316,14 +316,14 @@ test('a compaction that starts while a notice turn records its entries completes
   assert.deepEqual(history.find(value => value.id === turn.id)?.items.map(item => item.id), shown.map(item => item.id));
 });
 
-test("what a main Agent said through message_user is the turn's answer, and the rest of its text commentary", () => {
+test("what a main Agent said through message_user is the turn's answer, and its plain text after that stays hidden", () => {
   const [turn] = projectTurns(chain([user('u1', 'Do it'), assistant('a1', 'toolUse', [text('Working'), call('c1')]), result('c1'), ...told('m1', 'It is done.', { intro: 'Telling the user' }), assistant('a2', 'stop', [text('Record of the work')])]));
+  // Before its first message_user result, a session without a tool list is not known to speak through it.
   assert.deepEqual(turn.items.filter(item => item.type !== 'userMessage').map(item => [item.type, item.id, item.text ?? null, item.phase ?? null]), [
     ['agentMessage', 'a1:0', 'Working', 'commentary'],
     ['commandExecution', 'c1', null, null],
     ['agentMessage', 'a-m1:0', 'Telling the user', 'commentary'],
     ['agentMessage', 'm1', 'It is done.', 'final_answer'],
-    ['agentMessage', 'a2:0', 'Record of the work', 'commentary'],
   ]);
   // Without the mark, as before: its last text is the answer, and a failed call shows as a tool's.
   const [plain] = projectTurns(chain([user('u1', 'Do it'), ...told('m2', 'Nope', { isError: true, intro: 'Telling the user' }), assistant('a2', 'stop', [text('Answer')])]));
@@ -331,23 +331,23 @@ test("what a main Agent said through message_user is the turn's answer, and the 
   assert.ok(plain.items.some(item => item.id === 'm2' && item.type !== 'agentMessage'));
 });
 
-test("live, what message_user said is the turn's answer and the text after it commentary, as in history", { timeout: 60000 }, async t => {
+test("live, what message_user said is the turn's answer and plain text stays hidden, as in history", { timeout: 60000 }, async t => {
   const f = await setup(t, { messageUser: true });
   const { client } = f.start();
   const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
   const turn = await client.turn(thread.id, 'message_user It is done.');
   const live = client.completedItems(turn.id).filter(item => item.type !== 'userMessage');
-  assert.deepEqual(live.map(item => [item.type, item.text, item.phase]), [
-    ['agentMessage', 'Working on it.', 'commentary'], ['agentMessage', 'It is done.', 'final_answer'], ['agentMessage', 'done:message_user', 'commentary'],
-  ]);
+  assert.deepEqual(live.map(item => [item.type, item.text, item.phase]), [['agentMessage', 'It is done.', 'final_answer']]);
+  // Streamed plain text never reached the client.
+  assert.ok(!client.records.some(r => r.method === 'item/agentMessage/delta' || (r.method === 'item/started' && r.params.item.type === 'agentMessage' && r.params.item.phase !== 'final_answer')));
   const history = (await client.turns(thread.id)).find(value => value.id === turn.id);
   assert.deepEqual(history.items.filter(item => item.type !== 'userMessage').map(item => [item.id, item.phase]), live.map(item => [item.id, item.phase]));
-  // A turn of a session that has message_user, which said nothing through it, has no answer.
+  // A user turn of a session that has message_user, which said nothing through it, shows only the user's input.
   const quiet = await client.turn(thread.id, 'hello');
-  const said = client.completedItems(quiet.id).filter(item => item.type === 'agentMessage').map(item => item.phase);
-  assert.deepEqual(said, ['commentary']);
-  const quietHistory = (await client.turns(thread.id)).find(value => value.id === quiet.id);
-  assert.deepEqual(quietHistory.items.filter(item => item.type === 'agentMessage').map(item => item.phase), said);
+  assert.deepEqual(client.completedItems(quiet.id).map(item => item.type), ['userMessage']);
+  const turns = await client.turns(thread.id), quietHistory = turns.find(value => value.id === quiet.id);
+  assert.deepEqual(quietHistory.items.map(item => item.type), ['userMessage']);
+  assert.equal(turns.length, 2);
 });
 
 test("a session that has message_user merges same-turn calls, splits on user input after an answer, and plain sessions use last text", () => {
@@ -363,10 +363,24 @@ test("a session that has message_user merges same-turn calls, splits on user inp
   ]));
   assert.deepEqual(turns.map(t => [t.id, t.status, answers(t)]), [
     ['u1', 'completed', [['m1', 'Long report\n\nMore details', 'final_answer']]],
-    ['u2', 'completed', [['m2', 'Test message', 'final_answer'], ['a1:0', 'Closing', 'commentary']]],
-    ['u3', 'completed', [['a2:0', 'Nothing to say', 'commentary']]],
+    ['u2', 'completed', [['m2', 'Test message', 'final_answer']]],
+    ['u3', 'completed', []],
     ['u4', 'completed', [['a3:0', 'Answer', 'final_answer']]],
   ]);
+});
+
+test("a session that has message_user keeps reasoning, tools and its answer, but neither shows nor indexes plain text", () => {
+  const system = { type: 'message', id: 's1', timestamp, message: { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 } };
+  const entries = chain([
+    system, user('u1', 'Do it'),
+    assistant('a1', 'toolUse', [{ type: 'thinking', thinking: 'Plan' }, text('hidden intro'), call('c1')]), result('c1'),
+    ...told('m1', 'It is done.', { intro: 'hidden lead' }), assistant('a2', 'stop', [text('hidden closing')]),
+  ]);
+  const [turn] = projectTurns(entries);
+  assert.deepEqual(turn.items.map(item => [item.type, item.id]), [['userMessage', 'u1'], ['reasoning', 'a1:0'], ['commandExecution', 'c1'], ['agentMessage', 'm1']]);
+  assert.equal(turn.items.at(-1).phase, 'final_answer');
+  assert.ok(!/hidden/.test(JSON.stringify(turn)));
+  assert.ok(!/hidden/.test(searchableText(entries)) && /It is done\./.test(searchableText(entries)));
 });
 
 test('input steered while Pi settles runs once, right after it settles', { timeout: 60000 }, async t => {
@@ -456,8 +470,8 @@ test("a message from another Agent recorded before details listed its sender and
     notice('n1', `<agent-message name="pi-domo" id="698b9b69">\nOld plugins carry back finished\n</agent-message>${note}`, 'pi-agents', { delivery: 'followUp' }),
     assistant('a2', 'stop', [text('Noted')]),
   ]));
-  const shown = turns.at(-1).items;
-  assert.deepEqual(shown.map(item => [item.type, item.phase ?? null]), [['agentMessage', 'commentary']]);
+  // Its plain reply stays hidden too, so the run it woke shows nothing.
+  assert.deepEqual(turns.map(turn => turn.items.map(item => item.type)), [['userMessage']]);
   assert.ok(!JSON.stringify(turns).includes('User last wrote'));
 });
 

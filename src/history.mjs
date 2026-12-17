@@ -302,6 +302,9 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
   // Turns whose run answered with a stop while the session spoke through message_user, which Protocol.turns may fold.
   const quiet = resume ? previous.quiet : new WeakMap(), answerItems = resume ? previous.answerItems : new WeakMap();
   const turnOf = id => entryMappings[id]?.turnId ?? id;
+  // A turn shows when it has items, failed or was interrupted, as one whose plain text stays hidden may, or ran (`quiet` has
+  // each turn with an assistant message) having started outside message_user, as such a run shows live at once.
+  const shown = t => Boolean(t && (t.items.length || t.status === 'failed' || t.status === 'interrupted' || (!startLoadout.capable && quiet.has(t))));
 
   for (let i = start; i < branch.length; i++) {
     const entry = branch[i], msg = entry.type === 'message' ? entry.message : undefined, role = msg?.role;
@@ -314,12 +317,12 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
       || (role === 'bashExecution' && !(mapping && !mapping.turnId))
       || (entry.type === 'compaction' && mapping?.turnId && (mapping.compactionTurn || mapping.turnId !== curTurnId));
     if (newTurn) {
-      if ((turn && !turn.items.length && answers.delete(turn.id))
+      if ((turn && !shown(turn) && answers.delete(turn.id))
         || (role === 'user' && Boolean(answerItem) && !mapping?.steer)
         || (answered && (notice || role === 'user') && !mapping?.steer)) answers.add(entry.id);
       if (turn?.status === 'inProgress' && answerItem && role === 'user') turn.status = 'completed';
       ended = role !== 'user' && !notice; answered = false; notices = notice; answerItem = undefined;
-      if (turn?.items.length) turns.push(turn);
+      if (shown(turn)) turns.push(turn);
       start = i; startLoadout = loadout.clone(); tools.clear();
       turn = { id: entry.id, items: [], itemsView: 'full', status: 'completed', error: null, startedAt: Math.floor(Date.parse(entry.timestamp) / 1000), completedAt: null, durationMs: null };
     }
@@ -328,7 +331,8 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
       const lastText = (msg.content ?? []).findLastIndex(b => b.type === 'text');
       for (const [bi, b] of (msg.content ?? []).entries()) {
         const id = `${entry.id}:${bi}`;
-        if (b.type === 'text') turn.items.push(agentItem(id, b.text, loadout.capable ? 'commentary' : completedTextPhase(msg, bi, lastText)));
+        // A session that speaks through message_user shows only what it said there; its plain text stays hidden.
+        if (b.type === 'text') { if (!loadout.capable) turn.items.push(agentItem(id, b.text, completedTextPhase(msg, bi, lastText))); }
         else if (b.type === 'thinking') turn.items.push({ type: 'reasoning', id, content: [], summary: [b.thinking] });
         else if (b.type === 'toolCall') {
           inputs.set(b.id, { name: b.name, args: b.arguments, namespace: b.namespace ?? null });
@@ -363,6 +367,6 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
     turn.durationMs = (turn.completedAt - turn.startedAt) * 1000;
   }
   const frozen = turns.length;
-  if (turn?.items.length) turns.push(turn);
+  if (shown(turn)) turns.push(turn);
   return { turns, branch, start, frozen, inputs, answers, agents: agents.length, agentsList: agents, loadout: startLoadout, linear, quiet, answerItems };
 }

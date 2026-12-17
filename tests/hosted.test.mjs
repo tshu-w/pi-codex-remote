@@ -871,7 +871,7 @@ test('a steer still waiting for the inputs of a turn that input after the answer
   await client.notification('turn/completed', params => params.turn.id !== turn.id);
 });
 
-test('after message_user, a terminal turn\'s closing text is commentary live, also when Remote joined after the call', async t => {
+test('after message_user, a terminal turn\'s closing text stays hidden live, also when Remote joined after the call', async t => {
   const call = messageUserCall('m1', 'It is done.');
   const told = messageUserResult('m1', 'It is done.');
   for (const joined of [false, true]) {
@@ -901,8 +901,9 @@ test('after message_user, a terminal turn\'s closing text is commentary live, al
     await client.notification('turn/completed');
     const live = client.completedItems().filter(item => item.type === 'agentMessage').map(item => [item.id, item.text, item.phase]);
     assert.deepEqual(live, joined
-      ? [['m1', 'It is done.\n\nMore.', 'final_answer'], [live.at(-1)[0], 'Closing note', 'commentary']]
-      : [['m1', 'It is done.', 'final_answer'], ['m1', 'It is done.\n\nMore.', 'final_answer'], [live.at(-1)[0], 'Closing note', 'commentary']], `joined: ${joined}`);
+      ? [['m1', 'It is done.\n\nMore.', 'final_answer']]
+      : [['m1', 'It is done.', 'final_answer'], ['m1', 'It is done.\n\nMore.', 'final_answer']], `joined: ${joined}`);
+    assert.ok(!JSON.stringify(client.records).includes('Closing note'), `joined: ${joined}`);
     assert.deepEqual(client.records.filter(r => r.method === 'item/started' && r.params.item.phase === 'final_answer').map(r => r.params.item.id), joined ? [] : ['m1'], `joined: ${joined}`);
     const [turn] = await client.turns(rpc.id, { sortDirection: 'asc' });
     assert.deepEqual(turn.items.filter(item => item.phase === 'final_answer').map(item => [item.id, item.text]), [['m1', 'It is done.\n\nMore.']], `joined: ${joined}`);
@@ -1023,6 +1024,10 @@ test('archiving needs a thread ID, and looks again for a session a scan in progr
   await scanning;
 });
 
+// What a turn of a session that speaks through message_user shows of its work besides tools: reasoning, as its plain text stays hidden.
+const thought = value => [{ type: 'thinking', thinking: value }];
+const shownText = item => item.text ?? item.summary?.[0] ?? item.type;
+
 // A session that speaks through message_user: turns no user started that answer nothing show in the latest turn that answered.
 async function quietSession(t, options) {
   const s = await setup(t, options);
@@ -1040,7 +1045,7 @@ async function quietSession(t, options) {
     rpc.answer(`a${k}`, `record ${k}`);
     await settle();
   };
-  // A turn the user started in Pi's terminal that finished without calling message_user.
+  // A turn the user started in Pi's terminal that finished without calling message_user: only its plain text, which stays hidden.
   s.userComment = async text => {
     const k = ++n;
     rpc.emit({ type: 'agent_start' });
@@ -1048,23 +1053,23 @@ async function quietSession(t, options) {
     rpc.answer(`a${k}`, text);
     await settle();
   };
-  // A turn an Agent's message woke, which only writes a record and reads a file.
+  // A turn an Agent's message woke, which only reasons and reads a file.
   s.quiet = async (record, { stopReason = 'stop', answer } = {}) => {
     const k = ++n;
     rpc.emit({ type: 'agent_start' });
     rpc.notice(`n${k}`, { customType: 'pi-agents', content: `<agent-message name="w" id="0w">\nwork ${k}\n</agent-message>`, details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
     rpc.emit({ type: 'tool_execution_start', toolCallId: `t${k}`, toolName: 'bash', args: { command: 'true' } });
-    rpc.message(`b${k}`, { role: 'assistant', content: [{ type: 'text', text: `${record} before` }, { type: 'toolCall', id: `t${k}`, name: 'bash', arguments: { command: 'true' } }], stopReason: 'toolUse', timestamp: Date.now() });
+    rpc.message(`b${k}`, { role: 'assistant', content: [...thought(`${record} before`), { type: 'toolCall', id: `t${k}`, name: 'bash', arguments: { command: 'true' } }], stopReason: 'toolUse', timestamp: Date.now() });
     rpc.emit({ type: 'tool_execution_end', toolCallId: `t${k}`, toolName: 'bash', result: { content: [{ type: 'text', text: 'ok' }] }, isError: false });
     rpc.message(`tr${k}`, { role: 'toolResult', toolCallId: `t${k}`, toolName: 'bash', content: [{ type: 'text', text: 'ok' }], isError: false, timestamp: Date.now() });
     if (answer) { rpc.message(`qc${k}`, messageUserCall(`qm${k}`, answer)); rpc.message(`qr${k}`, messageUserResult(`qm${k}`, answer)); }
-    rpc.message(`q${k}`, { role: 'assistant', content: [{ type: 'text', text: record }], stopReason, ...(stopReason === 'error' ? { errorMessage: 'boom' } : {}), timestamp: Date.now() });
+    rpc.message(`q${k}`, { role: 'assistant', content: thought(record), stopReason, ...(stopReason === 'error' ? { errorMessage: 'boom' } : {}), timestamp: Date.now() });
     await settle();
   };
   // What the client got: turns started and completed, and each item's text or type with the turn it went to.
   s.live = () => client.records.flatMap(r => r.method === 'turn/started' ? [['started', r.params.turn.id]] : r.method === 'turn/completed' ? [['completed', r.params.turn.id]]
-    : r.method === 'item/completed' ? [[r.params.turnId, r.params.item.text ?? r.params.item.type]] : []);
-  s.history = async (itemsView = 'full') => (await client.request('thread/turns/list', { threadId: id, itemsView, sortDirection: 'asc' })).data.map(turn => [turn.id, turn.items.map(i => i.text ?? i.type)]);
+    : r.method === 'item/completed' ? [[r.params.turnId, shownText(r.params.item)]] : []);
+  s.history = async (itemsView = 'full') => (await client.request('thread/turns/list', { threadId: id, itemsView, sortDirection: 'asc' })).data.map(turn => [turn.id, turn.items.map(shownText)]);
   // What live showed, turn by turn, as history shows it.
   s.shown = () => {
     const turns = new Map();
@@ -1118,9 +1123,71 @@ test('a quiet turn after a user turn without message_user shows in that user tur
   assert.deepEqual(history, s.shown());
   assert.equal(history.length, 4);
   assert.ok(!history[0][1].includes('after user') && !history[0][1].includes('after fail'));
-  assert.ok(history[1][1].includes('plain reply') && history[1][1].includes('after user'));
+  // The user turn keeps its input though its plain reply stays hidden, and holds the quiet turn after it.
+  assert.ok(history[1][1][0] === 'userMessage' && !history[1][1].includes('plain reply') && history[1][1].includes('after user'));
   assert.ok(history[2][1].includes('failed') && !history[2][1].includes('after fail'));
   assert.ok(history[3][1].includes('after fail'));
+});
+
+test('a waiting turn with nothing to show besides hidden text never shows when it succeeds, and shows when it fails or is interrupted, keeping a later quiet turn out of the turn before', async t => {
+  const s = await quietSession(t);
+  const { rpc, client, protocol, id } = s;
+  const wake = () => rpc.notice(`n${rpc.entries.length}`, { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+  const settled = async () => { rpc.emit({ type: 'agent_settled' }); await waitFor(() => !protocol.active.has(id), 'settled'); await tick(); await tick(); };
+  // Before any answer, with no turn to hold it, a run that only wrote plain text shows nothing at all.
+  rpc.emit({ type: 'agent_start' });
+  wake();
+  rpc.answer('h1', 'hidden text');
+  await settled();
+  assert.equal(client.records.filter(r => r.method === 'turn/started' || r.method === 'turn/completed').length, 0);
+  assert.deepEqual(await s.history(), []);
+  await s.answered('First.');
+  // A run that failed with only plain text shows as a failed turn, live and in history.
+  rpc.emit({ type: 'agent_start' });
+  wake();
+  rpc.answer('h2', 'hidden failure', { stopReason: 'error', errorMessage: 'boom' });
+  await settled();
+  await s.quiet('after fail');
+  // So does one interrupted with only plain text.
+  rpc.emit({ type: 'agent_start' });
+  wake();
+  rpc.answer('h3', 'hidden abort', { stopReason: 'aborted' });
+  await settled();
+  await s.quiet('after abort');
+  assert.ok(!/hidden/.test(JSON.stringify(client.records)));
+  const started = client.records.filter(r => r.method === 'turn/started').map(r => r.params.turn.id);
+  const turns = (await client.request('thread/turns/list', { threadId: id, itemsView: 'full', sortDirection: 'asc' })).data;
+  assert.deepEqual(turns.map(turn => turn.id), started);
+  assert.deepEqual(turns.map(turn => [turn.status, turn.items.map(shownText)]), [
+    ['completed', ['userMessage', 'First.']],
+    ['failed', []],
+    ['completed', ['after fail before', 'commandExecution', 'after fail']],
+    ['interrupted', []],
+    ['completed', ['after abort before', 'commandExecution', 'after abort']],
+  ]);
+});
+
+test('a waiting turn whose host exits before its loadout is known drops the plain text it held', async t => {
+  const s = await quietSession(t);
+  await s.answered('First.');
+  s.rpc.loadout = undefined;
+  s.rpc.loadoutFromHistory = false;
+  const origRequest = s.rpc.request.bind(s.rpc);
+  let held = false;
+  s.rpc.request = async (type, params) => {
+    if (type === 'get_entries' && !held) { held = true; await new Promise(() => {}); }
+    return origRequest(type, params);
+  };
+  s.rpc.emit({ type: 'agent_start' });
+  await waitFor(() => held, 'get_entries held');
+  s.rpc.user('u2', 'from terminal');
+  const partial = { role: 'assistant', content: [{ type: 'text', text: 'leaked words' }] };
+  s.rpc.emit({ type: 'message_start', message: { role: 'assistant', content: [] } });
+  s.rpc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'leaked words', partial } });
+  s.rpc.emit({ type: 'process_exit' });
+  const { turn } = (await s.client.notification('turn/completed', p => p.turn.status === 'failed')).params;
+  assert.deepEqual(s.client.completedItems(turn.id).map(i => i.type), ['userMessage']);
+  assert.ok(!JSON.stringify(s.client.records).includes('leaked'));
 });
 
 test('a quiet turn that comes to answer, fails or is interrupted shows as its own turn, with nothing in the turn before', async t => {
@@ -1181,7 +1248,7 @@ test('a quiet turn keeps the time of the turn it shows in, and reads after a rec
   // A client that connects again reads the same.
   const again = phone(s.protocol);
   const resumed = await again.request('thread/resume', { threadId: s.id });
-  assert.deepEqual(resumed.thread.turns.map(t => [t.id, t.items.map(i => i.text ?? i.type)]), await s.history());
+  assert.deepEqual(resumed.thread.turns.map(t => [t.id, t.items.map(shownText)]), await s.history());
 });
 
 test('joining a host while a quiet turn runs waits for it, and it shows in the turn that answered', async t => {
@@ -1194,7 +1261,7 @@ test('joining a host while a quiet turn runs waits for it, and it shows in the t
     rpc.notice('n2', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
   } });
   const { rpc } = s;
-  rpc.answer('a2', 'noted');
+  rpc.answer('a2', thought('noted'));
   rpc.emit({ type: 'agent_settled' });
   await waitFor(() => !s.protocol.active.has(s.id), 'settled');
   assert.equal(s.live().filter(([kind]) => kind === 'started').length, 0);
@@ -1210,7 +1277,7 @@ test('a quiet turn a notice split from the run shows in the turn before it, not 
   const [first] = (await s.history()).map(([id]) => id);
   rpc.emit({ type: 'agent_start' });
   rpc.notice('n7', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
-  rpc.answer('q7', 'noted');
+  rpc.answer('q7', thought('noted'));
   // A notice the run takes after that answer starts the next turn, which answers.
   rpc.notice('n8', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nmore\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
   rpc.message('c8', messageUserCall('m8', 'Second.'));
@@ -1238,7 +1305,7 @@ test('joining a quiet turn after it ran a tool shows that tool live in the turn 
     rpc.message('tr2', { role: 'toolResult', toolCallId: 't2', toolName: 'bash', content: [{ type: 'text', text: 'ok' }], isError: false, timestamp: Date.now() });
   } });
   const { rpc } = s;
-  rpc.answer('a2', 'noted');
+  rpc.answer('a2', thought('noted'));
   rpc.emit({ type: 'agent_settled' });
   await waitFor(() => !s.protocol.active.has(s.id), 'settled');
   assert.deepEqual(s.shown().map(([, items]) => items), [['commandExecution', 'noted']]);
@@ -1252,7 +1319,7 @@ test('input the user sends while a quiet turn ends waits for it, then starts its
   await s.answered('First.');
   rpc.emit({ type: 'agent_start' });
   rpc.notice('n7', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
-  rpc.answer('q7', 'noted');
+  rpc.answer('q7', thought('noted'));
   rpc.emit({ type: 'agent_settled' });
   const { turn } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'next' }] });
   const live = s.live();
@@ -1378,7 +1445,7 @@ test('a quiet turn shows in the turn before it even when the next run answers be
   const [first] = (await s.history()).map(([turnId]) => turnId);
   rpc.emit({ type: 'agent_start' });
   rpc.notice('n7', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
-  rpc.answer('q7', 'noted');
+  rpc.answer('q7', thought('noted'));
   // While it looks for where to show, the next run is taken in and answers.
   let added = false;
   rpc.onRequest = type => {
@@ -1465,7 +1532,7 @@ test('joining an empty-projection turn after earlier turns does not crash, and a
     // Current running turn starts with an invisible agent-message notice, so native projection is empty.
     rpc.notice('n3', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
   } });
-  s.rpc.answer('a3', 'quiet note');
+  s.rpc.answer('a3', thought('quiet note'));
   s.rpc.emit({ type: 'agent_settled' });
   await waitFor(() => !s.protocol.active.has(s.id), 'settled');
   const history = await s.history();
@@ -1618,11 +1685,15 @@ test('quiet folding uses turn-start and turn-end loadout consistently, buffers u
     await client.notification('turn/started', p => p.turn.id !== undefined);
     rpc.notice('n2', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
     rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
-    rpc.answer('a2', 'commentary after add');
+    rpc.answer('a2', 'hidden after add');
     rpc.emit({ type: 'agent_settled' });
     await waitFor(() => client.records.filter(r => r.method === 'turn/completed').length === 2, 'two turns');
     const turns = (await client.request('thread/turns/list', { threadId: id, itemsView: 'full', sortDirection: 'asc' })).data;
     assert.equal(turns.length, 2);
+    // It showed at once, so its plain text, hidden once message_user is added, leaves it empty, live and in history alike.
+    assert.deepEqual(turns.map(turn => turn.id), client.records.filter(r => r.method === 'turn/started').map(r => r.params.turn.id));
+    assert.deepEqual(turns[1].items, []);
+    assert.ok(!JSON.stringify(client.records).includes('hidden after add'));
   }
   // Mid-turn toolsRemoved on a waiting turn: normal final_answer reveals it live and keeps it separate in history.
   {
@@ -1860,6 +1931,26 @@ test('join replays pre-watermark extension_ui_request and unpersisted streaming 
   assert.deepEqual(client.records.filter(r => r.method === 'item/reasoning/summaryTextDelta').map(r => r.params.delta), ['hmm']);
 });
 
+test('joining a waiting turn that already failed or was interrupted with only plain text shows it so, as history does', async t => {
+  for (const [stopReason, status] of [['error', 'failed'], ['aborted', 'interrupted']]) {
+    const s = await quietSession(t, { running: rpc => {
+      rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+      rpc.user('u1', 'ask');
+      rpc.message('c1', messageUserCall('m1', 'First.'));
+      rpc.message('r1', messageUserResult('m1', 'First.'));
+      rpc.answer('a1', 'record');
+      rpc.notice('n2', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
+      rpc.answer('a2', 'hidden end', { stopReason, ...(stopReason === 'error' ? { errorMessage: 'boom' } : {}) });
+    } });
+    s.rpc.emit({ type: 'agent_settled' });
+    const { turn } = (await s.client.notification('turn/completed')).params;
+    assert.equal(turn.status, status, stopReason);
+    const history = (await s.client.request('thread/turns/list', { threadId: s.id, itemsView: 'full', sortDirection: 'asc' })).data;
+    assert.deepEqual(history.map(t => [t.id, t.status, t.items.length]).at(-1), [turn.id, status, 0], stopReason);
+    assert.ok(!JSON.stringify(s.client.records).includes('hidden end'), stopReason);
+  }
+});
+
 test('join uses stop-time quiet eligibility from history even if toolsRemoved arrives before agent_settled', async t => {
   const s = await quietSession(t, { running: rpc => {
     rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
@@ -1868,7 +1959,7 @@ test('join uses stop-time quiet eligibility from history even if toolsRemoved ar
     rpc.message('r1', messageUserResult('m1', 'First.'));
     rpc.answer('a1', 'record');
     rpc.notice('n2', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
-    rpc.answer('a2', 'quiet note');
+    rpc.answer('a2', thought('quiet note'));
     // message_user removed after stop, before agent_settled.
     rpc.message('s2', { role: 'system', content: '', toolsRemoved: [{ name: 'message_user' }], timestamp: 1 });
   } });
@@ -2144,7 +2235,7 @@ test('unknown-loadout quiet turn uses stop-time loadout even when toolsRemoved a
   s.rpc.emit({ type: 'agent_start' });
   await entriesIn;
   s.rpc.notice('n2', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
-  s.rpc.answer('a2', 'quiet note');
+  s.rpc.answer('a2', thought('quiet note'));
   // toolsRemoved arrives after stop, before the first get_entries response returns.
   s.rpc.message('s2', { role: 'system', content: '', toolsRemoved: [{ name: 'message_user' }], timestamp: 1 });
   releaseEntries();
@@ -2156,7 +2247,41 @@ test('unknown-loadout quiet turn uses stop-time loadout even when toolsRemoved a
   assert.deepEqual(history, s.shown());
 });
 
-test('unknown-loadout quiet turn folds as commentary when get_entries response, assistant stop and toolsRemoved arrive in one chunk', async t => {
+test('unknown-loadout user turn holds plain text streamed before the loadout is known, and drops it once the session speaks through message_user', async t => {
+  const s = await quietSession(t);
+  await s.answered('First.');
+  s.rpc.loadout = undefined;
+  s.rpc.loadoutFromHistory = false;
+  const origRequest = s.rpc.request.bind(s.rpc);
+  const { promise: entriesIn, resolve: onEntries } = Promise.withResolvers();
+  const { promise: holdEntries, resolve: releaseEntries } = Promise.withResolvers();
+  let held = false;
+  s.rpc.request = async (type, params) => {
+    if (type === 'get_entries' && !held) { held = true; onEntries(); await holdEntries; }
+    return origRequest(type, params);
+  };
+  s.rpc.emit({ type: 'agent_start' });
+  await entriesIn;
+  s.rpc.user('u2', 'from terminal');
+  const partial = { role: 'assistant', content: [...thought('mulling'), { type: 'text', text: 'leaked words' }] };
+  const update = (type, contentIndex, delta) => s.rpc.emit({ type: 'message_update', assistantMessageEvent: { type, contentIndex, delta, partial } });
+  s.rpc.emit({ type: 'message_start', message: { role: 'assistant', content: [] } });
+  update('thinking_delta', 0, 'mulling');
+  update('text_delta', 1, 'leaked ');
+  // The loadout becomes known mid-message; the turn shows as the user started it, without the text it held.
+  releaseEntries();
+  await s.protocol.active.get(s.id).inputs;
+  update('text_delta', 1, 'words');
+  s.rpc.answer('a2', partial.content);
+  s.rpc.emit({ type: 'agent_settled' });
+  await waitFor(() => !s.protocol.active.has(s.id), 'settled');
+  assert.ok(!JSON.stringify(s.client.records).includes('leaked'), JSON.stringify(s.live()));
+  const history = await s.history();
+  assert.deepEqual(history.at(-1)[1], ['userMessage', 'mulling']);
+  assert.deepEqual(history, s.shown());
+});
+
+test('unknown-loadout quiet turn folds its reasoning and hides its plain text when get_entries response, assistant stop and toolsRemoved arrive in one chunk', async t => {
   const root = await tempDir(t, 'codex-remote-unknown-chunk-');
   const id = '01a1a514-0000-7000-8000-000000000011';
   const sessionFile = join(root, 'session.jsonl');
@@ -2173,7 +2298,7 @@ test('unknown-loadout quiet turn folds as commentary when get_entries response, 
     { type: 'message', id: 'r1', parentId: 'c1', timestamp: '2026-01-01T00:00:03Z', message: messageUserResult('m1', 'First.') },
     { type: 'message', id: 'a1', parentId: 'r1', timestamp: '2026-01-01T00:00:04Z', message: { role: 'assistant', content: [{ type: 'text', text: 'record 1' }], stopReason: 'stop', timestamp: 4 } },
   ];
-  const quietMsg = { role: 'assistant', content: [{ type: 'text', text: 'quiet note' }], stopReason: 'stop', timestamp: 6 };
+  const quietMsg = { role: 'assistant', content: [...thought('quiet thought'), { type: 'text', text: 'quiet note' }], stopReason: 'stop', timestamp: 6 };
   const removedMsg = { role: 'system', content: '', toolsRemoved: [{ name: 'message_user' }], timestamp: 7 };
   const allEntries = [
     ...prior,
@@ -2223,15 +2348,17 @@ test('unknown-loadout quiet turn folds as commentary when get_entries response, 
     JSON.stringify({ type: 'agent_settled' }),
     '',
   ].join('\n'));
-  await waitFor(() => !protocol.active.has(id) && client.records.some(r => r.method === 'item/completed' && r.params.item.text === 'quiet note'), 'quiet turn folded');
+  await waitFor(() => !protocol.active.has(id) && client.records.some(r => r.method === 'item/completed' && r.params.item.summary?.[0] === 'quiet thought'), 'quiet turn folded');
   assert.equal(client.records.filter(r => r.method === 'turn/started').length, 0);
-  const folded = client.records.find(r => r.method === 'item/completed' && r.params.item.text === 'quiet note');
+  const folded = client.records.find(r => r.method === 'item/completed' && r.params.item.summary?.[0] === 'quiet thought');
   assert.equal(folded.params.turnId, 'u1');
-  assert.equal(folded.params.item.phase, 'commentary');
   const turns = (await client.request('thread/turns/list', { threadId: id, itemsView: 'full', sortDirection: 'asc' })).data;
   assert.equal(turns.length, 1);
   assert.equal(turns[0].id, 'u1');
-  assert.equal(turns[0].items.find(i => i.text === 'quiet note')?.phase, 'commentary');
+  assert.ok(turns[0].items.some(i => i.summary?.[0] === 'quiet thought'));
+  // Its plain text, held while the loadout was unknown, never reached the client, nor history.
+  assert.ok(!JSON.stringify(client.records).includes('quiet note'));
+  assert.ok(!JSON.stringify(turns).includes('quiet note'));
 });
 
 test('unknown-loadout user turn delays showTurn until backfill when get_entries response, user, assistant stop and toolsRemoved arrive in one chunk', async t => {
@@ -2296,13 +2423,14 @@ test('unknown-loadout user turn delays showTurn until backfill when get_entries 
     JSON.stringify({ type: 'agent_settled' }),
     '',
   ].join('\n'));
-  await client.notification('turn/completed');
-  const live = client.records.find(r => r.method === 'item/completed' && r.params.item.type === 'agentMessage');
-  assert.equal(live?.params.item.text, 'closing note');
-  assert.equal(live?.params.item.phase, 'commentary');
+  const { turn } = (await client.notification('turn/completed')).params;
+  // The user turn keeps its input and a full lifecycle; its plain reply, held while the loadout was unknown, never shows.
+  assert.equal(turn.status, 'completed');
+  assert.deepEqual(client.completedItems(turn.id).map(i => i.type), ['userMessage']);
+  assert.ok(!client.records.some(r => r.method?.startsWith('item/agentMessage') || r.params?.item?.type === 'agentMessage'));
+  assert.ok(!JSON.stringify(client.records).includes('closing note'));
   const turns = (await client.request('thread/turns/list', { threadId: id, itemsView: 'full', sortDirection: 'asc' })).data;
-  assert.equal(turns.length, 1);
-  assert.equal(turns[0].items.find(i => i.type === 'agentMessage')?.phase, 'commentary');
+  assert.deepEqual(turns.map(t => t.items.map(i => i.type)), [['userMessage']]);
 });
 
 test('a turn split in the same chunk after an unrelated toolsAdded before initial history loads still buffers and backfills', async t => {
@@ -2322,10 +2450,10 @@ test('a turn split in the same chunk after an unrelated toolsAdded before initia
     { type: 'message', id: 'r1', parentId: 'c1', timestamp: '2026-01-01T00:00:03Z', message: messageUserResult('m1', 'First.') },
     { type: 'message', id: 'a1', parentId: 'r1', timestamp: '2026-01-01T00:00:04Z', message: { role: 'assistant', content: [{ type: 'text', text: 'record 1' }], stopReason: 'stop', timestamp: 4 } },
   ];
-  const a2Msg = { role: 'assistant', content: [{ type: 'text', text: 'note 1' }], stopReason: 'stop', timestamp: 6 };
+  const a2Msg = { role: 'assistant', content: thought('note 1'), stopReason: 'stop', timestamp: 6 };
   const otherToolMsg = { role: 'system', content: '', toolsAdded: [{ name: 'other_tool' }], timestamp: 7 };
   const n3Notice = { display: true, customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nmore\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } }, timestamp: 8 };
-  const a3Msg = { role: 'assistant', content: [{ type: 'text', text: 'note 2' }], stopReason: 'stop', timestamp: 9 };
+  const a3Msg = { role: 'assistant', content: thought('note 2'), stopReason: 'stop', timestamp: 9 };
   const allEntries = [
     ...prior,
     { type: 'custom_message', id: 'n2', parentId: 'a1', timestamp: '2026-01-01T00:00:05Z', display: true, customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } },
@@ -2375,20 +2503,16 @@ test('a turn split in the same chunk after an unrelated toolsAdded before initia
     JSON.stringify({ type: 'agent_settled' }),
     '',
   ].join('\n'));
-  await waitFor(() => !protocol.active.has(id) && client.records.some(r => r.method === 'item/completed' && r.params.item.text === 'note 2'), 'split quiet turns folded');
+  await waitFor(() => !protocol.active.has(id) && client.records.some(r => r.method === 'item/completed' && r.params.item.summary?.[0] === 'note 2'), 'split quiet turns folded');
   assert.equal(client.records.filter(r => r.method === 'turn/started').length, 0);
   for (const text of ['note 1', 'note 2']) {
-    const item = client.records.find(r => r.method === 'item/completed' && r.params.item.text === text);
+    const item = client.records.find(r => r.method === 'item/completed' && r.params.item.summary?.[0] === text);
     assert.equal(item?.params.turnId, 'u1', text);
-    assert.equal(item?.params.item.phase, 'commentary', text);
   }
   const turns = (await client.request('thread/turns/list', { threadId: id, itemsView: 'full', sortDirection: 'asc' })).data;
   assert.equal(turns.length, 1);
   assert.equal(turns[0].id, 'u1');
-  assert.deepEqual(
-    turns[0].items.filter(i => ['note 1', 'note 2'].includes(i.text)).map(i => [i.text, i.phase]),
-    [['note 1', 'commentary'], ['note 2', 'commentary']],
-  );
+  assert.deepEqual(turns[0].items.map(shownText).filter(v => ['note 1', 'note 2'].includes(v)), ['note 1', 'note 2']);
 });
 
 test('joining a non-steer turn sharing a persisted turnId binds to its split turnId without duplicating items while running', async t => {
@@ -2487,7 +2611,7 @@ test('Scenario X: steering after a message_user answer closes T1, rejects steer,
   assert.deepEqual(t1Done?.params.turn.items.map(i => [i.id, i.text]), [['m1', 'A']]);
   assert.equal(protocol.active.has(id), false);
 
-  // Interim commentary from T1 before fallback turn/start does not leak or leave dirty state.
+  // Interim plain text from T1 before fallback turn/start does not leak or leave dirty state.
   rpc.emit({ type: 'message_start', message: { role: 'assistant', content: [] } });
   rpc.answer('a1-tail-gap', 'Gap commentary');
 
@@ -2512,9 +2636,9 @@ test('Scenario X: steering after a message_user answer closes T1, rejects steer,
   assert.equal(protocol.meta.entries.u2?.turnId, t2.id);
   assert.equal(protocol.meta.entries.u2?.steer, undefined);
 
-  // Live items in T2 contain only T2's u2, m2(B), and Closing T2 (no T1 tail).
+  // Live items in T2 contain only T2's u2 and m2(B): no T1 tail, and Closing T2 stays hidden.
   const t2LiveTexts = client.records.filter(r => r.method === 'item/completed' && r.params.turnId === t2.id && r.params.item.type === 'agentMessage').map(r => [r.params.item.id, r.params.item.text, r.params.item.phase]);
-  assert.deepEqual(t2LiveTexts.map(([, text, phase]) => [text, phase]), [['B', 'final_answer'], ['Closing T2', 'commentary']]);
+  assert.deepEqual(t2LiveTexts.map(([, text, phase]) => [text, phase]), [['B', 'final_answer']]);
 
   // History and thread/read match [T1(u1, A), T2(u2, B)].
   const turns = await client.turns(id, { sortDirection: 'asc' });
