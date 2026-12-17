@@ -52,7 +52,7 @@ export class Attachments {
     if (typeof p !== 'string') return false;
     this.prune();
     const parent = this.directories.get(dirname(p));
-    return (parent?.owner === owner && parent.files.has(p)) || this.directories.get(p)?.owner === owner || this.subDirs(p, owner).length > 0;
+    return parent?.owner === owner || this.directories.get(p)?.owner === owner || this.subDirs(p, owner).length > 0;
   }
 
   directory(p, owner) {

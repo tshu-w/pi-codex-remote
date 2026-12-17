@@ -94,6 +94,9 @@ test('a phone image upload reaches the Pi model, persists as image data and bad 
   };
 
   const path = await upload('good', png);
+  for (const method of ['fs/readFile', 'fs/getMetadata']) {
+    assert.deepEqual((await phone.raw(method, { path: join(dirname(path), 'missing.png') })).error, { code: -32602, message: 'Attachment is unavailable. Select and upload the image again.' }, `${method} keeps the re-upload hint`);
+  }
   const text = `# Files mentioned by the user:\n\n## Photo 1.png: ${path}\n\n## Notes.txt: /tmp/notes.txt\n\n## My request:\nlook\n## Photo 1.png: ${path}\n`;
   const displayText = text.replace(`## Photo 1.png: ${path}\n`, '');
   const { turn } = await phone.request('turn/start', { threadId: thread.id, input: [{ type: 'text', text }, { type: 'localImage', path }] });
@@ -140,7 +143,7 @@ test('a phone image upload reaches the Pi model, persists as image data and bad 
   }
 });
 
-test('fs/readFile and fs/getMetadata expose read-only regular files inside known thread workspaces only', async t => {
+test('fs/readFile and fs/getMetadata expose read-only regular files at any path except credentials', async t => {
   const f = await setup(t);
   const { protocol, client } = f.start();
   await client.request('thread/start', { cwd: f.cwd, model });
@@ -158,10 +161,19 @@ test('fs/readFile and fs/getMetadata expose read-only regular files inside known
   assert.equal((await client.request('fs/getMetadata', { path: inWorkspaceLink })).isSymlink, true);
   assert.deepEqual(await client.request('fs/readFile', { path: inWorkspaceLink }), { dataBase64: Buffer.from('hello workspace\n').toString('base64') });
 
+  // Files outside any thread workspace, such as screenshots under ~/.local/state, are readable too.
+  const shot = join(homedir(), '.local', 'state', randomUUID(), 'shot.png');
+  await mkdir(dirname(shot), { recursive: true });
+  await writeFile(shot, png);
   const outside = join(f.root, 'outside.txt');
-  await writeFile(outside, 'secret');
+  await writeFile(outside, 'outside');
   const escapingLink = join(f.cwd, 'escape.txt');
   await symlink(outside, escapingLink);
+  for (const [path, data] of [[shot, png], [outside, 'outside'], [escapingLink, 'outside']]) {
+    assert.deepEqual(await client.request('fs/readFile', { path }), { dataBase64: Buffer.from(data).toString('base64') }, path);
+    assert.equal((await client.request('fs/getMetadata', { path })).isFile, true, path);
+  }
+  assert.deepEqual((await client.raw('fs/readFile', { path: join(dirname(shot), 'missing.png') })).error, { code: -32600, message: 'File not found.' });
 
   const envFile = join(f.cwd, '.env');
   const envrcFile = join(f.cwd, '.envrc');
@@ -170,6 +182,18 @@ test('fs/readFile and fs/getMetadata expose read-only regular files inside known
   const sshKey = join(sshDir, 'id_ed25519');
   const rsaBackup = join(f.cwd, 'id_rsa_backup');
   const envLink = join(f.cwd, 'safe-looking.txt');
+  const gitCredentials = join(f.root, '.git-credentials');
+  const ghHosts = join(f.root, 'config', 'gh', 'hosts.yml');
+  await mkdir(dirname(ghHosts), { recursive: true });
+  await writeFile(gitCredentials, 'https://token@example.com');
+  await writeFile(ghHosts, 'oauth_token: x');
+  const authJson = join(f.root, 'config', 'codex', 'auth.json');
+  await mkdir(dirname(authJson), { recursive: true });
+  await writeFile(authJson, '{}');
+  const stateFile = join(protocol.stateDir, 'private.txt');
+  const stateLink = join(f.cwd, 'state-link.txt');
+  await writeFile(stateFile, 'private');
+  await symlink(stateFile, stateLink);
   await mkdir(sshDir);
   await writeFile(envFile, 'SECRET=1');
   await writeFile(envrcFile, 'export SECRET=1');
@@ -189,7 +213,7 @@ test('fs/readFile and fs/getMetadata expose read-only regular files inside known
   assert.deepEqual((await client.raw('fs/readFile', { path: join(f.cwd, 'missing.txt') })).error, { code: -32600, message: 'File not found.' });
   assert.deepEqual((await client.raw('fs/readFile', { path: join(f.cwd, 'no-such-dir', 'missing.txt') })).error, { code: -32600, message: 'File not found.' });
 
-  for (const denied of [outside, escapingLink, `${f.cwd}/../outside.txt`, envFile, envrcFile, keyFile, sshKey, rsaBackup, envLink, subdir, fifo]) {
+  for (const denied of [`${f.cwd}/../outside.txt`, gitCredentials, ghHosts, authJson, stateFile, stateLink, envFile, envrcFile, keyFile, sshKey, rsaBackup, envLink, subdir, fifo]) {
     for (const method of ['fs/readFile', 'fs/getMetadata']) {
       const response = await Promise.race([
         client.raw(method, { path: denied }),
@@ -200,15 +224,11 @@ test('fs/readFile and fs/getMetadata expose read-only regular files inside known
   }
   assert.match((await client.raw('fs/readFile', { path: huge })).error?.message, /10 MiB/);
 
-  // Home directory and its ancestors are never accepted as broad workspace roots
-  // (rejected as -32602 attachment path error, not -32600 File not found).
-  for (const broadRoot of [homedir(), dirname(homedir())]) {
-    const id = randomUUID();
-    protocol.catalog.set(id, { id, path: join(f.root, `${id}.jsonl`), cwd: broadRoot, created: new Date(), modified: new Date(), firstMessage: '', isSubAgent: false });
-    const denied = await client.raw('fs/readFile', { path: join(broadRoot, 'nonexistent-probe.txt') });
-    assert.equal(denied.error?.code, -32602);
-    assert.match(denied.error?.message, /Attachment paths/);
-    protocol.catalog.delete(id);
+  // Protected paths answer the same whether or not they exist.
+  for (const [present, missing] of [[gitCredentials, join(f.root, 'missing', '.git-credentials')], [stateFile, join(protocol.stateDir, 'missing.txt')]]) {
+    const errors = await Promise.all([present, missing].map(async path => (await client.raw('fs/readFile', { path })).error));
+    assert.equal(errors[0].code, -32602, present);
+    assert.deepEqual(errors[1], errors[0], missing);
   }
 
   // Write/delete operations never mutate workspace files on disk.
