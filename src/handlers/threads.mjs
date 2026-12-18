@@ -199,9 +199,17 @@ export const threadsHandlers = {
     if (p.model) modelIdentity(p.model);
     const external = !this.meta.owned?.[p.threadId];
     if (external && this.active.has(p.threadId)) throw invalid('Cannot change settings while its turn is active.');
+    // Like Codex, a Remote turn takes settings mid-turn; Pi applies them from its next model call.
+    // Turns started elsewhere and compaction, which sized its context for the current model, keep theirs.
+    // Checked before each Pi write, as either may begin while this request awaits Pi.
+    const guard = rpc => {
+      const active = this.active.get(p.threadId);
+      if (active?.external || active?.kind === 'compaction') throw invalid('Cannot change settings while its turn is active.');
+      if (rpc.compacting || rpc.state.isCompacting) throw invalid('Cannot change settings while Pi is compacting.');
+    };
     const rpc = external ? await this.takeover(p, effort, {}) : await this.rpc(p.threadId);
     workspaceSettings(p, rpc.cwd);
-    if (!external) await this.applyRpcSettings(rpc, p.model, effort, { checkActive: true, checkBusy: true, validate: true });
+    if (!external) await this.applyRpcSettings(rpc, p.model, effort, { validate: true, guard });
     await rpc.refresh();
     this.subscribe(rpc.id, emit);
     return {};

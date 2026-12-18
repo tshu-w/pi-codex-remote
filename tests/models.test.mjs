@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { paths, setEnabled } from '../src/daemon.mjs';
 import { configHandlers } from '../src/handlers/config.mjs';
-import { setup } from './harness.mjs';
+import { setup, stubProtocol } from './harness.mjs';
 
 test('model/list scopes defaults, retains client session models and paginates after filtering', async () => {
   const models = ['scoped', 'default', 'loaded', 'saved', 'other'].map(id => ({ provider: 'fixture', id, input: ['text'] }));
@@ -119,4 +119,61 @@ test('config/batchWrite validates model and effort defaults without changing Pi 
     [{ edits: [{ ...edit('model', null), mergeStrategy: 'merge' }] }, /mergeStrategy/],
     [{ edits: [edit('model', 'fixture/%E0')] }, /provider-qualified/],
   ]) await assert.rejects(write(params), error => error.code === -32602 && message.test(error.message));
+});
+
+test('thread/settings/update changes model and effort mid-turn without disturbing the running turn', { timeout: 60000 }, async t => {
+  const f = await setup(t);
+  const { protocol, client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model: 'fixture/scripted' });
+  const rpc = protocol.loaded.get(thread.id);
+  const { turn } = await client.request('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'hold' }] });
+  await client.notification('item/agentMessage/delta', params => params.turnId === turn.id);
+  assert.deepEqual(await client.request('thread/settings/update', { threadId: thread.id, model: 'fixture/reasoning' }), {});
+  await client.notification('thread/settings/updated', params => params.threadSettings.model === 'fixture/reasoning');
+  assert.deepEqual(await client.request('thread/settings/update', { threadId: thread.id, effort: 'high' }), {});
+  await client.notification('thread/settings/updated', params => params.threadSettings.effort === 'high');
+  assert.equal(protocol.active.get(thread.id)?.turn.id, turn.id, 'the turn is still running');
+  assert.deepEqual(await client.request('turn/steer', { threadId: thread.id, expectedTurnId: turn.id, input: [{ type: 'text', text: 'also this' }] }), { turnId: turn.id });
+  await rpc.request('prompt', { message: '/fixture-release' });
+  const done = await client.notification('turn/completed', params => params.turn.id === turn.id);
+  assert.equal(done.params.turn.status, 'completed');
+  assert.equal(protocol.active.has(thread.id), false);
+  const items = (await client.request('thread/items/list', { threadId: thread.id, turnId: turn.id })).data.map(entry => entry.item);
+  assert.deepEqual(items.filter(item => item.type === 'agentMessage').map(item => item.text), ['held:released', 'echo:hold|also this']);
+  // Pi's next model call within the same turn uses the new settings.
+  const entries = (await readFile(thread.path, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(entries.filter(entry => entry.message?.role === 'assistant').map(entry => entry.message.model), ['scripted', 'reasoning']);
+  assert.equal(entries.findLast(entry => entry.type === 'thinking_level_change').thinkingLevel, 'high');
+  const resumed = await client.request('thread/resume', { threadId: thread.id, excludeTurns: true });
+  assert.deepEqual([resumed.model, resumed.reasoningEffort], ['fixture/reasoning', 'high']);
+});
+
+test('thread/settings/update keeps the settings of external turns and compaction, even when they begin mid-request', async t => {
+  const { protocol, client } = await stubProtocol(t, { prefix: 'remote-external-settings-' });
+  await protocol.ready;
+  protocol.meta.owned = { owned: true };
+  const writes = [];
+  let begin = () => {};
+  const rpc = { state: {}, request: async type => {
+    if (type !== 'get_available_models') return writes.push(type);
+    begin(); // Starts while validation awaits Pi.
+    return { models: [{ provider: 'fixture', id: 'reasoning', reasoning: true }] };
+  } };
+  protocol.takeover = protocol.rpc = async () => rpc;
+  const update = threadId => client.request('thread/settings/update', { threadId, model: 'fixture/reasoning', effort: 'high' });
+  protocol.active.set('external', { rpc, turn: { id: 'turn' } });
+  await assert.rejects(update('external'), /Cannot change settings while its turn is active/);
+  protocol.active.delete('external');
+  const cases = [
+    [() => protocol.active.set('owned', { external: true, rpc, turn: { id: 'turn' } }), /while its turn is active/],
+    [() => protocol.active.set('owned', { kind: 'compaction', rpc, turn: { id: 'turn' } }), /while its turn is active/],
+    [() => { rpc.compacting = true; }, /while Pi is compacting/],
+  ];
+  for (const [start, error] of cases) {
+    rpc.state = { model: { provider: 'fixture', id: 'scripted' }, thinkingLevel: 'off' };
+    begin = start;
+    await assert.rejects(update('owned'), error);
+    protocol.active.delete('owned'); rpc.compacting = false;
+  }
+  assert.deepEqual(writes, [], 'no setting reaches Pi');
 });

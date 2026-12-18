@@ -59,17 +59,15 @@ export class Protocol {
     if (header.id !== id) throw invalid(`Session history identity changed. Refresh the list before ${action}.`);
   }
 
-  async applyRpcSettings(rpc, model, effort, { checkActive = false, checkBusy = false, validate = false, force = false } = {}) {
+  async applyRpcSettings(rpc, model, effort, { checkActive = false, checkBusy = false, validate = false, force = false, guard } = {}) {
     const modelChanged = model != null && model !== modelKey(rpc.state.model), effortChanged = effort != null && effort !== rpc.state.thinkingLevel;
     if (checkActive && (this.active.has(rpc.id) || (checkBusy && (rpc.state.isStreaming || rpc.state.isCompacting))) && (modelChanged || effortChanged)) {
       throw invalid('Cannot change model or thinking effort while its turn is active.');
     }
     if (validate) await selectModel(rpc, model ? modelIdentity(model) : rpc.state.model, effort);
-    if (force ? model : modelChanged) {
-      await rpc.request('set_model', modelIdentity(model));
-      if (validate) await rpc.refresh();
-    }
-    if (effort != null && (force || (validate ? effort !== rpc.state.thinkingLevel : effortChanged))) await applyEffort(rpc, effort);
+    // Pi RPC has no atomic model+level command; set_model already refreshes the level Pi picks for the new model.
+    if (force ? model : modelChanged) { guard?.(rpc); await rpc.request('set_model', modelIdentity(model)); }
+    if (effort != null && (force || (validate ? effort !== rpc.state.thinkingLevel : effortChanged))) { guard?.(rpc); await applyEffort(rpc, effort); }
   }
 
   backwardsCursors(threadId, turns) {
@@ -484,7 +482,7 @@ export class Protocol {
   }
 
   dispatch(method, params, emit, requestId) {
-    if (!Object.hasOwn(handlers, method)) throw Object.assign(new Error(`Unsupported method: ${method}`), { code: -32601 });
+    if (!Object.hasOwn(handlers, method)) throw Object.assign(new Error(`Method not found: ${method}`), { code: -32601 });
     return handlers[method].call(this, params, emit, requestId);
   }
 

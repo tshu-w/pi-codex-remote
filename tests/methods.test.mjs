@@ -29,6 +29,17 @@ test('desktop legacy auth handshake uses Pi-managed auth without exporting or re
   assert.equal((await client.raw('unknownAuthMethod', {})).error.code, -32601);
 });
 
+test('unrouted methods fail with the JSON-RPC method-not-found wording the App falls back on', async t => {
+  const { client } = await stubProtocol(t, { prefix: 'remote-missing-' });
+  // ChatGPT.app treats `process/spawn` as unsupported when the code is -32601 or the message says "method not found".
+  const appFallback = error => error.code === -32601 && error.message.toLowerCase().includes('method not found');
+  for (const method of ['process/spawn', 'unknownAuthMethod']) {
+    const { error } = await client.raw(method, {});
+    assert.deepEqual({ code: error.code, message: error.message }, { code: -32601, message: `Method not found: ${method}` });
+    assert.ok(appFallback(error), method);
+  }
+});
+
 test('exactly the requests in the method table are routed', async t => {
   const { protocol } = await stubProtocol(t, { prefix: 'remote-methods-', trash: { assertSessionNotOpen: async () => {} } });
   for (const method of new Set([...Object.keys(protocolMethods.requests), ...Object.keys(methodStatus)])) {
