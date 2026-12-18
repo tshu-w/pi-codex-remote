@@ -12,7 +12,14 @@ test('a phone conversation runs native tools, keeps Pi permissions and survives 
   const phone = first.client;
   await phone.request('initialize', { clientInfo: { name: 'e2e', version: '1' } });
   assert.ok((await phone.request('model/list', {})).data.some(entry => entry.model === model));
-  const { thread } = await phone.request('thread/start', { cwd: f.cwd, model, historyMode: 'paginated', dynamicTools: [] });
+  const isolated = await phone.raw('thread/start', { cwd: f.cwd, model, isolatedDynamicTools: true });
+  assert.equal(isolated.error?.code, -32602);
+  for (const [k, v] of [['developer_instructions', 'override'], ['base_instructions', 'override'], ['model', 'other/model'], ['sandbox_workspace_write.network_access', true], ['mcp_servers.extra.command', 'x']]) {
+    const blocked = await phone.raw('thread/start', { cwd: f.cwd, model, config: { [k]: v } });
+    assert.equal(blocked.error?.code, -32602, `high-risk config override ${k} must be rejected`);
+    assert.equal(blocked.error.message, `Unsupported config override: ${k}`);
+  }
+  const { thread } = await phone.request('thread/start', { cwd: f.cwd, model, historyMode: 'paginated', dynamicTools: [], isolatedDynamicTools: false, useSearchMcp: false, config: { include_environment_context_time: false, sandbox_mode: 'danger-full-access', approval_policy: 'never', approvals_reviewer: 'user', default_permissions: ':danger-full-access', model_provider: 'custom' } });
   assert.equal(thread.historyMode, 'paginated');
   assert.ok(thread.path.startsWith(f.sessions));
 
@@ -51,13 +58,27 @@ test('a phone conversation runs native tools, keeps Pi permissions and survives 
   const settingsPath = join(f.config, 'settings.json');
   const settings = await readFile(settingsPath, 'utf8');
   const desktop = { threadId: thread.id, history: null, path: thread.path, cwd: f.cwd, model: null, modelProvider: null,
-    developerInstructions, personality: 'friendly', excludeTurns: true,
+    developerInstructions, personality: 'friendly', excludeTurns: true, useSearchMcp: false,
     config: { 'features.async_compaction': { enabled: true, model_async_compact_threshold_percent: 65 },
-      'apps.other_connector.tools': { enabled: false }, 'realtime.version': { client: 'ignored' } } };
+      'apps.other_connector.tools': { enabled: false }, 'realtime.version': { client: 'ignored' },
+      include_environment_context_time: false } };
   const originalDesktop = structuredClone(desktop);
-  const rejected = await restarted.client.raw('thread/resume', { ...desktop, config: { ...desktop.config, sandbox_mode: 'read-only' } });
-  assert.equal(rejected.error?.code, -32602);
-  assert.equal(rejected.error.message, 'Unsupported config override: sandbox_mode');
+  for (const [k, v] of [['sandbox_mode', 'read-only'], ['approval_policy', 'on-request'], ['approvals_reviewer', 'guardian_subagent'], ['default_permissions', ':read-only'], ['model_provider', 'openai'], ['model_reasoning_summary', 'none'], ['model_reasoning_effort', 42], ['sandbox_workspace_write.network_access', true], ['permissions.custom', true], ['shell_environment_policy.inherit', 'none'], ['instructions', 'override'], ['service_tier', 'flex'], ['profiles.fast.model', 'x'], ['tools.web_search', true]]) {
+    const rejected = await restarted.client.raw('thread/resume', { ...desktop, config: { ...desktop.config, [k]: v } });
+    assert.equal(rejected.error?.code, -32602, `high-risk config override ${k} must be rejected`);
+    assert.equal(rejected.error.message, `Unsupported config override: ${k}`);
+  }
+  const logged = [];
+  const origError = console.error;
+  console.error = (...args) => logged.push(args.join(' '));
+  try {
+    const withUnknown = { ...desktop, config: { ...desktop.config, developer_instructions: 'ignored-on-resume', future_client_flag: { token: 'secret-value-not-logged' } } };
+    await restarted.client.request('thread/resume', withUnknown);
+    await restarted.client.request('thread/resume', withUnknown);
+  } finally { console.error = origError; }
+  const flagLogs = logged.filter(line => line.includes('future_client_flag'));
+  assert.equal(flagLogs.length, 1, 'unknown config override key is logged once without spamming');
+  assert.ok(!flagLogs[0].includes('secret-value-not-logged'), 'unknown config override value is never logged');
   for (const override of [{ personality: 'unknown' }, { sandbox: 'read-only' }, { sandboxPolicy: { type: 'readOnly' } },
     { approvalPolicy: 'on-request' }, { approvalsReviewer: 'guardian_subagent' }, { permissions: ':read-only' },
     { baseInstructions: 'replace Pi instructions' }, { cwd: join(f.cwd, 'different') }, { modelProvider: 'other' }, { model: 'unqualified' },

@@ -13,7 +13,7 @@ const features = [
     ['thread/search', 'thread/search/*'],
     ['thread/searchOccurrences'],
     ['thread/timeline/list'],
-    ['thread/metadata/update', 'thread/readState/update', 'fuzzyFileSearch', 'fuzzyFileSearch/*'],
+    ['thread/metadata/*', 'thread/readState/update', 'thread/images/*', 'fuzzyFileSearch', 'fuzzyFileSearch/*'],
   ]],
   ['Conversation, queues and organization', [
     ['turn/start', 'turn/steer', 'turn/interrupt'],
@@ -31,7 +31,7 @@ const features = [
     ['command/exec', 'command/exec/write', 'command/exec/terminate'],
     ['thread/backgroundTerminals/list'],
     ['thread/backgroundTerminals/*', 'command/exec/resize', 'process/*'],
-    ['fs/watch', 'fs/unwatch'],
+    ['fs/watch', 'fs/unwatch', 'fs/createUniqueDirectory'],
     ['fs/*'],
     ['thread/attachment/*', 'thread/attachmentOwner/list'],
   ]],
@@ -53,7 +53,7 @@ const features = [
     ['getAuthStatus'],
     ['remoteControl/*', 'account/*', 'accountSession/*', 'userVerification/*'],
     ['thread/memoryMode/set', 'thread/memory/read', 'memory/*', 'rollout/*'],
-    ['environment/*', 'externalAgentConfig/*'],
+    ['environment/*', 'thread/environment/*', 'externalAgentConfig/*'],
     ['server/diagnostics', 'feedback/upload', 'feedback/save', 'mock/*'],
   ]],
 ];

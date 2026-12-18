@@ -25,7 +25,7 @@ if (!source.ok) throw new Error(`Cannot fetch common.rs for rust-v${version}: ${
 const rust = await source.text();
 const start = rust.indexOf('client_request_definitions! {');
 const block = rust.slice(start, rust.indexOf('\n}\n', start));
-const responses = new Map([...block.matchAll(/=>\s*"([^"]+)"\s*\{[^}]*?response:\s*([\w:]+)/g)].map(([, method, type]) => [method, type]));
+const responses = new Map([...block.matchAll(/=>\s*"([^"]+)"\s*\{([^}]*)\}/g)].map(([, method, body]) => [method, (/(?:^|\n)\s*stable_schema:\s*([\w:]+)/.exec(body) ?? /(?:^|\n)\s*response:\s*([\w:]+)/.exec(body))?.[1]]));
 
 const pointer = type => {
   const [namespace, name] = type.includes('::') ? type.split('::') : [null, type];

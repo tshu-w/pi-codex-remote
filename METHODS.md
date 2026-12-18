@@ -1,14 +1,14 @@
 # Codex app-server methods
 
-Generated from the Codex 0.172.0 schema and `src/methods.mjs`. 53 implemented, 11 empty, 126 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
+Generated from the Codex 0.179.0 schema and `src/methods.mjs`. 53 implemented, 11 empty, 133 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
 Empty methods return no resources; unimplemented requests return -32601. Wildcards cover methods not already listed above them.
 
 ## Sessions and history
 
 | Methods | Status | Limits and behavior |
 | --- | --- | --- |
-| `thread/start`, `thread/unsubscribe` | implemented |  |
-| `thread/resume` | implemented | Sessions open in another Pi are read-only, unless a pi-agents host has them; path must match threadId; history overrides are unsupported. developerInstructions, features.*, apps.* and realtime.* config overrides are ignored; other config overrides that Pi cannot honor are rejected |
+| `thread/start`, `thread/unsubscribe` | implemented | Config overrides Pi cannot honor are rejected; unknown config overrides are ignored |
+| `thread/resume` | implemented | Sessions open in another Pi are read-only, unless a pi-agents host has them; path must match threadId; history overrides are unsupported. developerInstructions and unknown config overrides are ignored; config overrides Pi cannot honor are rejected |
 | `thread/fork` | implemented | Whole thread, through a turn, or before a turn |
 | `thread/archive`, `thread/unarchive`, `thread/delete` | implemented | Moves the session file to the macOS Trash; Restores the session file from the Trash; Moves the session file to the macOS Trash and removes the thread from Codex Remote |
 | `thread/name/set` | implemented |  |
@@ -16,7 +16,7 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | `thread/search`, `thread/search/*` | implemented | Session names and message text on the active branch |
 | `thread/searchOccurrences` | implemented | Visible user messages and final assistant messages, with UTF-16 match ranges and turn cursors |
 | `thread/timeline/list` | implemented | Ordinary history only; newest page first, chronological order within each page |
-| `thread/metadata/update`, `thread/readState/update`, `fuzzyFileSearch`, `fuzzyFileSearch/*` | unimplemented |  |
+| `thread/metadata/*`, `thread/readState/update`, `thread/images/*`, `fuzzyFileSearch`, `fuzzyFileSearch/*` | unimplemented |  |
 
 ## Conversation, queues and organization
 
@@ -40,7 +40,7 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | `command/exec`, `command/exec/write`, `command/exec/terminate` | implemented | Official Codex Seatbelt sandbox via `codex sandbox`; readOnly or workspaceWrite only, no network, no PTY |
 | `thread/backgroundTerminals/list` | empty | Pi has no background terminal registry |
 | `thread/backgroundTerminals/*`, `command/exec/resize`, `process/*` | unimplemented |  |
-| `fs/watch`, `fs/unwatch` | unimplemented |  |
+| `fs/watch`, `fs/unwatch`, `fs/createUniqueDirectory` | unimplemented |  |
 | `fs/*` | implemented | Private attachment cache, image previews, and read-only regular files at normalized absolute paths, except blocked credential paths; Optional visualization setup returns EACCES |
 | `thread/attachment/list` | empty |  |
 | `thread/attachment/add`, `thread/attachment/remove`, `thread/attachmentOwner/list` | unimplemented |  |
@@ -69,5 +69,5 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | `getAuthStatus` | implemented | Legacy handshake; Pi manages authentication, no token is returned |
 | `remoteControl/*`, `account/*`, `accountSession/*`, `userVerification/*` | unimplemented |  |
 | `thread/memoryMode/set`, `thread/memory/read`, `memory/*`, `rollout/*` | unimplemented |  |
-| `environment/*`, `externalAgentConfig/*` | unimplemented |  |
+| `environment/*`, `thread/environment/*`, `externalAgentConfig/*` | unimplemented |  |
 | `server/diagnostics`, `feedback/upload`, `feedback/save`, `mock/*` | unimplemented |  |

@@ -39,6 +39,48 @@ export function workspaceSettings(p, cwd) {
 }
 
 const unsupportedKeys = ['baseInstructions', 'serviceTier', 'outputSchema', 'additionalContext', 'collaborationMode', 'environments', 'selectedCapabilityRoots', 'projectId', 'mockExperimentalField'];
+const blockedConfigRoots = new Set([
+  'sandbox_workspace_write', 'permissions', 'shell_environment_policy',
+  'model', 'model_providers', 'instructions', 'base_instructions',
+  'compact_prompt', 'service_tier', 'profile', 'profiles', 'mcp_servers', 'tools',
+]);
+const allowedConfigValues = {
+  sandbox_mode: v => v === 'danger-full-access',
+  approval_policy: v => v === 'never',
+  approvals_reviewer: v => v === 'user',
+  default_permissions: v => v === ':danger-full-access',
+  model_provider: v => v === 'custom',
+  model_reasoning_summary: v => ['auto', 'concise', 'detailed'].includes(v),
+  model_reasoning_effort: v => typeof v === 'string',
+};
+const loggedIgnoredConfigKeys = new Set();
+
+function checkConfigOverrides(config, { ignoreDeveloperInstructions = false } = {}) {
+  const unknown = [];
+  for (const [k, v] of Object.entries(config ?? {})) {
+    const root = k.split('.', 1)[0];
+    if (root === 'developer_instructions') {
+      if (k !== root || (!ignoreDeveloperInstructions && v != null)) throw invalid(`Unsupported config override: ${k}`);
+      continue;
+    }
+    if (Object.hasOwn(allowedConfigValues, root)) {
+      if (k !== root || (v != null && !allowedConfigValues[root](v))) throw invalid(`Unsupported config override: ${k}`);
+      continue;
+    }
+    if (blockedConfigRoots.has(root)) {
+      if (v != null) throw invalid(`Unsupported config override: ${k}`);
+      continue;
+    }
+    if (/^(features|apps|realtime)\./.test(k) || k === 'experimental_realtime_ws_model') continue;
+    unknown.push(k);
+  }
+  for (const k of unknown) {
+    if (!loggedIgnoredConfigKeys.has(k) && loggedIgnoredConfigKeys.size < 256) {
+      loggedIgnoredConfigKeys.add(k);
+      console.error(`${new Date().toISOString()} ignoring unknown config override: ${k.replace(/[\r\n\t]+/g, ' ').slice(0, 128)}`);
+    }
+  }
+}
 const execRules = [
   [p => p.disabledPluginIds != null && (!Array.isArray(p.disabledPluginIds) || p.disabledPluginIds.length), 'Nonempty or malformed disabledPluginIds are unsupported; Pi plugins cannot be disabled by the desktop client.'],
   [p => p.permissions != null && p.permissions !== ':danger-full-access', 'Only the :danger-full-access permission profile is supported.'],
@@ -48,6 +90,7 @@ const execRules = [
   [p => p.approvalPolicy != null && p.approvalPolicy !== 'never', 'Pi does not enforce Codex approval policies. Use Pi extensions or omit approvalPolicy.'],
   [p => p.approvalsReviewer != null && p.approvalsReviewer !== 'user', 'Delegated Codex approval reviewers are not supported.'],
   [p => p.dynamicTools != null && (!Array.isArray(p.dynamicTools) || p.dynamicTools.length), 'Nonempty or malformed dynamicTools are unsupported; Pi uses its native tools.'],
+  [p => p.isolatedDynamicTools, 'isolatedDynamicTools is unsupported; Pi uses its native tools.'],
   [p => p.personality != null && !['none', 'friendly', 'pragmatic'].includes(p.personality), 'personality overrides are not supported by Codex Remote.'],
   [p => p.summary != null && !['auto', 'concise', 'detailed'].includes(p.summary), 'Unsupported summary control. Pi accepts auto, concise and detailed as display hints while retaining native reasoning output; disabling summaries is unsupported.'],
   [p => p.historyMode != null && !['legacy', 'paginated'].includes(p.historyMode), 'historyMode must be legacy or paginated.'],
@@ -58,9 +101,7 @@ export function executionSettings(p, { ignoreDeveloperInstructions = false } = {
   for (const [bad, msg] of execRules) if (bad(p)) throw invalid(msg);
   if (!ignoreDeveloperInstructions && p.developerInstructions != null) throw invalid('developerInstructions overrides are not supported by Codex Remote.');
   for (const k of unsupportedKeys) if (p[k] != null) throw invalid(`${k} overrides are not supported by Codex Remote.`);
-  for (const [k, v] of Object.entries(p.config ?? {})) {
-    if (!/^(features|apps|realtime)\./.test(k) && !(['experimental_realtime_ws_model', 'model_reasoning_effort'].includes(k) && (v == null || typeof v === 'string'))) throw invalid(`Unsupported config override: ${k}`);
-  }
+  checkConfigOverrides(p.config, { ignoreDeveloperInstructions });
   const effort = p.reasoningEffort ?? p.effort ?? p.config?.model_reasoning_effort;
   if (effort != null && effort !== 'none' && !thinkingLevels.includes(effort)) throw invalid(`Unsupported reasoning effort: ${effort}`);
   return effort === 'none' ? 'off' : effort;

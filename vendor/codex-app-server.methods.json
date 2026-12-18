@@ -1,5 +1,5 @@
 {
-  "version": "0.172.0",
+  "version": "0.179.0",
   "requests": {
     "initialize": {
       "response": "#/definitions/InitializeResponse",
@@ -136,6 +136,10 @@
     "thread/section/move": {
       "response": "#/definitions/v2/ThreadSectionMoveResponse",
       "experimental": false
+    },
+    "thread/environment/attach": {
+      "response": "#/definitions/v2/ThreadEnvironmentAttachResponse",
+      "experimental": true
     },
     "thread/settings/update": {
       "response": "#/definitions/v2/ThreadSettingsUpdateResponse",
@@ -277,12 +281,20 @@
       "response": "#/definitions/v2/ThreadTurnsListResponse",
       "experimental": false
     },
+    "thread/metadata/list": {
+      "response": "#/definitions/v2/ThreadMetadataListResponse",
+      "experimental": true
+    },
     "thread/items/list": {
       "response": "#/definitions/v2/ThreadItemsListResponse",
       "experimental": false
     },
     "thread/items/read": {
       "response": "#/definitions/v2/ThreadItemsReadResponse",
+      "experimental": true
+    },
+    "thread/images/read": {
+      "response": "#/definitions/v2/ThreadImageReadResponse",
       "experimental": true
     },
     "thread/guardianReview": {
@@ -388,6 +400,10 @@
     "fs/createDirectory": {
       "response": "#/definitions/v2/FsCreateDirectoryResponse",
       "experimental": false
+    },
+    "fs/createUniqueDirectory": {
+      "response": "#/definitions/v2/FsCreateUniqueDirectoryResponse",
+      "experimental": true
     },
     "fs/getMetadata": {
       "response": "#/definitions/v2/FsGetMetadataResponse",
@@ -629,6 +645,10 @@
       "response": "#/definitions/v2/CancelLoginAccountResponse",
       "experimental": false
     },
+    "accountSession/add": {
+      "response": "#/definitions/v2/AccountSessionsAddResponse",
+      "experimental": true
+    },
     "accountSession/list": {
       "response": "#/definitions/v2/AccountSessionsResponse",
       "experimental": true
@@ -656,6 +676,14 @@
     "account/usage/read": {
       "response": "#/definitions/v2/GetAccountTokenUsageResponse",
       "experimental": false
+    },
+    "account/voiceSettings/read": {
+      "response": "#/definitions/v2/AccountVoiceSettingsReadResponse",
+      "experimental": true
+    },
+    "account/voiceSettings/write": {
+      "response": "#/definitions/v2/AccountVoiceSettingsWriteResponse",
+      "experimental": true
     },
     "account/workspaceMessages/read": {
       "response": "#/definitions/v2/GetWorkspaceMessagesResponse",
@@ -782,6 +810,7 @@
     "thread/environment/disconnected": "#/definitions/v2/EnvironmentConnectionNotification",
     "thread/settings/updated": "#/definitions/v2/ThreadSettingsUpdatedNotification",
     "thread/tokenUsage/updated": "#/definitions/v2/ThreadTokenUsageUpdatedNotification",
+    "thread/sample/textDelta": "#/definitions/v2/ThreadSampleTextDeltaNotification",
     "turn/started": "#/definitions/v2/TurnStartedNotification",
     "hook/started": "#/definitions/v2/HookStartedNotification",
     "turn/completed": "#/definitions/v2/TurnCompletedNotification",
