@@ -34,7 +34,8 @@ function initialState(steers = STEERS) {
       users: [], // active.users: { k, steer, itemId }
       observed: 0, // active.observedUsers
       answered: false,
-      answerItem: false, // active.answerItem set by message_user
+      answerItem: false, // active.hasAnswer: set by message_user, kept across user messages the turn keeps
+      answeredTruth: false, // ghost: T1 delivered a message_user answer
       interruptRequested: false,
       interrupted: false,
       finished: false,
@@ -170,6 +171,8 @@ function onUserMessage(n, entryId, opts) {
   }
   const index = t.observed;
   t.observed = index + 1;
+  // event() clears the merge target (active.answerItem) here, but `t.answerItem` models active.hasAnswer, which stays.
+  if (opts.mutateBug === 'userClearsHasAnswer') t.answerItem = false;
   const user = (t.users[index] ??= { k: null, steer: false, itemId: null });
   user.itemId ??= `L${entryId}`;
   complete(n, { turn: 'T1', entry: entryId, itemId: user.itemId, cid: user.k ? CID[user.k] : null });
@@ -381,7 +384,7 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
             });
           } else {
             const pushUser = (n) => {
-              if (n.t.answerItem && !hasPendingSteer(n)) n.ghost.steerSentAfterAnswer = true;
+              if (n.t.answeredTruth && !hasPendingSteer(n)) n.ghost.steerSentAfterAnswer = true;
               if (mutateBug !== 'pushUserAfterResponse') n.t.users.push({ k: c.k, steer: mutateBug !== 'dropSteerFlag', itemId: null });
             };
             if (s.pi.run) {
@@ -527,9 +530,10 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
           if (pi.tools < MAX_TOOL_USE) step('Pi: message_end assistant (toolUse)', (n) => { onAssistant(n, 'toolUse'); n.pi.tools++; n.pi.phase = 'tool'; });
           step('Pi: message_end assistant (stop)', (n) => { onAssistant(n, 'stop'); n.pi.phase = 'answered'; });
         }
-        if (answerSplit && pi.phase === 'tool' && !t.answerItem && s.activeTurn === 'T1') {
+        if (answerSplit && pi.phase === 'tool' && !t.answeredTruth && s.activeTurn === 'T1') {
           step('Pi: message_end toolResult (message_user -> active.answerItem)', (n) => {
             n.t.answerItem = true;
+            n.t.answeredTruth = true;
             n.pi.ends++;
           });
         }
@@ -648,7 +652,7 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
         name: 'Inv_InputHasOneOwner',
         check(s) {
           if (s.ghost.t2BeforeT1Done) return 'T2 started or claimed input before answered T1 completed';
-          if (s.ghost.steerSentAfterAnswer) return 'turn/steer sent RPC into T1 after active.answerItem was set during async prep';
+          if (s.ghost.steerSentAfterAnswer) return 'turn/steer sent RPC into T1 after it answered through message_user (active.hasAnswer) with no pending steer';
           const done = s.live.findIndex((i) => i.done === 'T1');
           for (const e of s.pi.entries) {
             if (e.role !== 'user') continue;

@@ -2,6 +2,7 @@ import { explore } from './bfs.mjs';
 import { completedTextPhase, messageUserLoadout, toUserText } from '../../../../src/codex.mjs';
 import { projectHistory } from '../../../../src/history.mjs';
 import { finalAnswers, summaryAnswers, turnView } from '../../../../src/pages.mjs';
+import { Protocol } from '../../../../src/protocol.mjs';
 
 // ============================================================================
 // Model `message-user-answers`: checks Inv_AnswerOnceInRecordOrder (Scenario Y)
@@ -9,8 +10,11 @@ import { finalAnswers, summaryAnswers, turnView } from '../../../../src/pages.mj
 // timeline entries against an independent static oracle.
 //
 // Scenario Y: consecutive valid `message_user` results within one turn merge
-// in-place into the turn's first `message_user` itemId (`A\n\nB`), while a
-// non-steer user message after `message_user` starts a new turn.
+// in-place into the first `message_user` itemId since the last user message
+// (`A\n\nB`); a steered user message in the same turn ends that merge, so
+// answers to it start a new item after it; a non-steer user message after
+// `message_user` starts a new turn. Each turn's item order (user messages and
+// final answers) is checked too, as Codex shows items in the order they start.
 //
 // Source: src/codex.mjs (toUserText, completedTextPhase, messageUserLoadout),
 // src/handlers/turns.mjs (event() for assistant/toolResult/tool_execution_end,
@@ -25,7 +29,7 @@ const clone = (s) => JSON.parse(JSON.stringify(s));
 const SCENARIOS = {
   'ab-no-steer': {
     startCapable: true,
-    expectedTurns: [{ id: 'u1', answers: [['muA', 'A\n\nB']] }],
+    expectedTurns: [{ id: 'u1', answers: [['muA', 'A\n\nB']], order: ['u1', 'muA'] }],
     expectedInvalid: [],
     steps: [
       { type: 'user', id: 'u1', text: 'go' },
@@ -39,9 +43,10 @@ const SCENARIOS = {
     ],
   },
   'ab-steer-stop': {
-    // Steer explicitly mapped with { turnId: 'u1', steer: true }: stays in u1 and merges into muA.
+    // Steer explicitly mapped with { turnId: 'u1', steer: true } after a closing stop: stays in u1 (a second
+    // projection part that mergeTurns joins), and the answer to it follows it in its own item.
     startCapable: true,
-    expectedTurns: [{ id: 'u1', answers: [['muA', 'A\n\nB']] }],
+    expectedTurns: [{ id: 'u1', answers: [['muA', 'A'], ['muB', 'B']], order: ['u1', 'muA', 'u2', 'muB'] }],
     expectedInvalid: [],
     steps: [
       { type: 'user', id: 'u1', text: 'go' },
@@ -60,8 +65,8 @@ const SCENARIOS = {
     // Non-steer user message u2 after message_user(A): splits into u1 (muA: A) and u2 (muB: B).
     startCapable: true,
     expectedTurns: [
-      { id: 'u1', answers: [['muA', 'A']] },
-      { id: 'u2', answers: [['muB', 'B']] },
+      { id: 'u1', answers: [['muA', 'A']], order: ['u1', 'muA'] },
+      { id: 'u2', answers: [['muB', 'B']], order: ['u2', 'muB'] },
     ],
     expectedInvalid: [],
     steps: [
@@ -76,9 +81,92 @@ const SCENARIOS = {
       { type: 'assistant_stop', id: 'a3', text: 'done' },
     ],
   },
+  'ab-steer-midturn': {
+    // Steer Pi takes mid-run (between tool calls, no stop) after message_user(A): one projection part.
+    // The answers to the steer (B, C) merge with each other after it, never into muA above it.
+    startCapable: true,
+    expectedTurns: [{ id: 'u1', answers: [['muA', 'A'], ['muB', 'B\n\nC']], order: ['u1', 'muA', 'u2', 'muB'] }],
+    expectedInvalid: [],
+    steps: [
+      { type: 'user', id: 'u1', text: 'go' },
+      { type: 'assistant_calls', id: 'a1', calls: [{ id: 'muA', text: 'A' }] },
+      { type: 'exec_end', id: 'muA', text: 'A' },
+      { type: 'tool_result', id: 'rA', callId: 'muA', text: 'A' },
+      { type: 'steer', id: 'u2', text: 'Agent Team' },
+      { type: 'assistant_calls', id: 'a2', calls: [{ id: 'muB', text: 'B' }] },
+      { type: 'exec_end', id: 'muB', text: 'B' },
+      { type: 'tool_result', id: 'rB', callId: 'muB', text: 'B' },
+      { type: 'assistant_calls', id: 'a3', calls: [{ id: 'muC', text: 'C' }] },
+      { type: 'exec_end', id: 'muC', text: 'C' },
+      { type: 'tool_result', id: 'rC', callId: 'muC', text: 'C' },
+      { type: 'assistant_stop', id: 'a4', text: 'done' },
+    ],
+  },
+  'join-after-steer': {
+    // Remote joins after Pi took the steer: the restored merge target must not be muA above it.
+    startCapable: true,
+    expectedAtJoin: [['muA', 'A']],
+    expectedTurns: [{ id: 'u1', answers: [['muA', 'A'], ['muB', 'B']], order: ['u1', 'muA', 'u2', 'muB'] }],
+    expectedInvalid: [],
+    steps: [
+      { type: 'user', id: 'u1', text: 'go' },
+      { type: 'assistant_calls', id: 'a1', calls: [{ id: 'muA', text: 'A' }] },
+      { type: 'exec_end', id: 'muA', text: 'A' },
+      { type: 'tool_result', id: 'rA', callId: 'muA', text: 'A' },
+      { type: 'steer', id: 'u2', text: 'more' },
+      { type: 'join' },
+      { type: 'assistant_calls', id: 'a2', calls: [{ id: 'muB', text: 'B' }] },
+      { type: 'exec_end', id: 'muB', text: 'B' },
+      { type: 'tool_result', id: 'rB', callId: 'muB', text: 'B' },
+      { type: 'assistant_stop', id: 'a3', text: 'done' },
+    ],
+  },
+  'steer-then-user': {
+    // The steer ends the merge target, but the turn still answered: an ordinary user message then starts a new turn.
+    startCapable: true,
+    expectedTurns: [
+      { id: 'u1', answers: [['muA', 'A']], order: ['u1', 'muA', 'u2'] },
+      { id: 'u3', answers: [['muC', 'C']], order: ['u3', 'muC'] },
+    ],
+    expectedInvalid: [],
+    steps: [
+      { type: 'user', id: 'u1', text: 'go' },
+      { type: 'assistant_calls', id: 'a1', calls: [{ id: 'muA', text: 'A' }] },
+      { type: 'exec_end', id: 'muA', text: 'A' },
+      { type: 'tool_result', id: 'rA', callId: 'muA', text: 'A' },
+      { type: 'steer', id: 'u2', text: 'more' },
+      { type: 'user', id: 'u3', text: 'other' },
+      { type: 'assistant_calls', id: 'a2', calls: [{ id: 'muC', text: 'C' }] },
+      { type: 'exec_end', id: 'muC', text: 'C' },
+      { type: 'tool_result', id: 'rC', callId: 'muC', text: 'C' },
+      { type: 'assistant_stop', id: 'a3', text: 'done' },
+    ],
+  },
+  'steer-stop-then-user': {
+    // As steer-then-user, but Pi stopped before taking the steer, so the steer opens a projection part of u1.
+    startCapable: true,
+    expectedTurns: [
+      { id: 'u1', answers: [['muA', 'A']], order: ['u1', 'muA', 'u2'] },
+      { id: 'u3', answers: [['muC', 'C']], order: ['u3', 'muC'] },
+    ],
+    expectedInvalid: [],
+    steps: [
+      { type: 'user', id: 'u1', text: 'go' },
+      { type: 'assistant_calls', id: 'a1', calls: [{ id: 'muA', text: 'A' }] },
+      { type: 'exec_end', id: 'muA', text: 'A' },
+      { type: 'tool_result', id: 'rA', callId: 'muA', text: 'A' },
+      { type: 'assistant_stop', id: 'a2', text: 'after A' },
+      { type: 'steer', id: 'u2', text: 'more' },
+      { type: 'user', id: 'u3', text: 'other' },
+      { type: 'assistant_calls', id: 'a3', calls: [{ id: 'muC', text: 'C' }] },
+      { type: 'exec_end', id: 'muC', text: 'C' },
+      { type: 'tool_result', id: 'rC', callId: 'muC', text: 'C' },
+      { type: 'assistant_stop', id: 'a4', text: 'done' },
+    ],
+  },
   'parallel-ooo': {
     startCapable: true,
-    expectedTurns: [{ id: 'u1', answers: [['muA', 'A\n\nB']] }],
+    expectedTurns: [{ id: 'u1', answers: [['muA', 'A\n\nB']], order: ['u1', 'muA'] }],
     expectedInvalid: [],
     steps: [
       { type: 'user', id: 'u1', text: 'go' },
@@ -92,7 +180,7 @@ const SCENARIOS = {
   'join-between-ab': {
     startCapable: true,
     expectedAtJoin: [['muA', 'A']],
-    expectedTurns: [{ id: 'u1', answers: [['muA', 'A\n\nB']] }],
+    expectedTurns: [{ id: 'u1', answers: [['muA', 'A\n\nB']], order: ['u1', 'muA'] }],
     expectedInvalid: [],
     steps: [
       { type: 'user', id: 'u1', text: 'go' },
@@ -108,7 +196,7 @@ const SCENARIOS = {
   },
   'invalid-results': {
     startCapable: true,
-    expectedTurns: [{ id: 'u1', answers: [['muOk', 'OK']] }],
+    expectedTurns: [{ id: 'u1', answers: [['muOk', 'OK']], order: ['u1', 'muOk'] }],
     expectedInvalid: ['muErr', 'muNum', 'muWs'],
     steps: [
       { type: 'user', id: 'u1', text: 'go' },
@@ -122,7 +210,7 @@ const SCENARIOS = {
   },
   'mixed-final': {
     startCapable: false,
-    expectedTurns: [{ id: 'u1', answers: [['a1:0', 'Plain final'], ['mu1', 'MU1\n\nMU2']] }],
+    expectedTurns: [{ id: 'u1', answers: [['a1:0', 'Plain final'], ['mu1', 'MU1\n\nMU2']], order: ['u1', 'a1:0', 'u2', 'mu1'] }],
     expectedInvalid: [],
     steps: [
       { type: 'user', id: 'u1', text: 'go' },
@@ -159,44 +247,40 @@ function validText(text, isError, mutateBug) {
   return toUserText('message_user', { toUser: { text } }, isError);
 }
 
-// Mirrors Protocol.mergeTurns (src/protocol.mjs) including projection.answers boundary and mergedAnswer.
+// Mirrors Protocol.mergeTurns (src/protocol.mjs): projection.answers boundary, and `openAnswer`, the message_user answer
+// that later answers extend until a user message (`projection.answerItems` holds each answer projectHistory built).
 function projectMergedTurns(entries, steerIds, mutateBug = null) {
   const entryMappings = {};
   for (const id of steerIds) entryMappings[id] = { turnId: 'u1', itemId: id, steer: true };
   const proj = projectHistory(entries, { entryMappings });
   const merged = [];
-  const mergedAnswer = new WeakMap();
+  const openAnswer = new WeakMap(), answerIds = new Set();
   let lastMapped;
   for (const p of proj.turns) {
-    const pAnswer = proj.answerItems?.get(p);
-    const segAnswerIdx = pAnswer ? p.items.indexOf(pAnswer) : -1;
     const last = merged.at(-1);
     const mapped = entryMappings[p.id]?.turnId ?? p.id;
     const id = mutateBug === 'mergeIgnoresAnswerBoundary'
       ? (last ? last.id : mapped)
       : (mapped !== lastMapped ? mapped : proj.answers.has(p.id) ? p.id : last.id);
     lastMapped = mapped;
-    if (last?.id === id) {
-      const prevIdx = mergedAnswer.get(last);
-      let nextItems;
-      if (prevIdx !== undefined && segAnswerIdx >= 0) {
-        nextItems = [...last.items];
-        nextItems[prevIdx] = { ...nextItems[prevIdx], text: `${nextItems[prevIdx].text}\n\n${p.items[segAnswerIdx].text}` };
-        for (let j = 0; j < p.items.length; j++) if (j !== segAnswerIdx) nextItems.push(p.items[j]);
-      } else {
-        if (segAnswerIdx >= 0) mergedAnswer.set(last, last.items.length + segAnswerIdx);
-        nextItems = [...last.items, ...p.items];
+    const into = last?.id === id ? last : undefined, nextItems = into ? [...last.items] : [];
+    let open = into && openAnswer.get(last);
+    for (const item of p.items) {
+      if (item.type === 'userMessage') { if (mutateBug !== 'mergeAcrossUser') open = undefined; }
+      else if (proj.answerItems?.has(item)) {
+        answerIds.add(item.id);
+        if (open !== undefined) { nextItems[open] = { ...nextItems[open], text: `${nextItems[open].text}\n\n${item.text}` }; continue; }
+        open = nextItems.length;
       }
-      Object.assign(last, { items: nextItems, status: p.status });
-    } else {
-      const next = { ...p, id, items: [...p.items] };
-      if (segAnswerIdx >= 0) mergedAnswer.set(next, segAnswerIdx);
-      merged.push(next);
+      nextItems.push(item);
     }
+    if (into) Object.assign(last, { items: nextItems, status: p.status });
+    else merged.push({ ...p, id, items: nextItems });
+    openAnswer.set(merged.at(-1), open);
   }
   const lastTurn = merged.at(-1);
-  const lastAnsIdx = lastTurn ? mergedAnswer.get(lastTurn) : undefined;
-  return { turns: merged, lastAnswerItem: lastAnsIdx !== undefined ? lastTurn.items[lastAnsIdx] : null };
+  const lastAnsIdx = lastTurn ? openAnswer.get(lastTurn) : undefined;
+  return { turns: merged, lastAnswerItem: lastAnsIdx !== undefined ? lastTurn.items[lastAnsIdx] : null, answerIds };
 }
 
 // Mirrors thread/timeline/list in src/handlers/history.mjs.
@@ -208,8 +292,13 @@ function timelineTurns(turns) {
     const answers = entries
       .filter((e) => e.type === 'item' && e.item.type === 'agentMessage' && e.item.phase === 'final_answer' && e.item.text.trim())
       .map((e) => [e.item.id, e.item.text]);
-    return { id: turn.id, answers };
+    return { id: turn.id, answers, order: shownOrder(entries.filter((e) => e.type === 'item').map((e) => e.item)) };
   });
+}
+
+// User messages and final answers in the order a turn shows them.
+function shownOrder(items) {
+  return items.filter((i) => i.type === 'userMessage' || (i.type === 'agentMessage' && i.phase === 'final_answer' && i.text.trim())).map((i) => i.id);
 }
 
 function curLiveTurn(n) {
@@ -218,8 +307,10 @@ function curLiveTurn(n) {
 
 function recordLiveMessageUser(n, id, text, mutateBug) {
   const cur = curLiveTurn(n);
+  cur.hasAnswer = true;
   if (mutateBug === 'separateFinalAnswerIds') {
     cur.answers.push({ id, text });
+    cur.order.push(id);
     return;
   }
   if (mutateBug === 'duplicateCumulativeIds') {
@@ -227,6 +318,7 @@ function recordLiveMessageUser(n, id, text, mutateBug) {
     const merged = prev !== null ? `${prev}\n\n${text}` : text;
     cur.answerIdx = cur.answers.length;
     cur.answers.push({ id, text: merged });
+    cur.order.push(id);
     return;
   }
   if (cur.answerIdx !== null) {
@@ -234,22 +326,30 @@ function recordLiveMessageUser(n, id, text, mutateBug) {
   } else {
     cur.answerIdx = cur.answers.length;
     cur.answers.push({ id, text });
+    cur.order.push(id);
   }
 }
 
 function applyStep(n, st, mutateBug) {
   if (st.type === 'user') {
     appendEntry(n.entries, st.id, { role: 'user', content: st.text });
-    // Non-steer user message starts a new turn when no turn exists or current turn answered.
+    // Non-steer user message starts a new turn when no turn exists or current turn answered (active.hasAnswer), even
+    // when a steer since ended its merge target.
     const cur = curLiveTurn(n);
-    if (!cur || cur.answerIdx !== null) {
-      n.liveTurns.push({ id: st.id, answers: [], answerIdx: null });
+    if (!cur || (mutateBug === 'userSplitUsesAnswerTarget' ? cur.answerIdx !== null : cur.hasAnswer)) {
+      n.liveTurns.push({ id: st.id, answers: [], answerIdx: null, order: [], hasAnswer: false });
     }
+    // event(): a user message ends the answer later message_user results extend (active.answerItem = undefined).
+    curLiveTurn(n).answerIdx = null;
+    curLiveTurn(n).order.push(st.id);
     return;
   }
   if (st.type === 'steer') {
     appendEntry(n.entries, st.id, { role: 'user', content: st.text });
     n.steers.push(st.id);
+    const cur = curLiveTurn(n);
+    if (mutateBug !== 'steerKeepsAnswerTarget') cur.answerIdx = null;
+    cur.order.push(st.id);
     return;
   }
   if (st.type === 'assistant_calls') {
@@ -293,21 +393,26 @@ function applyStep(n, st, mutateBug) {
     appendEntry(n.entries, st.id, msg);
     if (!n.capable && completedTextPhase(msg, 0, 0) === 'final_answer' && st.text.trim()) {
       curLiveTurn(n).answers.push({ id: `${st.id}:0`, text: st.text });
+      curLiveTurn(n).order.push(`${st.id}:0`);
     }
     return;
   }
   if (st.type === 'join') {
-    const { turns, lastAnswerItem } = projectMergedTurns(n.entries, n.steers, mutateBug);
+    const { turns, lastAnswerItem, answerIds } = projectMergedTurns(n.entries, n.steers, mutateBug);
     const turn = turns.at(-1);
     const restored = (turn?.items ?? [])
       .filter((i) => i.type === 'agentMessage' && i.phase === 'final_answer' && i.text.trim())
       .map((i) => ({ id: i.id, text: i.text }));
     n.joined = true;
     n.joinRestored = restored.map((i) => [i.id, i.text]);
-    const idx = lastAnswerItem ? restored.findIndex((i) => i.id === lastAnswerItem.id) : -1;
+    // joinExternalTurn: the merge target is the last message_user answer with no user message after it.
+    const target = mutateBug === 'joinKeepsAnswerTarget'
+      ? turn?.items.findLast((i) => i.type === 'agentMessage' && i.phase === 'final_answer')
+      : lastAnswerItem;
+    const idx = target ? restored.findIndex((i) => i.id === target.id) : -1;
     n.liveTurns = turns.map((t, ti) => ti === turns.length - 1
-      ? { id: t.id, answers: restored, answerIdx: idx >= 0 ? idx : null }
-      : { id: t.id, answers: finalAnswers(t.items).map((i) => ({ id: i.id, text: i.text })), answerIdx: null });
+      ? { id: t.id, answers: restored, answerIdx: idx >= 0 ? idx : null, order: shownOrder(t.items), hasAnswer: restored.some((i) => answerIds.has(i.id)) }
+      : { id: t.id, answers: finalAnswers(t.items).map((i) => ({ id: i.id, text: i.text })), answerIdx: null, order: shownOrder(t.items) });
     const loadout = messageUserLoadout(n.entries.map((e) => e.message));
     n.capable = loadout.capable;
   }
@@ -369,10 +474,19 @@ export function runAnswersModel({ scenario = 'ab-no-steer', mutateBug = null } =
 
           const { turns } = projectMergedTurns(s.entries, s.steers, mutateBug);
           if (!turns.length) return 'projected turns missing';
+          if (!mutateBug) {
+            // The mirror must match the real Protocol.mergeTurns, so the oracle checks production code.
+            const entryMappings = Object.fromEntries(s.steers.map((id) => [id, { turnId: 'u1', itemId: id, steer: true }]));
+            const real = Protocol.prototype.mergeTurns.call({ meta: { entries: entryMappings } }, projectHistory(s.entries, { entryMappings }));
+            if (JSON.stringify(real) !== JSON.stringify(turns)) return `mirror mergeTurns ${JSON.stringify(turns)} != Protocol.mergeTurns ${JSON.stringify(real)}`;
+          }
 
           const expected = JSON.stringify(spec.expectedTurns);
-          const live = JSON.stringify(s.liveTurns.map((t) => ({ id: t.id, answers: t.answers.map((a) => [a.id, a.text]) })));
-          const full = JSON.stringify(turns.map((t) => ({ id: t.id, answers: finalAnswers(turnView(t, 'full').items).map((i) => [i.id, i.text]) })));
+          const live = JSON.stringify(s.liveTurns.map((t) => ({ id: t.id, answers: t.answers.map((a) => [a.id, a.text]), order: t.order })));
+          const full = JSON.stringify(turns.map((t) => {
+            const items = turnView(t, 'full').items;
+            return { id: t.id, answers: finalAnswers(items).map((i) => [i.id, i.text]), order: shownOrder(items) };
+          }));
           const summary = JSON.stringify(turns.map((t) => {
             const view = mutateBug === 'summaryOnlyLastAnswer'
               ? { ...t, itemsView: 'summary', items: [t.items.find((i) => i.type === 'userMessage'), t.items.findLast((i) => i.type === 'agentMessage')].filter(Boolean) }
@@ -383,7 +497,8 @@ export function runAnswersModel({ scenario = 'ab-no-steer', mutateBug = null } =
 
           if (live !== expected) return `live answers ${live} != static expected ${expected}`;
           if (full !== expected) return `full answers ${full} != static expected ${expected}`;
-          if (summary !== expected) return `summary answers ${summary} != static expected ${expected}`;
+          // The summary view keeps only the first user message, so it checks answers alone.
+          if (summary !== JSON.stringify(spec.expectedTurns.map(({ id, answers }) => ({ id, answers })))) return `summary answers ${summary} != static expected ${expected}`;
           if (timeline !== expected) return `timeline answers ${timeline} != static expected ${expected}`;
 
           const allLiveAnswers = s.liveTurns.flatMap((t) => t.answers);

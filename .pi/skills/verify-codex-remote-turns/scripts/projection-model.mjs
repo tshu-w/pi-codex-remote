@@ -60,13 +60,10 @@ const MAPPING_UPDATES = [
 // Mirrors Protocol.mergeTurns (src/protocol.mjs).
 function mergeTurns(projection, entryMappings, mutateBug) {
   const merged = [];
-  const quiet = new WeakMap(), mergedAnswer = new WeakMap();
+  const quiet = new WeakMap(), openAnswer = new WeakMap();
   let lastMapped;
   for (const p of projection.turns) {
-    const pAnswer = projection.answerItems?.get(p);
-    let segAnswerIdx = -1;
-    const items = p.items.map((item, idx) => {
-      if (item === pAnswer) segAnswerIdx = idx;
+    const items = p.items.map((item) => {
       const m = entryMappings[item.id];
       const clientId = item.type === 'userMessage' && m?.clientId ? m.clientId : item.clientId;
       return (m?.itemId ?? item.id) === item.id && clientId === item.clientId
@@ -78,23 +75,20 @@ function mergeTurns(projection, entryMappings, mutateBug) {
     const id = mapped !== lastMapped ? mapped : projection.answers.has(p.id) ? p.id : last.id;
     lastMapped = mapped;
     const status = p.status === 'inProgress' ? 'interrupted' : p.status;
-    if (last?.id === id) {
-      const prevIdx = mergedAnswer.get(last);
-      let nextItems;
-      if (prevIdx !== undefined && segAnswerIdx >= 0) {
-        nextItems = [...last.items];
-        nextItems[prevIdx] = { ...nextItems[prevIdx], text: `${nextItems[prevIdx].text}\n\n${items[segAnswerIdx].text}` };
-        for (let j = 0; j < items.length; j++) if (j !== segAnswerIdx) nextItems.push(items[j]);
-      } else {
-        if (segAnswerIdx >= 0) mergedAnswer.set(last, last.items.length + segAnswerIdx);
-        nextItems = [...last.items, ...items];
+    const into = last?.id === id ? last : undefined, nextItems = into ? [...last.items] : [];
+    let open = into && openAnswer.get(last);
+    p.items.forEach((raw, j) => {
+      const item = items[j];
+      if (item.type === 'userMessage') open = undefined;
+      else if (projection.answerItems?.has(raw)) {
+        if (open !== undefined) { nextItems[open] = { ...nextItems[open], text: `${nextItems[open].text}\n\n${item.text}` }; return; }
+        open = nextItems.length;
       }
-      Object.assign(last, { items: nextItems, status, error: p.error, completedAt: p.completedAt });
-    } else {
-      const next = { ...p, id, items, status };
-      if (segAnswerIdx >= 0) mergedAnswer.set(next, segAnswerIdx);
-      merged.push(next);
-    }
+      nextItems.push(item);
+    });
+    if (into) Object.assign(last, { items: nextItems, status, error: p.error, completedAt: p.completedAt });
+    else merged.push({ ...p, id, items: nextItems, status });
+    openAnswer.set(merged.at(-1), open);
     if (projection.quiet?.has(p)) quiet.set(merged.at(-1), projection.quiet.get(p));
   }
   const folded = foldQuietTurns(merged, quiet, null);
