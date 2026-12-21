@@ -241,7 +241,8 @@ export class Protocol {
   mergeTurns(projection, active) {
     const deferred = Boolean(active?.deferred);
     let merged = [], lastMapped;
-    const quiet = new WeakMap(), mergedAnswer = new WeakMap();
+    // `openAnswer` has, for each merged turn, the index of the message_user answer that later answers extend until a user message.
+    const quiet = new WeakMap(), openAnswer = new WeakMap();
     for (const p of projection.turns) {
       // A turn still waiting to show, as live.
       if (deferred && active.priorEntries && !active.priorEntries.has(p.id)) continue;
@@ -250,33 +251,27 @@ export class Protocol {
       lastMapped = mapped;
       const doneSplit = Boolean(this.meta.completedTurns?.[id] && id !== active?.turn.id);
       const status = p.status === 'inProgress' && id !== active?.turn.id ? (doneSplit ? 'completed' : 'interrupted') : p.status;
-      const pAnswer = projection.answerItems?.get(p);
-      let segAnswerIdx = -1;
-      const items = p.items.map((item, idx) => {
-        if (item === pAnswer) segAnswerIdx = idx;
+      const items = p.items.map(item => {
         const m = this.meta.entries[item.id], clientId = item.type === 'userMessage' && m?.clientId ? m.clientId : item.clientId;
         const fail = doneSplit && item.status === 'inProgress';
         return (m?.itemId ?? item.id) === item.id && clientId === item.clientId && !fail
           ? item
           : { ...item, id: m?.itemId ?? item.id, ...(item.type === 'userMessage' ? { clientId } : {}), ...(fail ? { status: 'failed', ...(item.type === 'dynamicToolCall' ? { success: false } : {}) } : {}) };
       });
-      if (last?.id === id) {
-        const prevIdx = mergedAnswer.get(last);
-        let nextItems;
-        if (prevIdx !== undefined && segAnswerIdx >= 0) {
-          nextItems = [...last.items];
-          nextItems[prevIdx] = { ...nextItems[prevIdx], text: `${nextItems[prevIdx].text}\n\n${items[segAnswerIdx].text}` };
-          for (let j = 0; j < items.length; j++) if (j !== segAnswerIdx) nextItems.push(items[j]);
-        } else {
-          if (segAnswerIdx >= 0) mergedAnswer.set(last, last.items.length + segAnswerIdx);
-          nextItems = [...last.items, ...items];
+      const into = last?.id === id ? last : undefined, nextItems = into ? [...last.items] : [];
+      let open = into && openAnswer.get(last);
+      p.items.forEach((raw, j) => {
+        const item = items[j];
+        if (item.type === 'userMessage') open = undefined;
+        else if (projection.answerItems?.has(raw)) {
+          if (open !== undefined) { nextItems[open] = { ...nextItems[open], text: `${nextItems[open].text}\n\n${item.text}` }; return; }
+          open = nextItems.length;
         }
-        Object.assign(last, { items: nextItems, status, error: p.error, completedAt: p.completedAt });
-      } else {
-        const next = { ...p, id, items, status };
-        if (segAnswerIdx >= 0) mergedAnswer.set(next, segAnswerIdx);
-        merged.push(next);
-      }
+        nextItems.push(item);
+      });
+      if (into) Object.assign(last, { items: nextItems, status, error: p.error, completedAt: p.completedAt });
+      else merged.push({ ...p, id, items: nextItems, status });
+      openAnswer.set(merged.at(-1), open);
       if (projection.quiet?.has(p)) quiet.set(merged.at(-1), projection.quiet.get(p));
     }
     return foldQuietTurns(merged, quiet, active?.turn.id);

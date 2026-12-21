@@ -296,11 +296,14 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
   } else agents = sessionAgents(branch);
   const turns = resume ? previous.turns.slice(0, previous.frozen) : [], tools = new Map();
   const inputs = resume ? previous.inputs : new Map(), answers = resume ? previous.answers : new Set();
-  let start = resume ? previous.start : 0, turn, ended = false, answered = false, notices = false, answerItem;
+  let start = resume ? previous.start : 0, turn, ended = false, answered = false, notices = false, answerItem, hasAnswer = false;
+  // Whether the turn of the part that starts at `start` had answered before it, which a read that resumes there carries.
+  let startHasAnswer = resume ? previous.startHasAnswer : false;
   const loadout = resume && previous.loadout ? previous.loadout.clone() : messageUserLoadout();
   let startLoadout = loadout.clone();
   // Turns whose run answered with a stop while the session spoke through message_user, which Protocol.turns may fold.
-  const quiet = resume ? previous.quiet : new WeakMap(), answerItems = resume ? previous.answerItems : new WeakMap();
+  // `answerItems` holds each item message_user answers built, which later answers before the next user message extend.
+  const quiet = resume ? previous.quiet : new WeakMap(), answerItems = resume ? previous.answerItems : new WeakSet();
   const turnOf = id => entryMappings[id]?.turnId ?? id;
   // A turn shows when it has items, failed or was interrupted, as one whose plain text stays hidden may, or ran (`quiet` has
   // each turn with an assistant message) having started outside message_user, as such a run shows live at once.
@@ -312,22 +315,28 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
     const visibleCustom = entry.type === 'custom_message' && entry.display, notice = visibleCustom || (role === 'custom' && msg.display !== false);
     if (!msg && !visibleCustom && entry.type !== 'compaction' && entry.type !== 'branch_summary') continue;
     const mapping = entryMappings[entry.id], curTurnId = turn ? turnOf(turn.id) : undefined;
-    const newTurn = (role === 'user' && (ended || notices || (Boolean(answerItem) && !(mapping?.steer && (!mapping.turnId || mapping.turnId === curTurnId))))) || (notice && ended) || !turn
+    const newTurn = (role === 'user' && (ended || notices || (hasAnswer && !(mapping?.steer && (!mapping.turnId || mapping.turnId === curTurnId))))) || (notice && ended) || !turn
       || ((role === 'user' || notice) && mapping?.turnId && mapping.turnId !== curTurnId)
       || (role === 'bashExecution' && !(mapping && !mapping.turnId))
       || (entry.type === 'compaction' && mapping?.turnId && (mapping.compactionTurn || mapping.turnId !== curTurnId));
     if (newTurn) {
       if ((turn && !shown(turn) && answers.delete(turn.id))
-        || (role === 'user' && Boolean(answerItem) && !mapping?.steer)
+        || (role === 'user' && hasAnswer && !mapping?.steer)
         || (answered && (notice || role === 'user') && !mapping?.steer)) answers.add(entry.id);
-      if (turn?.status === 'inProgress' && answerItem && role === 'user') turn.status = 'completed';
+      if (turn?.status === 'inProgress' && hasAnswer && role === 'user') turn.status = 'completed';
+      // A steer after a stop opens a part that mergeTurns joins to the same turn, which still answered.
+      const sameTurn = Boolean(mapping?.steer && mapping.turnId && mapping.turnId === curTurnId);
       ended = role !== 'user' && !notice; answered = false; notices = notice; answerItem = undefined;
+      hasAnswer = startHasAnswer = turn ? hasAnswer && sameTurn : startHasAnswer;
       if (shown(turn)) turns.push(turn);
       start = i; startLoadout = loadout.clone(); tools.clear();
       turn = { id: entry.id, items: [], itemsView: 'full', status: 'completed', error: null, startedAt: Math.floor(Date.parse(entry.timestamp) / 1000), completedAt: null, durationMs: null };
     }
-    if (role === 'user') turn.items.push({ type: 'userMessage', id: entry.id, clientId: clientIds[entry.id] ?? msg.clientId ?? null, content: userContent(msg.content, imageMapper) });
-    else if (role === 'assistant') {
+    if (role === 'user') {
+      // Answers after a user message, as to a steer, follow it in their own item; the turn still has answered.
+      answerItem = undefined;
+      turn.items.push({ type: 'userMessage', id: entry.id, clientId: clientIds[entry.id] ?? msg.clientId ?? null, content: userContent(msg.content, imageMapper) });
+    } else if (role === 'assistant') {
       const lastText = (msg.content ?? []).findLastIndex(b => b.type === 'text');
       for (const [bi, b] of (msg.content ?? []).entries()) {
         const id = `${entry.id}:${bi}`;
@@ -346,11 +355,12 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
     } else if (role === 'toolResult') {
       const toUser = toUserText(msg.toolName, msg.details, msg.isError);
       if (toUser !== undefined) {
+        hasAnswer = true;
         if (answerItem) answerItem.text = `${answerItem.text}\n\n${toUser}`;
         else {
           answerItem = agentItem(msg.toolCallId, toUser, 'final_answer');
           turn.items.push(answerItem);
-          answerItems.set(turn, answerItem);
+          answerItems.add(answerItem);
         }
         loadout.see(msg);
       } else {
@@ -368,5 +378,5 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
   }
   const frozen = turns.length;
   if (shown(turn)) turns.push(turn);
-  return { turns, branch, start, frozen, inputs, answers, agents: agents.length, agentsList: agents, loadout: startLoadout, linear, quiet, answerItems };
+  return { turns, branch, start, frozen, inputs, answers, agents: agents.length, agentsList: agents, loadout: startLoadout, linear, quiet, answerItems, startHasAnswer };
 }

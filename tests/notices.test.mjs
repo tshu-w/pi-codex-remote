@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { projectHistory, projectTurns, runningAgents, searchableText } from '../src/history.mjs';
+import { Protocol } from '../src/protocol.mjs';
 import { model, setup, waitFor } from './harness.mjs';
 
 const timestamp = new Date(0).toISOString();
@@ -447,14 +448,33 @@ test("same-run user input splits after a valid message_user answer unless alread
     ]);
     assert.ok(cold.answers.has('u2'));
   }
-  // A steer already committed to the same turn before message_user ran stays in that turn.
+  // A steer already committed to the same turn before message_user ran stays in that turn, and the answer to it follows it.
   const committedSteer = { u1: { turnId: 't1' }, u2: { turnId: 't1', steer: true } };
   let prevSteer;
   for (let len = 1; len <= withAnswer.length; len++) prevSteer = projectHistory(withAnswer.slice(0, len), { entryMappings: committedSteer, previous: prevSteer });
   const coldSteer = projectHistory(withAnswer, { entryMappings: committedSteer });
   assert.deepEqual(prevSteer.turns, coldSteer.turns);
-  assert.deepEqual(coldSteer.turns.map(t => [t.id, t.status, answersOf([t])]), [['u1', 'completed', [['m1', 'A\n\nB']]]]);
+  assert.deepEqual(coldSteer.turns.map(t => [t.id, t.status, answersOf([t])]), [['u1', 'completed', [['m1', 'A'], ['m2', 'B']]]]);
+  assert.deepEqual(coldSteer.turns[0].items.filter(i => ['userMessage', 'agentMessage'].includes(i.type)).map(i => i.id), ['u1', 'm1', 'u2', 'm2']);
   assert.equal(coldSteer.answers.has('u2'), false);
+  // The turn still answered after the steer: an ordinary user message then starts a new turn.
+  const afterSteer = chain([user('u1', 'First'), ...told('m1', 'A'), user('u2', 'Steer'), user('u3', 'Third'), ...told('m3', 'C'), assistant('a1', 'stop', [text('Done')])]);
+  let prevAfter;
+  for (let len = 1; len <= afterSteer.length; len++) prevAfter = projectHistory(afterSteer.slice(0, len), { entryMappings: committedSteer, previous: prevAfter });
+  const coldAfter = projectHistory(afterSteer, { entryMappings: committedSteer });
+  assert.deepEqual(prevAfter.turns, coldAfter.turns);
+  assert.deepEqual(coldAfter.turns.map(t => [t.id, t.items.filter(i => ['userMessage', 'agentMessage'].includes(i.type)).map(i => i.id)]), [['u1', ['u1', 'm1', 'u2']], ['u3', ['u3', 'm3']]]);
+  assert.ok(coldAfter.answers.has('u3'));
+  // Also when Pi stopped before taking the steer, so the steer opens a part of the same turn.
+  const afterStop = chain([user('u1', 'First'), ...told('m1', 'A'), assistant('a0', 'stop', [text('Closing')]), user('u2', 'Steer'), user('u3', 'Third'), ...told('m3', 'C'), assistant('a1', 'stop', [text('Done')])]);
+  let prevStop;
+  for (let len = 1; len <= afterStop.length; len++) prevStop = projectHistory(afterStop.slice(0, len), { entryMappings: committedSteer, previous: prevStop });
+  const coldStop = projectHistory(afterStop, { entryMappings: committedSteer });
+  assert.deepEqual(prevStop.turns, coldStop.turns);
+  assert.deepEqual(coldStop.turns.map(t => t.items.filter(i => ['userMessage', 'agentMessage'].includes(i.type)).map(i => i.id)), [['u1', 'm1'], ['u2'], ['u3', 'm3']]);
+  assert.ok(coldStop.answers.has('u3'));
+  const protocol = Object.create(Protocol.prototype, { meta: { value: { entries: committedSteer } } });
+  assert.deepEqual(protocol.mergeTurns(coldStop).map(t => [t.id, t.items.filter(i => ['userMessage', 'agentMessage'].includes(i.type)).map(i => i.id)]), [['t1', ['u1', 'm1', 'u2']], ['u3', ['u3', 'm3']]]);
   // Before any valid message_user answer (including a failed message_user), same-run user input stays in the turn.
   const withoutAnswer = chain([user('u1', 'First'), ...told('m1', 'Nope', { isError: true }), user('u2', 'Steer'), assistant('a1', 'stop', [text('Done')])]);
   const single = projectHistory(withoutAnswer);

@@ -38,7 +38,7 @@ export const turnsHandlers = {
       if (!await active.acceptance) throw invalid('The initial prompt was not accepted.');
       const hasPendingSteer = () => active.users.slice(active.observedUsers ?? 0).some(u => u.steer && u.committed);
       if (active.interrupted || active.interruptRequested || active.finished || active.split || this.active.get(p.threadId) !== active) throw invalidRequest('no active turn to steer');
-      if (active.answerItem && !hasPendingSteer()) {
+      if (active.hasAnswer && !hasPendingSteer()) {
         await this.closeAnsweredTurnForStart(active);
         throw invalidRequest('no active turn to steer');
       }
@@ -46,7 +46,7 @@ export const turnsHandlers = {
       const ext = cmd !== undefined && (await active.rpc.request('get_commands')).commands.some(c => c.source === 'extension' && c.name === cmd);
       await active.rpc.refresh();
       if (active.interrupted || active.interruptRequested || active.finished || active.split || this.active.get(p.threadId) !== active) throw invalidRequest('no active turn to steer');
-      if (active.answerItem && !hasPendingSteer()) {
+      if (active.hasAnswer && !hasPendingSteer()) {
         await this.closeAnsweredTurnForStart(active);
         throw invalidRequest('no active turn to steer');
       }
@@ -201,7 +201,7 @@ export const turnsMethods = {
         if (active.started.has(callId)) started.add(callId);
       }
       for (const [callId, input] of active.toolInputs ?? []) if (!active.completed.has(callId)) toolInputs.set(callId, input);
-      this.steerSplits.set(threadId, { rpc, turnId: active.turn.id, answerItem: active.answerItem, tools, toolInputs, toolStartedAt, started });
+      this.steerSplits.set(threadId, { rpc, turnId: active.turn.id, open: true, answerItem: active.answerItem, tools, toolInputs, toolStartedAt, started });
     }
     this.finishNotification(active);
   },
@@ -557,11 +557,12 @@ export const turnsMethods = {
           return id && id !== item.id ? { ...item, id } : item;
         };
         for (const part of parts) {
-          const pAnswer = history.answerItems?.get(part);
           for (const raw of part.items) {
+            if (raw.type === 'userMessage') { active.answerItem = undefined; continue; }
             if (raw.type !== 'agentMessage' || raw.phase !== 'final_answer' || !raw.text.trim()) continue;
             const item = { ...remap(raw) };
-            if (raw === pAnswer) {
+            if (history.answerItems?.has(raw)) {
+              active.hasAnswer = true;
               if (active.answerItem) active.answerItem.text = `${active.answerItem.text}\n\n${item.text}`;
               else { active.answerItem = item; active.started.add(item.id); active.turn.items.push(item); active.completed.add(item.id); }
             } else {
@@ -569,11 +570,10 @@ export const turnsMethods = {
             }
           }
         }
-        const nativeAnswer = native && history.answerItems?.get(native);
         // Restore items and running tools for both deferred and visible joins so in-flight tools still complete.
         for (const raw of native?.items ?? []) {
           const item = remap(raw);
-          if (raw === nativeAnswer || active.started.has(item.id)) continue;
+          if (history.answerItems?.has(raw) || active.started.has(item.id)) continue;
           if (item.status !== 'inProgress') {
             if (active.deferred) this.emitItem(active, item);
             else { active.started.add(item.id); active.completed.add(item.id); }
@@ -762,11 +762,11 @@ export const turnsMethods = {
       if (!split) return;
       if (e.type === 'message_end') {
         const msg = e.message;
-        if (msg?.role === 'assistant' && split.answerItem) {
+        if (msg?.role === 'assistant' && split.open) {
           for (const c of msg.content ?? []) if (c.type === 'toolCall' && !split.toolInputs.has(c.id)) split.toolInputs.set(c.id, { name: c.name, args: c.arguments });
           return;
         }
-        if (msg?.role === 'custom' && msg.display !== false && split.answerItem) {
+        if (msg?.role === 'custom' && msg.display !== false && split.open) {
           const id = randomUUID();
           for (const item of noticeItems(id, msg, { cwd: rpc.cwd, agents: rpc.agents })) {
             this.notify(rpc.id, 'item/started', { threadId: rpc.id, turnId: split.turnId, item, startedAtMs: Date.now() });
@@ -778,11 +778,14 @@ export const turnsMethods = {
         const text = toUserText(msg.toolName, msg.details, msg.isError);
         if (text !== undefined) {
           seeLoadout(msg);
-          if (split.answerItem) {
-            split.answerItem.text = `${split.answerItem.text}\n\n${text}`;
-            this.notify(rpc.id, 'item/completed', { threadId: rpc.id, turnId: split.turnId, item: split.answerItem, completedAtMs: Date.now() });
+          if (split.answerItem) split.answerItem.text = `${split.answerItem.text}\n\n${text}`;
+          else if (split.open) {
+            // T1 closed after a user message ended its answer: what it says next shows after that message.
+            split.answerItem = agentItem(msg.toolCallId, text, 'final_answer');
+            this.notify(rpc.id, 'item/started', { threadId: rpc.id, turnId: split.turnId, item: split.answerItem, startedAtMs: Date.now() });
           }
-        } else if (split.answerItem) {
+          if (split.answerItem) this.notify(rpc.id, 'item/completed', { threadId: rpc.id, turnId: split.turnId, item: split.answerItem, completedAtMs: Date.now() });
+        } else if (split.open) {
           const input = split.toolInputs?.get(msg.toolCallId);
           const item = split.tools?.get(msg.toolCallId) ?? toolItem(msg.toolCallId, msg.toolName, input?.args ?? null, { cwd: rpc.cwd, senderThreadId: rpc.id });
           const durationMs = msg.durationMs ?? (split.toolStartedAt?.has(msg.toolCallId) ? Date.now() - split.toolStartedAt.get(msg.toolCallId) : null);
@@ -794,7 +797,7 @@ export const turnsMethods = {
           this.notify(rpc.id, 'item/completed', { threadId: rpc.id, turnId: split.turnId, item, completedAtMs: Date.now() });
           split.tools?.delete(msg.toolCallId); split.toolInputs?.delete(msg.toolCallId); split.toolStartedAt?.delete(msg.toolCallId);
         }
-      } else if (e.type === 'tool_execution_start' && e.toolName !== 'message_user' && !e.parentToolCallId && split.answerItem) {
+      } else if (e.type === 'tool_execution_start' && e.toolName !== 'message_user' && !e.parentToolCallId && split.open) {
         const item = toolItem(e.toolCallId, e.toolName, e.args, { cwd: rpc.cwd, senderThreadId: rpc.id });
         const collab = e.toolName === 'agent' && ['spawn', 'send', 'interrupt', 'abort', 'wait', 'list'].includes(e.args?.action);
         if (!collab && !['read', 'edit', 'write', 'message_user'].includes(e.toolName) && !e.toolName.startsWith('mcp__')) {
@@ -849,7 +852,7 @@ export const turnsMethods = {
       if (event.type === 'message_end' && event.message.role === 'user') {
         if (!active.sent) {
           (active.preSendUserSeqs ??= []).push(rpc.eventSeq ?? 0);
-          if (active.splitFrom) active.splitFrom.answerItem = undefined;
+          if (active.splitFrom) Object.assign(active.splitFrom, { open: false, answerItem: undefined });
           return;
         }
         active.awaitingSteerUser = false;
@@ -870,7 +873,7 @@ export const turnsMethods = {
     if (!active.kind && event.type === 'message_end') {
       const nextUser = active.users[active.observedUsers ?? 0];
       if (event.message.role === 'user' && nextUser?.steer) active.answered = false;
-      else if (event.message.role === 'user' && active.answerItem) active = this.nextTurn(active);
+      else if (event.message.role === 'user' && active.hasAnswer) active = this.nextTurn(active);
       else if (active.answered) {
         if (event.message.role === 'custom' && event.message.display && active.users.slice(active.observedUsers ?? 0).some(u => u.steer && u.committed)) {
           active.answered = false;
@@ -907,6 +910,9 @@ export const turnsMethods = {
         if (active.startCapable !== undefined) this.showTurn(active);
         active.quiet = false;
         active.stopReason = undefined;
+        // Answers after a user message, as to a steer, follow it in their own item, as history has them; `hasAnswer` keeps
+        // that the turn answered, which decides where later input goes.
+        active.answerItem = undefined;
         const idx = active.observedUsers ?? 0; active.observedUsers = idx + 1;
         const user = (active.users[idx] ??= { clientId: null });
         user.itemId ??= randomUUID();
@@ -954,6 +960,7 @@ export const turnsMethods = {
         const durationMs = msg.durationMs ?? active.toolDurations?.get(msg.toolCallId) ?? (active.toolStartedAt?.has(msg.toolCallId) ? Date.now() - active.toolStartedAt.get(msg.toolCallId) : null);
         if (text !== undefined) {
           if (active.startCapable !== undefined) this.showTurn(active);
+          active.hasAnswer = true;
           if (active.answerItem) {
             active.answerItem.text = `${active.answerItem.text}\n\n${text}`;
             this.notify(rpc.id, 'item/completed', { threadId: rpc.id, turnId: active.turn.id, item: active.answerItem, completedAtMs: Date.now() });
