@@ -227,5 +227,6 @@ export async function serve({ auto = false } = {}) {
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url) && !process.argv.includes('--check')) {
+  process.title = 'pi-codex-remote';
   serve({ auto: process.argv.includes('--auto-start') }).catch(e => { console.error(`${new Date().toISOString()} ${e.message}`); process.exitCode = 1; });
 }

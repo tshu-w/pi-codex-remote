@@ -125,7 +125,7 @@ export async function setup(t, { hosted, messageUser } = {}) {
       const pid = Number(/^h-(\d+)\.sock$/.exec(file)?.[1]);
       if (pid) try { process.kill(pid); } catch {}
     }
-    if (hosted) spawnSync('/usr/bin/pkill', ['-f', `daemon.mjs ${dirs.sessions}`]);
+    if (hosted) spawnSync('/usr/bin/pkill', ['-f', `(daemon\\.mjs|pi-agents-daemon) ${dirs.sessions}`]);
     await rm(root, { recursive: true, force: true });
   });
   // Archive moves files into a fixture directory instead of the user's Trash.
