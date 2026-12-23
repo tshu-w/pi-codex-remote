@@ -172,17 +172,18 @@ async function withScanBudget(bytes, isAborted, fn) {
   finally { scanInFlight -= bytes; wakeScanWaiters(); }
 }
 
-/** A session file's header, from its first line alone. */
+/** A session file's header, from its first nonblank line alone; undefined when it has none. */
 export async function readHeader(path) {
   const handle = await open(path, 'r');
   try {
     let text = '';
-    for (let at = 0, buf = Buffer.alloc(64 * 1024); !text.includes('\n'); ) {
+    for (let at = 0, buf = Buffer.alloc(64 * 1024); ; ) {
+      const line = text.split('\n').slice(0, -1).find(l => l.trim());
+      if (line) { const header = JSON.parse(line); return header?.type === 'session' ? header : undefined; }
       const { bytesRead } = await handle.read(buf, 0, buf.length, at);
-      if (!bytesRead) break;
+      if (!bytesRead) { const rest = text.trim(); if (!rest) return undefined; const header = JSON.parse(rest); return header?.type === 'session' ? header : undefined; }
       text += buf.toString('utf8', 0, bytesRead); at += bytesRead;
     }
-    return JSON.parse(text.split('\n', 1)[0]);
   } finally { await handle.close(); }
 }
 

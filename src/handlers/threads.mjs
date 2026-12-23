@@ -406,16 +406,16 @@ export const threadsMethods = {
     const ms = {}, started = performance.now();
     let last = started;
     const lap = name => { const now = performance.now(); ms[name] = Math.round(now - last); last = now; };
+    // The cached catalog, checked against the file's own header; a scan only when it does not hold.
+    const headerOf = async r => r?.path ? readHeader(r.path).catch(e => { if (e.code === 'ENOENT') return undefined; throw e; }) : undefined;
     await this.discover({ cached: true });
-    if (!this.catalog.has(p.threadId)) await this.discover();
-    const source = this.catalog.get(p.threadId);
+    let source = this.catalog.get(p.threadId), header = await headerOf(source);
+    if (header?.id !== p.threadId) { await this.discover(); source = this.catalog.get(p.threadId); header = await headerOf(source); }
     lap('catalog');
     if (!source) throw invalid('Thread not found.');
     workspaceSettings(p, source.cwd);
-    const saved = Boolean(source.path) && await stat(source.path).then(() => true, e => { if (e.code === 'ENOENT') return false; throw e; });
-    if (!saved) throw invalid('Send a message in this thread before opening a Side Chat.');
-    if ((await readHeader(source.path)).version !== 3) throw invalid('Legacy Pi history requires a local migration before Codex Remote can fork it.');
-    lap('header');
+    if (header?.id !== p.threadId) throw invalid('Send a message in this thread before opening a Side Chat.');
+    if (header.version !== 3) throw invalid('Legacy Pi history requires a local migration before Codex Remote can fork it.');
     const instructions = typeof p.developerInstructions === 'string' && p.developerInstructions ? p.developerInstructions : undefined;
     const sessionDir = p.attachToSource ? this.attachedDir : await mkdtemp(join(tmpdir(), 'pi-codex-remote-side-'));
     const rpc = await this.sessions.open({ cwd: source.cwd, forkFrom: source.path, sessionDir, appendSystemPrompt: instructions, plain: true, ephemeral: !p.attachToSource });
@@ -438,6 +438,9 @@ export const threadsMethods = {
       await this.saveMetadata();
       // The new session joins the catalog as it is, rather than by a scan of every session.
       this.register(rpc);
+      // It starts with its source's history, and so with its preview; a kept one is on disk.
+      this.catalog.set(childId, { ...this.catalog.get(childId), firstMessage: source.firstMessage, name: this.catalog.get(childId).name ?? source.name });
+      if (p.attachToSource) this.diskIds.add(childId);
       lap('register');
       this.subscribe(childId, emit);
       const res = await this.threadResponse(rpc, !p.excludeTurns);
