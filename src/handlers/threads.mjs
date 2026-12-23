@@ -427,6 +427,8 @@ export const threadsMethods = {
     const copyId = randomUUID();
     let commandError;
     const unsub = rpc.onEvent(e => { if (e.type === 'extension_error' && e.extensionPath === `command:${forkCommand}`) commandError = e.error; });
+    // No one answers a dialog an extension opens meanwhile: as at startup, it fails the copy.
+    rpc.initializing = true;
     try {
       // Without the command, the prompt would go to the model.
       if (!(await rpc.request('get_commands')).commands.some(c => c.name === forkCommand && c.source === 'extension')) commandError = 'The Codex Remote Side Chat command is unavailable. Reload the Codex Remote RPC extension.';
@@ -439,7 +441,7 @@ export const threadsMethods = {
           if (copied?.id !== copyId || copied.parentSession !== source.path) commandError = 'Pi did not save the Side Chat.';
         }
       }
-    } catch (e) { commandError = e.message; } finally { unsub(); }
+    } catch (e) { commandError = e.message; } finally { unsub(); rpc.initializing = false; }
     if (commandError) {
       // A copy Pi began to write goes with it: the file of its ID, whatever became of Pi.
       await rpc.close();

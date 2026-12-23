@@ -6,10 +6,12 @@ export const forkCommand = 'codex-remote-fork';
 const memoryType = 'tape-memory';
 
 /**
- * What a Side Chat starts from: what the source's model sees now, in order, with the source's latest compaction as a
- * compaction of its own, so that extensions that read compactions (pi-tape's anchors) see the same history. pi-tape
- * keys its memory snapshots by that compaction; those come along, where they were, keyed by the new one. The model and
- * thinking level are those Pi would reopen the source with. Lines Pi would skip are skipped.
+ * What a Side Chat starts from: what the source's model sees now, with what Pi reads from the source's history to reopen
+ * it, each where it was. The source's latest compaction becomes one of the copy's own, so that extensions that read
+ * compactions (pi-tape's anchors) see the same history, after the system messages before it, which the model does not
+ * see but which Pi folds into the tools and prompt it reopens with. pi-tape keys its memory snapshots by that
+ * compaction; those come along keyed by the new one. So do the latest model and thinking-level changes. Lines Pi would
+ * skip are skipped.
  */
 export function visibleContext(text, { buildSessionContext, buildSessionProjection }) {
   const entries = [];
@@ -23,30 +25,29 @@ export function visibleContext(text, { buildSessionContext, buildSessionProjecti
   const at = new Map(branch.map((e, i) => [e.id, i]));
   const compaction = branch.findLast(e => e.type === 'compaction'), boundary = compaction?.id ?? null;
   const memory = e => e.type === 'custom' && e.customType === memoryType && (e.data?.boundary ?? null) === boundary;
-  // Kept entries go before the compaction, as Pi writes them; `compaction: true` marks where it goes.
-  const kept = [], after = [];
+  const steps = [];
   if (buildSessionProjection) {
     for (const { sourceEntry, messages } of buildSessionProjection(body).entries) {
       if (sourceEntry === compaction) continue;
-      const steps = compaction && at.get(sourceEntry.id) < at.get(compaction.id) ? kept : after;
-      if (memory(sourceEntry)) steps.push({ custom: sourceEntry.data });
-      for (const message of messages) steps.push({ message });
+      const pos = at.get(sourceEntry.id);
+      if (memory(sourceEntry)) steps.push({ pos, custom: sourceEntry.data });
+      for (const message of messages) steps.push({ pos, message });
+    }
+    if (compaction) {
+      const end = at.get(compaction.id);
+      for (const [pos, e] of branch.entries()) if (pos < end && e.type === 'message' && e.message.role === 'system') steps.push({ pos, message: e.message, pinned: true });
+      steps.push({ pos: end, compaction: { summary: compaction.summary, tokensBefore: compaction.tokensBefore, details: compaction.details, fromHook: compaction.fromHook } });
     }
   } else {
     const messages = buildSessionContext(body).messages;
-    for (const message of compaction ? messages.slice(1) : messages) after.push({ message });
+    for (const message of messages) steps.push({ pos: 0, message });
   }
-  const steps = compaction && buildSessionProjection
-    // Pi records in a compaction the system prompt it held then, from the messages before it.
-    ? [...compaction.systemMessage ? [{ message: compaction.systemMessage, pinned: true }] : [], ...kept, { compaction: { summary: compaction.summary, tokensBefore: compaction.tokensBefore, details: compaction.details, fromHook: compaction.fromHook } }, ...after]
-    : compaction ? [{ message: buildSessionContext(body).messages[0] }, ...after] : after;
-  const modelChange = branch.findLast(e => e.type === 'model_change'), thinking = branch.findLast(e => e.type === 'thinking_level_change');
-  const context = buildSessionContext(body);
-  return {
-    header, steps,
-    model: modelChange ? { provider: modelChange.provider, modelId: modelChange.modelId } : context.model,
-    thinkingLevel: thinking ? thinking.thinkingLevel : context.thinkingLevel,
-  };
+  for (const type of ['model_change', 'thinking_level_change']) {
+    const e = branch.findLast(entry => entry.type === type);
+    if (e) steps.push({ pos: at.get(e.id), setting: e });
+  }
+  steps.sort((x, y) => x.pos - y.pos);
+  return { header, steps };
 }
 
 /**
@@ -58,7 +59,7 @@ export function registerForkCommand(pi, pkg) {
     description: 'Start a Codex Remote Side Chat',
     handler: async (args, ctx) => {
       const { source, threadId, id } = JSON.parse(args);
-      const { header, steps, model, thinkingLevel } = visibleContext(await readFile(source, 'utf8'), pkg);
+      const { header, steps } = visibleContext(await readFile(source, 'utf8'), pkg);
       if (header?.id !== threadId) throw new Error('The thread changed before its Side Chat started.');
       if (!steps.some(s => s.message?.role === 'user' || s.message?.role === 'assistant')) throw new Error('The thread has no history to start a Side Chat from.');
       const sm = pkg.SessionManager.create(ctx.cwd, ctx.sessionManager.getSessionDir(), { id, parentSession: source });
@@ -66,11 +67,10 @@ export function registerForkCommand(pi, pkg) {
       for (const s of steps) {
         if (s.compaction) boundary = sm.appendCompaction(s.compaction.summary, firstKept, s.compaction.tokensBefore, s.compaction.details, s.compaction.fromHook);
         else if (s.custom) sm.appendCustomEntry(memoryType, { ...s.custom, boundary });
+        else if (s.setting?.type === 'model_change') sm.appendModelChange(s.setting.provider, s.setting.modelId);
+        else if (s.setting) sm.appendThinkingLevelChange(s.setting.thinkingLevel);
         else { const entryId = sm.appendMessage(s.message); if (boundary === null && !s.pinned) firstKept ??= entryId; }
       }
-      // After the messages, so that Pi takes these over the models its copied answers name.
-      if (model) sm.appendModelChange(model.provider, model.modelId);
-      if (thinkingLevel) sm.appendThinkingLevelChange(thinkingLevel);
       // Pi writes a session file once it has an answer; this one is written whole, never over another.
       const file = sm.getSessionFile();
       if (!existsSync(file)) { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, `${[sm.getHeader(), ...sm.getEntries()].map(e => JSON.stringify(e)).join('\n')}\n`, { flag: 'wx' }); }
