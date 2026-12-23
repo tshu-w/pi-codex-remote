@@ -279,7 +279,7 @@ test('a check that cannot start Node leaves the update pending', async t => {
   let runtime = true;
   const handover = t.mock.fn();
   const retire = createRetirement({ initial: 'a', current: async () => 'b', runtimeExists: () => runtime, idle: () => true,
-    loads: async () => { if (!runtime) return false; return true; }, handover });
+    loads: async () => runtime ? true : undefined, handover });
   assert.equal(await retire('b'), true);
   runtime = false;
   t.mock.timers.tick(1000);

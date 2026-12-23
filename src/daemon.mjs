@@ -89,7 +89,7 @@ export function createRetirement({ initial, current = codeVersion, runtimeExists
       if (await current() !== checked || generation !== was) return;
       if (missing && runtimeExists()) set(undefined, false);
       // A check that could not start Node says nothing of the code: it stays pending.
-      else if (!ok && !runtimeExists()) return;
+      else if (ok === undefined) return;
       else if (!ok) {
         if (!missing) { if (!rejected.has(target)) log('updated code does not load; keeping the running daemon'); rejected.add(target); }
         set(undefined, false);
@@ -119,9 +119,10 @@ export function nodeCommand(executable = process.execPath, path = process.env.PA
 
 export const hasPiAgents = (path = process.env.PATH ?? '') => path.split(delimiter).some(d => executableFile(resolve(d, 'pi-agents')));
 
+/** Whether the code on disk loads; undefined when Node could not start to tell. */
 const loads = () => new Promise(res => {
   const child = spawn(nodeCommand(), [fileURLToPath(import.meta.url), '--check'], { stdio: 'ignore' });
-  child.on('error', () => res(false));
+  child.on('error', () => res(undefined));
   child.on('exit', code => res(code === 0));
 });
 
