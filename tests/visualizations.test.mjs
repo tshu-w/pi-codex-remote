@@ -1,6 +1,6 @@
 import "./isolated.mjs";
 import assert from 'node:assert/strict';
-import { mkdir, readFile, readdir, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { responseLine } from '../src/daemon.mjs';
@@ -46,4 +46,80 @@ test('desktop can skip denied optional visualization setup without gaining files
   }
   assert.deepEqual(await readdir(outside), ['sentinel']);
   assert.equal(await readFile(join(outside, 'sentinel'), 'utf8'), 'unchanged');
+});
+
+test('desktop reads a visualization filed under its thread, and nothing else in the state directory', async t => {
+  const f = await setup(t);
+  const { protocol, client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  await client.turn(thread.id, 'first');
+  const time = new Date(Number.parseInt(`${thread.id.slice(0, 8)}${thread.id.slice(9, 13)}`, 16));
+  const date = [String(time.getUTCFullYear()), String(time.getUTCMonth() + 1).padStart(2, '0'), String(time.getUTCDate()).padStart(2, '0')];
+  const root = protocol.stateDir, dir = join(root, 'visualizations', ...date, thread.id), file = join(dir, 'chart-one.html');
+  await mkdir(dir, { recursive: true });
+  await writeFile(file, '<div id="c">chart</div>');
+  // As the App checks each folder from its codexHome down, then reads the file.
+  for (const p of [root, join(root, 'visualizations'), join(root, 'visualizations', date[0]), join(root, 'visualizations', ...date.slice(0, 2)), join(root, 'visualizations', ...date), dir]) {
+    const meta = await client.request('fs/getMetadata', { path: p });
+    assert.deepEqual([meta.isDirectory, meta.isFile, meta.isSymlink], [true, false, false], p);
+  }
+  assert.deepEqual([(await client.request('fs/getMetadata', { path: file })).isFile], [true]);
+  assert.equal(Buffer.from((await client.request('fs/readFile', { path: file })).dataBase64, 'base64').toString(), '<div id="c">chart</div>');
+
+  // A state directory configured through a link is no codexHome the App accepts.
+  const linkedRoot = join(f.root, 'linked-state'), realRoot = protocol.stateDir;
+  await symlink(realRoot, linkedRoot);
+  protocol.stateDir = linkedRoot;
+  try {
+    assert.ok((await client.raw('fs/getMetadata', { path: linkedRoot })).error);
+    assert.ok((await client.raw('fs/readFile', { path: join(linkedRoot, 'visualizations', ...date, thread.id, 'chart-one.html') })).error);
+  } finally { protocol.stateDir = realRoot; }
+  // A state directory under a folder others may change is not trusted; the same tree under a private one is.
+  const { chmod } = await import('node:fs/promises');
+  for (const [mode, readable] of [[0o777, false], [0o700, true]]) {
+    const parent = join(f.root, `parent-${mode.toString(8)}`), state = join(parent, 'state'), copy = join(state, 'visualizations', ...date, thread.id);
+    await mkdir(copy, { recursive: true }); await writeFile(join(copy, 'chart-one.html'), 'copy');
+    await chmod(state, 0o700); await chmod(parent, mode);
+    protocol.stateDir = state;
+    try { assert.equal(!(await client.raw('fs/readFile', { path: join(copy, 'chart-one.html') })).error, readable, mode.toString(8)); }
+    finally { protocol.stateDir = realRoot; await chmod(parent, 0o700); }
+  }
+  // Nothing else: other names, other dates, unknown threads, the rest of the state directory, links.
+  await writeFile(join(dir, 'Chart.html'), 'x'); await writeFile(join(dir, 'notes.txt'), 'x');
+  const other = join(root, 'visualizations', '2001', '01', '01', thread.id);
+  await mkdir(other, { recursive: true }); await writeFile(join(other, 'chart-one.html'), 'x');
+  // Same time, so same date folder, but no thread of ours.
+  const stranger = join(root, 'visualizations', ...date, `${thread.id.slice(0, 19)}8000-000000000000`);
+  await mkdir(stranger, { recursive: true }); await writeFile(join(stranger, 'chart-one.html'), 'x');
+  await writeFile(join(root, 'secret.json'), '{}');
+  await symlink(join(root, 'secret.json'), join(dir, 'linked.html'));
+  const { link } = await import('node:fs/promises');
+  await link(join(root, 'secret.json'), join(dir, 'second-name.html'));
+  for (const p of [join(dir, 'Chart.html'), join(dir, 'notes.txt'), join(other, 'chart-one.html'), join(stranger, 'chart-one.html'), join(root, 'secret.json'), join(dir, 'linked.html'), join(dir, 'second-name.html')]) {
+    for (const method of ['fs/readFile', 'fs/getMetadata']) assert.ok((await client.raw(method, { path: p })).error, `${method} ${p}`);
+  }
+  for (const p of [join(root, 'attached-sessions'), join(dir, 'missing.html')]) assert.ok((await client.raw('fs/getMetadata', { path: p })).error, p);
+  assert.ok((await client.raw('fs/readFile', { path: dir })).error, 'a folder is not read');
+  // A linked folder on the way gives nothing.
+  const elsewhere = join(f.root, 'elsewhere');
+  await mkdir(elsewhere); await writeFile(join(elsewhere, 'chart-one.html'), 'x');
+  const linkedDay = join(root, 'visualizations', '2002', '02', '02');
+  await mkdir(join(root, 'visualizations', '2002', '02'), { recursive: true }); await symlink(elsewhere, linkedDay);
+  assert.ok((await client.raw('fs/getMetadata', { path: linkedDay })).error);
+  // A linked folder on the way to a thread of ours: nothing under it answers.
+  const realDir = join(f.root, 'real-thread');
+  await mkdir(realDir); await writeFile(join(realDir, 'chart-one.html'), 'x');
+  await rm(dir, { recursive: true }); await symlink(realDir, dir);
+  for (const method of ['fs/readFile', 'fs/getMetadata']) assert.ok((await client.raw(method, { path: join(dir, 'chart-one.html') })).error, method);
+  assert.ok((await client.raw('fs/getMetadata', { path: dir })).error);
+  // A file over the App's 5 MB is not one of them.
+  await rm(dir); await mkdir(dir); await writeFile(join(dir, 'big-one.html'), Buffer.alloc(5 * 1000 * 1000 + 1));
+  for (const method of ['fs/readFile', 'fs/getMetadata']) assert.ok((await client.raw(method, { path: join(dir, 'big-one.html') })).error, method);
+  // Deleting the thread deletes its visualizations.
+  await writeFile(join(dir, 'chart-one.html'), 'x');
+  await client.request('thread/delete', { threadId: thread.id });
+  await assert.rejects(stat(dir), { code: 'ENOENT' });
+  // Folders answer no times.
+  const meta = await client.request('fs/getMetadata', { path: root });
+  assert.deepEqual([meta.createdAtMs, meta.modifiedAtMs], [0, 0]);
 });

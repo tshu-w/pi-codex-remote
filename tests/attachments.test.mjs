@@ -5,6 +5,7 @@ import { mkdir, readFile, readdir, stat, symlink, writeFile } from 'node:fs/prom
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { realpathSync, statSync } from 'node:fs';
 import { projectTurns } from '../src/history.mjs';
 import { ImagePreviews } from '../src/image-previews.mjs';
 import test from 'node:test';
@@ -214,8 +215,10 @@ test('fs/readFile and fs/getMetadata expose read-only regular files at any path 
   assert.deepEqual((await client.raw('fs/readFile', { path: join(f.cwd, 'missing.txt') })).error, { code: -32600, message: 'File not found.' });
   assert.deepEqual((await client.raw('fs/readFile', { path: join(f.cwd, 'no-such-dir', 'missing.txt') })).error, { code: -32600, message: 'File not found.' });
 
-  for (const denied of [`${f.cwd}/../outside.txt`, gitCredentials, ghHosts, authJson, stateFile, stateLink, envFile, envrcFile, keyFile, sshKey, rsaBackup, envLink, subdir, fifo]) {
+  for (const denied of [`${f.cwd}/../outside.txt`, gitCredentials, ghHosts, authJson, stateFile, stateLink, envFile, envrcFile, keyFile, sshKey, rsaBackup, envLink, subdir, fifo, sshDir]) {
     for (const method of ['fs/readFile', 'fs/getMetadata']) {
+      // A folder answers its metadata, as the native server does; it is never read.
+      if (method === 'fs/getMetadata' && denied === subdir) continue;
       const response = await Promise.race([
         client.raw(method, { path: denied }),
         new Promise((_, reject) => setTimeout(() => reject(new Error(`${method} hung on ${denied}`)), 1000)),
@@ -250,10 +253,52 @@ test('a refused file read is logged with its kind of path, never the path', asyn
   const cases = [['folder', 'relative'], [`${dir}/folder/`, 'trailing-slash'], [`${dir}/./folder`, 'not-normalized'], [join(dir, 'folder'), 'not-file'],
     [join(dir, 'id_rsa'), 'sensitive'], [join(dir, 'missing'), 'missing'], [join(dir, 'id_rsa', 'x'), 'stat-ENOTDIR'], [join(protocol.stateDir, 'threads.json'), 'state-dir']];
   for (const method of ['fs/getMetadata', 'fs/readFile']) {
-    for (const [path, reason] of cases) {
+    // Metadata answers for a folder, with or without a trailing slash.
+    for (const [path, reason] of cases.filter(([, r]) => method === 'fs/readFile' || (r !== 'not-file' && r !== 'trailing-slash'))) {
       const { error } = await client.raw(method, { path });
       // The App gets the error it got before; the log line has only the error and the kind of path.
       assert.equal(lines.at(-1).replace(/^\S+ /, ''), `${method} error:${error.code} reason:${reason}`, path);
     }
+  }
+});
+
+test('fs/getMetadata answers for folders and sizes files as the native server does, and keeps the state directory and credentials out', async t => {
+  const f = await setup(t);
+  const { protocol, client } = f.start();
+  await client.request('thread/start', { cwd: f.cwd, model });
+  const folder = join(f.cwd, 'docs'), file = join(folder, 'a.txt'), linked = join(f.cwd, 'docs-link');
+  await mkdir(folder); await writeFile(file, '12345'); await symlink(folder, linked);
+  const meta = await client.request('fs/getMetadata', { path: folder });
+  assert.deepEqual([meta.isDirectory, meta.isFile, meta.isSymlink, meta.sizeBytes], [true, false, false, null]);
+  assert.ok(meta.modifiedAtMs > 0);
+  assert.deepEqual(await client.request('fs/getMetadata', { path: `${folder}/` }), meta, 'a single trailing slash names the same folder');
+  assert.deepEqual([(await client.request('fs/getMetadata', { path: linked })).isSymlink, (await client.request('fs/getMetadata', { path: linked })).isDirectory], [true, true]);
+  assert.equal((await client.request('fs/getMetadata', { path: file })).sizeBytes, 5);
+  assert.equal((await client.request('fs/getMetadata', { path: '/' })).isDirectory, true);
+  assert.ok((await client.raw('fs/getMetadata', { path: '//' })).error);
+  // Only metadata: a folder is neither read nor listed.
+  assert.ok((await client.raw('fs/readFile', { path: folder })).error);
+  assert.ok((await client.raw('fs/readDirectory', { path: folder })).error);
+  // Credentials, also as a folder or through a link, relative paths, and the state directory stay out.
+  const ssh = join(f.cwd, '.ssh'), sshLink = join(f.cwd, 'keys');
+  await mkdir(ssh); await symlink(ssh, sshLink);
+  for (const path of [ssh, sshLink, 'docs', `${folder}//`]) assert.ok((await client.raw('fs/getMetadata', { path })).error, path);
+  // The state directory itself answers only as the top of where visualizations are filed (visualizations.test.mjs).
+  await mkdir(join(protocol.stateDir, 'attached-sessions'), { recursive: true });
+  for (const path of [join(protocol.stateDir, 'attached-sessions'), join(protocol.stateDir, 'threads.json'), join(protocol.stateDir, 'missing')]) {
+    assert.equal((await client.raw('fs/getMetadata', { path })).error?.message, 'Codex Remote reads metadata only for normalized absolute paths outside its own state directory.', path);
+  }
+});
+
+test('the state directory stays private under another name of the same folder', { skip: process.platform !== 'darwin' }, async t => {
+  const f = await setup(t);
+  const { protocol, client } = f.start();
+  await client.request('thread/start', { cwd: f.cwd, model });
+  await writeFile(join(protocol.stateDir, 'private-state.json'), '{}');
+  // macOS reaches the data volume under /System/Volumes/Data too: the same folders, by another real path.
+  const alias = join('/System/Volumes/Data', realpathSync(protocol.stateDir));
+  assert.equal(statSync(alias).ino, statSync(protocol.stateDir).ino);
+  for (const method of ['fs/readFile', 'fs/getMetadata']) {
+    for (const path of [join(alias, 'private-state.json'), alias]) assert.ok((await client.raw(method, { path })).error, `${method} ${path}`);
   }
 });

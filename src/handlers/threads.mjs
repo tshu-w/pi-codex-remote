@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { historyPath, readEntriesFrom, readFirstUserText, readHeader, sessionSettings } from '../history.mjs';
 import { forkCommand } from '../fork-command.mjs';
+import { removeVisualizations } from './files.mjs';
 import { injectCommand, injectedType } from '../inject-command.mjs';
 import { revertCommand, revertEntryType } from '../revert-command.mjs';
 import { modelKey, invalid, reqStr, applyEffort, selectModel, workspaceSettings, executionSettings, providerSettings, modelIdentity } from '../codex.mjs';
@@ -172,7 +173,7 @@ export const threadsHandlers = {
     await this.discover(); await this.thread(threadId);
     // An ephemeral Side Chat goes with its Pi.
     const side = this.loaded.get(threadId);
-    if (side?.sideChat) { await side.close(); this.notify(null, 'thread/deleted', { threadId }); return {}; }
+    if (side?.sideChat) { await side.close(); await removeVisualizations(this.stateDir, threadId); this.notify(null, 'thread/deleted', { threadId }); return {}; }
     if (this.catalog.get(threadId)?.isSubAgent) throw invalid('Sub-agent threads are read-only in Codex Remote.');
     if (!this.meta.trashed?.[threadId]) await this.archive(threadId);
     // Its Side Chats go once it is archived and before it is forgotten, so that a failure leaves it to delete again; one
@@ -186,6 +187,8 @@ export const threadsHandlers = {
     if (this.meta.trashPending?.[threadId]) this.meta.trashPending[threadId] = { ...this.meta.trashPending[threadId], deleted: true };
     this.catalog.delete(threadId); this.inputEligibility.delete(threadId); this.deletedThreads.add(threadId);
     await this.saveMetadata();
+    // Its visualizations go with it.
+    await removeVisualizations(this.stateDir, threadId);
     this.notify(null, 'thread/deleted', { threadId });
     return {};
   },

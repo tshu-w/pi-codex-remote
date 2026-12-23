@@ -1,9 +1,9 @@
 import { constants } from 'node:fs';
-import { lstat, open, realpath } from 'node:fs/promises';
-import { basename, isAbsolute, join, normalize, resolve, sep } from 'node:path';
+import { lstat, open, readlink, realpath, rm } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import { invalid, invalidRequest } from '../codex.mjs';
 
-const maxBytes = 10 * 1024 * 1024;
+const maxBytes = 10 * 1024 * 1024, visualizationBytes = 5 * 1000 * 1000;
 const blockedDirs = new Set(['.ssh', '.gnupg', '.aws']);
 const blockedFile = /^(?:\.env.*|.+\.(?:pem|key|p12|pfx)|id_(?:rsa|ed25519|ecdsa|dsa).*|authorized_keys|auth\.json|\.(?:npmrc|netrc|pypirc|git-credentials))$/i;
 const openFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
@@ -17,9 +17,90 @@ const because = (reason, error) => Object.assign(error, { reason });
 /** Why a path is not normalized, for the log; never the path itself. */
 const shapeOf = p => typeof p !== 'string' || !isAbsolute(p) ? 'relative' : p.length > 1 && p.endsWith('/') && isNormalized(p.slice(0, -1)) ? 'trailing-slash' : 'not-normalized';
 
+export const uuidV7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i, htmlName = /^[a-z0-9]+(?:-[a-z0-9]+)*\.html$/;
+/** The date folders the App files a thread's visualizations under, from the time in its UUIDv7 ID. */
+export const dateOf = id => {
+  const d = new Date(Number.parseInt(`${id.slice(0, 8)}${id.slice(9, 13)}`, 16));
+  return [String(d.getUTCFullYear()), String(d.getUTCMonth() + 1).padStart(2, '0'), String(d.getUTCDate()).padStart(2, '0')];
+};
+
+// A folder only this user, or the system, can change the entries of: owned by either, writable by no one else, unless
+// sticky, where others may add entries but not replace ours. Access lists are not read.
+const owned = info => info.uid === process.getuid?.() && !(info.mode & 0o022);
+async function privateTo(dir) {
+  for (let d = dir; ; d = dirname(d)) {
+    const info = await lstat(d).catch(() => undefined);
+    // The one link allowed on the way is macOS's own alias of /var, /tmp, or /etc into /private, whose real path the caller
+    // checks as well.
+    const alias = process.platform === 'darwin' && info?.isSymbolicLink() && info.uid === 0 && ['/var', '/tmp', '/etc'].includes(d) && await readlink(d).catch(() => undefined) === `private${d}`;
+    if (!info || !(info.isDirectory() || alias)) return false;
+    if (![process.getuid?.(), 0].includes(info.uid) || (info.isDirectory() && (info.mode & 0o022) && !(info.mode & 0o1000))) return false;
+    if (d === dirname(d)) return true;
+  }
+}
+
+/**
+ * A visualization the App reads from where it files them, <codexHome>/visualizations/YYYY/MM/DD/<thread ID>/<name>.html,
+ * or a folder on the way there: { kind: 'directory' | 'file', info }. Only real folders and a regular file, none a link,
+ * of a thread in the catalog, dated as the App dates it; anything else is undefined and answers as before.
+ */
+/** Deletes a thread's visualization folder, only where it passes the checks of a read. */
+export async function removeVisualizations(stateDir, threadId) {
+  if (!uuidV7.test(threadId)) return;
+  const vis = await visualization(join(stateDir, 'visualizations', ...dateOf(threadId), threadId), stateDir, () => true);
+  if (vis?.kind === 'directory') await rm(vis.real, { recursive: true, force: true }).catch(e => console.error(`${new Date().toISOString()} visualizations of a deleted thread stay: ${e.code ?? 'error'}`));
+}
+
+export async function visualization(path, stateDir, known) {
+  const root = resolve(stateDir);
+  if (!isNormalized(path) || !isWithin(path, root) || isBlocked(path)) return;
+  const parts = path === root ? [] : path.slice(root.length + 1).split('/');
+  if (parts.length > 6 || (parts.length && parts[0] !== 'visualizations')) return;
+  const [, y, m, d, id, file] = parts;
+  if (id !== undefined && !(uuidV7.test(id) && known(id) && dateOf(id).join('/') === `${y}/${m}/${d}`)) return;
+  // Date folders as calendar dates go: a year, a month 01-12, a day the month has.
+  if (y !== undefined && !/^\d{4}$/.test(y)) return;
+  if (m !== undefined && !(/^\d{2}$/.test(m) && +m >= 1 && +m <= 12)) return;
+  if (d !== undefined && !(/^\d{2}$/.test(d) && +d >= 1 && +d <= new Date(Date.UTC(+y, +m, 0)).getUTCDate())) return;
+  if (file !== undefined && !htmlName.test(file)) return;
+  // Only processes of this user may move what is checked: everything is checked and opened at the state directory's
+  // real place, every folder up from which is ours or the system's alone. Access lists that grant others more are not
+  // read; they are not expected on a home directory.
+  // The App takes codexHome itself for a folder that is no link.
+  const top = await lstat(root).catch(() => undefined), real0 = await realpath(root).catch(() => undefined);
+  if (!top?.isDirectory() || !real0 || !(await privateTo(dirname(root))) || !(await privateTo(real0))) return;
+  const at = await lstat(real0).catch(() => undefined);
+  if (at?.dev !== top.dev || at?.ino !== top.ino) return;
+  let info;
+  for (let i = 0; i <= parts.length; i++) {
+    info = await lstat(join(real0, ...parts.slice(0, i))).catch(() => undefined);
+    const last = i === parts.length;
+    if (!info || info.isSymbolicLink() || !(last && file !== undefined ? info.isFile() && info.nlink === 1 && info.size <= visualizationBytes : info.isDirectory() && owned(info))) return;
+  }
+  const real = join(real0, ...parts);
+  if (isBlocked(real)) return;
+  if (await realpath(real).catch(() => undefined) !== real) return;
+  return { kind: file === undefined ? 'directory' : 'file', info, real };
+}
+
+/**
+ * Whether a real path lies outside the state directory by identity, not by name: on a case-insensitive volume one folder
+ * has more than one spelling. A folder on the way that cannot be checked, or a state directory that cannot be, counts as
+ * inside.
+ */
+async function outside(target, privateDir) {
+  const root = await lstat(privateDir).catch(() => undefined);
+  if (!root?.isDirectory()) return false;
+  for (let d = target; ; d = dirname(d)) {
+    const info = await lstat(d).catch(() => undefined);
+    if (!info || (info.dev === root.dev && info.ino === root.ino)) return false;
+    if (d === dirname(d)) return true;
+  }
+}
+
 // Codex Remote's own state stays private: its paths answer like any non-attachment path. A path left to the attachments
 // comes back as { skip: <kind of path> }.
-async function withFile(filePath, stateDir, fn) {
+async function withFile(filePath, stateDir, fn, dirFn) {
   if (!isNormalized(filePath)) return { skip: shapeOf(filePath) };
   const privateDir = await realpath(stateDir).catch(() => resolve(stateDir)), sensitive = () => because('sensitive', invalid('Access to sensitive files is not allowed through Codex Remote.'));
   if (isWithin(filePath, resolve(stateDir)) || isWithin(filePath, privateDir)) return { skip: 'state-dir' };
@@ -27,7 +108,13 @@ async function withFile(filePath, stateDir, fn) {
   let link, target, targetInfo;
   try { link = await lstat(filePath); target = await realpath(filePath); targetInfo = await lstat(target); }
   catch (e) { if (e.code === 'ENOENT') throw because('missing', invalidRequest('File not found.')); return { skip: `stat-${e.code ?? 'error'}` }; }
-  if (isBlocked(target) || isWithin(target, privateDir)) throw sensitive();
+  if (isBlocked(target) || isWithin(target, privateDir) || !(await outside(target, privateDir))) throw sensitive();
+  // A folder answers as the one checked: still there after the checks.
+  if (dirFn && targetInfo.isDirectory()) {
+    const now = await lstat(target).catch(() => undefined), at = await realpath(filePath).catch(() => undefined);
+    if (at !== target || now?.dev !== targetInfo.dev || now?.ino !== targetInfo.ino) throw because('changed', invalid('File changed while opening.'));
+    return dirFn(now, link.isSymbolicLink());
+  }
   if (!targetInfo.isFile()) throw because('not-file', invalid('Only regular files are accessible through Codex Remote.'));
   let handle;
   try { handle = await open(target, openFlags); }
@@ -40,13 +127,50 @@ async function withFile(filePath, stateDir, fn) {
   } finally { await handle.close(); }
 }
 
-const dispatchFile = (method, fileFn) => async function (params, emit) {
+// Folders on the way answer only that they are folders: their times would tell when private state changed.
+const directoryMetadata = () => ({ isDirectory: true, isFile: false, isSymlink: false, createdAtMs: 0, modifiedAtMs: 0, sizeBytes: null });
+const metadata = (info, isSymlink) => ({
+  isDirectory: info.isDirectory(), isFile: info.isFile(), isSymlink, createdAtMs: Math.floor(info.birthtimeMs || 0), modifiedAtMs: Math.floor(info.mtimeMs || 0),
+  sizeBytes: info.isFile() ? info.size : null,
+});
+const metadataOnly = () => (invalid('Codex Remote reads metadata only for normalized absolute paths outside its own state directory.'));
+
+/** Opens a visualization without following a link, as one that stays where it was checked. */
+async function withVisualization(path, real, checked, fn) {
+  let handle;
+  try { handle = await open(path, openFlags); }
+  catch (e) { if (e.code === 'ENOENT') throw because('missing', invalidRequest('File not found.')); throw because('changed', invalid('File changed while opening.')); }
+  try {
+    // The file opened is the one checked, still there, and not a second name of another.
+    const info = await handle.stat(), now = await lstat(path).catch(() => undefined), at = await realpath(path).catch(() => undefined);
+    if (!info.isFile() || info.nlink !== 1 || info.size > visualizationBytes || info.dev !== checked.dev || info.ino !== checked.ino || now?.ino !== info.ino || now?.dev !== info.dev || at !== real) throw because('changed', invalid('File changed while opening.'));
+    const out = await fn(handle, info, false);
+    // A file that grew while it was read is not the one checked.
+    if (out.dataBase64 !== undefined && Buffer.byteLength(out.dataBase64, 'base64') > visualizationBytes) throw because('changed', invalid('File changed while opening.'));
+    return out;
+  } finally { await handle.close(); }
+}
+
+/** Whether the attachment cache takes a path at all; holding one beneath it is not enough. */
+const accepted = (attachments, path) => { try { attachments.path(path); return true; } catch { return false; } };
+
+const dispatchFile = (method, fileFn, dirFn) => async function (params, emit) {
   const tagged = async (reason, read) => { try { return await read(); } catch (e) { e.reason ??= reason; throw e; } };
   if (this.previews.contains(params.path)) return tagged('preview', () => this.previews[method](params));
-  if (this.attachments.owns(params.path, emit)) return tagged('attachment', () => this.attachments[method](params, emit));
-  const found = await withFile(params.path, this.stateDir, fileFn);
-  return found.skip ? tagged(found.skip, () => this.attachments[method](params, emit)) : found;
+  if (this.attachments.owns(params.path, emit) && accepted(this.attachments, params.path)) return tagged('attachment', () => this.attachments[method](params, emit));
+  const vis = await visualization(params.path, this.stateDir, id => this.catalog.has(id));
+  if (vis?.kind === 'directory' && method === 'getMetadata') return directoryMetadata();
+  if (vis?.kind === 'file') return tagged('visualization', () => withVisualization(vis.real, vis.real, vis.info, fileFn));
+  const found = await withFile(params.path, this.stateDir, fileFn, dirFn);
+  if (!found.skip) return found;
+  // Metadata of a path the attachments do not hold is refused for what it is, not as a misplaced attachment.
+  const attachmentPath = typeof params.path === 'string' && this.attachments.roots.some(r => params.path.startsWith(`${r}/`))
+    && (found.skip !== 'state-dir' || isWithin(params.path, join(resolve(this.stateDir), 'attachments')));
+  if (method === 'getMetadata' && !attachmentPath) throw because(found.skip, metadataOnly());
+  return tagged(found.skip, () => this.attachments[method](params, emit));
 };
+
+const getMetadata = dispatchFile('getMetadata', async (_h, info, isSymlink) => metadata(info, isSymlink), async (info, isSymlink) => metadata(info, isSymlink));
 
 export const filesHandlers = {
   ...Object.fromEntries(['writeFile', 'readDirectory', 'copy', 'remove'].map(m => [`fs/${m}`, async function (p, emit) { return this.attachments[m](p, emit); }])),
@@ -67,7 +191,10 @@ export const filesHandlers = {
     }
     return { dataBase64: buf.subarray(0, offset).toString('base64') };
   }),
-  'fs/getMetadata': dispatchFile('getMetadata', async (_h, info, isSymlink) => ({
-    isDirectory: false, isFile: true, isSymlink, createdAtMs: Math.floor(info.birthtimeMs || 0), modifiedAtMs: Math.floor(info.mtimeMs || 0),
-  })),
+  // As the native server: a single trailing slash names the same path; folders answer their metadata, never contents.
+  async 'fs/getMetadata'(params, emit) {
+    const p = params.path, path = typeof p === 'string' && p.length > 1 && p.endsWith('/') && !p.endsWith('//') ? p.slice(0, -1) : p;
+    if (path === '/') return metadata(await lstat('/'), false);
+    return getMetadata.call(this, { ...params, path }, emit);
+  },
 };
