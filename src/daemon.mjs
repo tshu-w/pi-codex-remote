@@ -55,7 +55,7 @@ export async function codeVersion(dir = root) {
 export function responseLine(req, err, res) {
   const tid = req.params?.threadId ?? res?.thread?.id;
   // A file request's message may name what it read; its kind of path stands in for it.
-  const said = [-32601, -32602].includes(err?.code) && !(req.method.startsWith('fs/') && err.reason);
+  const said = [-32601, -32602].includes(err?.code) && !(String(req.method).startsWith('fs/') && err.reason);
   const outcome = !err ? 'ok' : err.expected ? 'refused' : `error:${err.code ?? -32000}${said ? ` ${err.message}` : ''}`;
   return `${new Date().toISOString()} ${req.method} ${outcome}${typeof tid === 'string' && /^[0-9a-f-]{36}$/i.test(tid) ? ` thread:${tid}` : ''}${err?.reason ? ` reason:${err.reason}` : ''}`;
 }
