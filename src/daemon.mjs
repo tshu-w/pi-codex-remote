@@ -59,7 +59,8 @@ export function responseLine(req, err, res) {
 }
 
 export function createRetirement({ initial, current = codeVersion, runtimeExists = () => existsSync(process.execPath), idle, loads, handover, log = () => {}, intervalMs = 1000 }) {
-  let rejected, target, checking = false;
+  // `missing`: the target stands for a runtime that went away, not for a Pi's request.
+  let rejected, target, missing = false, checking = false;
   const check = async () => {
     if (checking || !idle()) return;
     checking = true;
@@ -68,24 +69,27 @@ export function createRetirement({ initial, current = codeVersion, runtimeExists
         if (runtimeExists()) return;
         const v = await current();
         if (target !== undefined) return;
-        target = v;
+        target = v; missing = true;
       } else {
-        // Code that lands while the daemon waits becomes the update, unless it is the running or a rejected version.
+        // Code that lands while the daemon waits becomes the update, unless it is the running or a rejected version, or
+        // the runtime that went away is back.
         const v = await current();
-        if (v !== target) target = v === initial || v === rejected ? undefined : v;
+        if (v !== target) target = v === initial || v === rejected || (missing && runtimeExists()) ? undefined : v;
         if (target === undefined) return;
       }
       if (!idle()) return;
       const checked = target, ok = await loads();
       if (await current() !== checked || target !== checked) return;
       if (!ok) { if (rejected !== target) log('updated code does not load; keeping the running daemon'); rejected = target; target = undefined; }
+      else if (missing && runtimeExists()) target = undefined;
       else if (idle()) { clearInterval(timer); handover(); }
     } finally { checking = false; }
   };
   const timer = setInterval(() => void check().catch(e => log(`update check failed: ${e.message}`)), intervalMs).unref();
   return async version => {
-    if (target !== undefined || version === initial || version === rejected || await current() !== version || target !== undefined) return false;
-    target = version;
+    // A request for other code than the pending update replaces it.
+    if (version === target || version === initial || version === rejected || await current() !== version || version === target) return false;
+    target = version; missing = false;
     log('code updated; handing over to a new daemon once idle');
     return true;
   };

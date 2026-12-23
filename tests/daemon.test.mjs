@@ -160,6 +160,43 @@ test('a pending update follows the code that lands while the daemon is busy', as
   assert.deepEqual([loaded, handovers], [['newer'], 1]);
 });
 
+test('a request for newer code replaces the pending update, even mid-check', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let disk = 'b';
+  const { promise: probing, resolve: finish } = Promise.withResolvers();
+  const loaded = [];
+  const handover = t.mock.fn();
+  const retire = createRetirement({ initial: 'a', current: async () => disk, idle: () => true,
+    loads: async () => { loaded.push(disk); if (disk === 'b') { await probing; return false; } return true; }, handover });
+  assert.equal(await retire('b'), true);
+  t.mock.timers.tick(1000);
+  await drain();
+  disk = 'c';
+  assert.equal(await retire('c'), true);
+  finish();
+  await drain();
+  t.mock.timers.tick(1000);
+  await drain();
+  assert.deepEqual(loaded, ['b', 'c']);
+  assert.equal(handover.mock.callCount(), 1);
+});
+
+test('a runtime that comes back stops a handover no Pi asked for', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let disk = 'a2', runtime = false;
+  const { promise: probing, resolve: finish } = Promise.withResolvers();
+  const handover = t.mock.fn();
+  createRetirement({ initial: 'a', current: async () => disk, runtimeExists: () => runtime, idle: () => true,
+    loads: async () => { await probing; return true; }, handover });
+  t.mock.timers.tick(1000);
+  await drain();
+  runtime = true; disk = 'b';
+  finish();
+  await drain();
+  for (let i = 0; i < 3; i++) { t.mock.timers.tick(1000); await drain(); }
+  assert.equal(handover.mock.callCount(), 0);
+});
+
 test('a failed check of a different version does not reject a pending update', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   let disk = 'new';
