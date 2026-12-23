@@ -1,4 +1,5 @@
-import { buildSessionContext, keyHint, resizeImage, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import * as piPackage from "@earendil-works/pi-coding-agent";
+import { keyHint, resizeImage, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Loader, truncateToWidth } from "@earendil-works/pi-tui";
 import { existsSync } from "node:fs";
 import QRCode from "qrcode";
@@ -19,7 +20,8 @@ const actions = [
 export default function codexRemote(pi: ExtensionAPI) {
   registerRevertCommand(pi);
   registerInjectCommand(pi);
-  registerForkCommand(pi, { buildSessionContext });
+  // buildSessionProjection came after the lowest Pi this supports.
+  registerForkCommand(pi, { buildSessionContext: piPackage.buildSessionContext, buildSessionProjection: (piPackage as { buildSessionProjection?: unknown }).buildSessionProjection });
   const liveSessions = createLiveSessionRegistry();
   pi.on("model_select", (_e, ctx) => {
     const p = paths();

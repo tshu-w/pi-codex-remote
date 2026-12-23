@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { buildSessionContext } from '@earendil-works/pi-coding-agent';
+import * as piPackage from '@earendil-works/pi-coding-agent';
 import { visibleContext } from '../src/fork-command.mjs';
+
+const { buildSessionContext } = piPackage, buildSessionProjection = piPackage.buildSessionProjection;
 import { RpcSession } from '../src/sessions.mjs';
 import { setup, waitFor } from './harness.mjs';
 
@@ -88,8 +90,9 @@ const entriesOf = file => readFileSync(file, 'utf8').split('\n').filter(Boolean)
 
 test('a Side Chat carries only what its source\'s model sees, so its model sees the same', { timeout: 120000 }, async t => {
   const f = await setup(t);
-  const { client } = f.start();
-  const parent = (await client.request('thread/start', { cwd: f.cwd })).thread;
+  const { protocol, client } = f.start();
+  // Not the default model: the Side Chat, opened without one, takes the source's.
+  const parent = (await client.request('thread/start', { cwd: f.cwd, model: 'fixture/reasoning' })).thread;
   await client.turn(parent.id, 'first');
   await client.turn(parent.id, 'second');
   await client.request('thread/compact/start', { threadId: parent.id });
@@ -99,6 +102,7 @@ test('a Side Chat carries only what its source\'s model sees, so its model sees 
 
   const { thread } = await client.request('thread/fork', sideChat(parent.id, { attachToSource: true }));
   const side = entriesOf(thread.path), source = entriesOf(parent.path);
+  assert.equal(protocol.loaded.get(thread.id).state.model.id, 'reasoning');
   assert.equal(side[0].parentSession, parent.path);
   assert.equal(side[0].cwd, source[0].cwd);
   assert.equal(side.some(e => e.type === 'compaction'), false);
@@ -113,24 +117,27 @@ test('a Side Chat carries only what its source\'s model sees, so its model sees 
   assert.match(aside, /third\|aside$/);
 });
 
-test('a Side Chat takes the memory snapshots of the source\'s latest compaction as its own', () => {
+test('a Side Chat takes the memory snapshots of the source\'s latest compaction as its own, where they were', () => {
   const line = e => JSON.stringify(e);
   const message = (id, parentId, role, text) => ({ type: 'message', id, parentId, timestamp: '2026-01-01T00:00:00.000Z', message: role === 'assistant'
     ? { role, content: [{ type: 'text', text }], api: 'x', provider: 'p', model: 'm', stopReason: 'stop', timestamp: 1, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } }
     : { role, content: text, timestamp: 1 } });
-  const memory = (id, parentId, boundary, section) => ({ type: 'custom', id, parentId, timestamp: '2026-01-01T00:00:00.000Z', customType: 'tape-memory', data: { boundary, kind: 'base', section, timestamp: 1 } });
+  const memory = (id, parentId, boundary, kind, section) => ({ type: 'custom', id, parentId, timestamp: '2026-01-01T00:00:00.000Z', customType: 'tape-memory', data: { boundary, kind, section, timestamp: 1 } });
   const text = [
     { type: 'session', version: 3, id: 's', timestamp: '2026-01-01T00:00:00.000Z', cwd: '/w' },
-    memory('m0', null, null, 'old'),
+    memory('m0', null, null, 'base', 'old'),
     message('u1', 'm0', 'user', 'first'), message('a1', 'u1', 'assistant', 'one'),
     message('u2', 'a1', 'user', 'second'), message('a2', 'u2', 'assistant', 'two'),
     { type: 'compaction', id: 'c1', parentId: 'a2', timestamp: '2026-01-01T00:00:00.000Z', summary: 'S', firstKeptEntryId: 'u2', tokensBefore: 10 },
-    memory('m1', 'c1', 'c1', 'new'),
-    message('u3', 'm1', 'user', 'third'),
-  ].map(line).join('\n') + '\n{"type":"mess';
-  const { messages, custom } = visibleContext(text, buildSessionContext);
-  assert.deepEqual(custom, [{ customType: 'tape-memory', data: { boundary: null, kind: 'base', section: 'new', timestamp: 1 } }]);
-  assert.deepEqual(messages.map(m => m.role), ['compactionSummary', 'user', 'assistant', 'user']);
+    memory('m1', 'c1', 'c1', 'base', 'new'),
+    message('u3', 'm1', 'user', 'third'), message('a3', 'u3', 'assistant', 'three'),
+    memory('m2', 'a3', 'c1', 'update', 'newer'),
+  ].map(line).join('\n') + '\n{"type":"mess\n' + line(message('u4', 'm2', 'user', 'fourth')) + '\n';
+  const { header, steps } = visibleContext(text, { buildSessionContext, buildSessionProjection });
+  assert.equal(header.id, 's');
+  const order = steps.map(s => s.custom ? `${s.custom.data.kind}:${s.custom.data.section}:${s.custom.data.boundary}` : s.message.role);
+  if (buildSessionProjection) assert.deepEqual(order, ['compactionSummary', 'user', 'assistant', 'base:new:null', 'user', 'assistant', 'update:newer:null', 'user']);
+  else assert.deepEqual(order, ['compactionSummary', 'user', 'assistant', 'user', 'assistant', 'user']);
 });
 
 test('an ephemeral Side Chat leaves nothing behind once it closes', { timeout: 120000 }, async t => {
@@ -212,4 +219,26 @@ test('opening a Side Chat holds no lock on its source, and one whose source goes
     assert.deepEqual(existsSync(protocol.attachedDir) ? readdirSync(protocol.attachedDir, { recursive: true }).filter(name => name.endsWith('.jsonl')) : [], [], when);
     await protocol.close();
   }
+});
+
+test('a Side Chat whose Pi lacks the copy command sends it nothing and leaves nothing behind', { timeout: 60000 }, async t => {
+  const f = await setup(t);
+  const { protocol, client } = f.start();
+  const parent = (await client.request('thread/start', { cwd: f.cwd })).thread;
+  await client.turn(parent.id, 'first');
+  const open = protocol.sessions.open.bind(protocol.sessions), sent = [];
+  protocol.sessions.open = async options => {
+    if (!options.plain) return open(options);
+    protocol.sessions.open = open;
+    const rpc = await open(options), request = rpc.request.bind(rpc);
+    rpc.request = async (type, params) => {
+      sent.push(type);
+      return type === 'get_commands' ? { commands: [] } : request(type, params);
+    };
+    return rpc;
+  };
+  const forked = await client.raw('thread/fork', sideChat(parent.id, { attachToSource: true }));
+  assert.equal(forked.error?.message, 'Pi could not start the Side Chat: The Codex Remote Side Chat command is unavailable. Reload the Codex Remote RPC extension.');
+  assert.equal(sent.includes('prompt'), false);
+  assert.deepEqual(protocol.meta.attached ?? {}, {});
 });

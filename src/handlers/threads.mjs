@@ -424,16 +424,34 @@ export const threadsMethods = {
     const rpc = await this.sessions.open({ cwd: source.cwd, sessionDir, appendSystemPrompt: instructions, plain: true, ephemeral: !p.attachToSource });
     lap('pi');
     // Its Pi replaces its empty session with the copy, as Pi writes sessions.
+    const startId = rpc.id;
     let commandError;
     const unsub = rpc.onEvent(e => { if (e.type === 'extension_error' && e.extensionPath === `command:${forkCommand}`) commandError = e.error; });
     try {
-      const result = await rpc.request('prompt', { message: `/${forkCommand} ${JSON.stringify({ source: source.path })}` });
-      if (!commandError && result?.disposition !== 'handled') commandError = 'Pi did not handle the Codex Remote Side Chat command. Reload the Codex Remote RPC extension.';
-      if (!commandError) await rpc.refresh();
+      // Without the command, the prompt would go to the model.
+      if (!(await rpc.request('get_commands')).commands.some(c => c.name === forkCommand && c.source === 'extension')) commandError = 'The Codex Remote Side Chat command is unavailable. Reload the Codex Remote RPC extension.';
+      else {
+        const result = await rpc.request('prompt', { message: `/${forkCommand} ${JSON.stringify({ source: source.path, threadId: p.threadId })}` });
+        if (!commandError && result?.disposition !== 'handled') commandError = 'Pi did not handle the Codex Remote Side Chat command. Reload the Codex Remote RPC extension.';
+        if (!commandError) {
+          await rpc.refresh();
+          const copied = rpc.id !== startId && rpc.sessionFile ? await readHeader(rpc.sessionFile).catch(() => undefined) : undefined;
+          if (copied?.id !== rpc.id || copied.parentSession !== source.path) commandError = 'Pi did not save the Side Chat.';
+        }
+      }
     } catch (e) { commandError = e.message; } finally { unsub(); }
     if (commandError) {
+      // A copy Pi began to write goes with it. Should Pi no longer say which, its file stays, outside every list: a scan for
+      // it could take another Side Chat being opened.
+      await rpc.refresh().catch(() => {});
+      const file = rpc.id !== startId ? rpc.sessionFile : undefined;
       await rpc.close();
-      throw this.deletedThreads.has(p.threadId) || !this.catalog.has(p.threadId) ? invalid('Thread not found.') : new Error(`Pi could not start the Side Chat: ${commandError}`);
+      if (p.attachToSource && file) await rm(file, { force: true });
+      // A deletion of the source finishes under its mutation.
+      const release = await this.acquireThreadMutation(p.threadId);
+      const gone = this.deletedThreads.has(p.threadId) || !this.catalog.has(p.threadId);
+      release();
+      throw gone ? invalid('Thread not found.') : new Error(`Pi could not start the Side Chat: ${commandError}`);
     }
     lap('fork');
     const childId = rpc.id, forget = async () => {
@@ -446,7 +464,13 @@ export const threadsMethods = {
     try {
       if (childId === p.threadId) throw new Error('Pi did not create a new fork.');
       providerSettings(p, rpc);
+      // Without settings from the App, the source's, which the copy records but its Pi, started before the copy, does not hold.
+      let copied = {};
+      if (!p.model || effort == null) { const handle = await open(rpc.sessionFile, 'r'); try { copied = sessionSettings(await readEntriesFrom(handle, 0)); } finally { await handle.close(); } }
       await this.applyRpcSettings(rpc, p.model, effort, { force: true });
+      // As Pi opening a session whose model it cannot use: it keeps the one it has.
+      if (!p.model && copied.model) await this.applyRpcSettings(rpc, modelKey(copied.model), effort ?? copied.thinkingLevel).catch(() => {});
+      else if (effort == null && copied.thinkingLevel) await this.applyRpcSettings(rpc, undefined, copied.thinkingLevel).catch(() => {});
       lap('settings');
       rpc.sideChat = !p.attachToSource;
       if (rpc.sideChat) void rpc.exited.then(forget, forget).catch(e => console.error(`${new Date().toISOString()} Side Chat cleanup failed: ${e.message}`));
