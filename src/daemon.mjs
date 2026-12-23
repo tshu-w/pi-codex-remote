@@ -62,7 +62,9 @@ export function createRetirement({ initial, current = codeVersion, runtimeExists
   // `missing`: the target stands for a runtime that went away, not for a Pi's request; such a target goes when the
   // runtime is back, and its failed check rejects no code.
   const rejected = new Set();
-  let target, missing = false, checking = false;
+  // `generation` counts every change of target, so a check that awaited across one discards what it read.
+  let target, missing = false, checking = false, generation = 0;
+  const set = (v, isMissing) => { target = v; missing = isMissing; generation++; };
   const stale = v => v === initial || rejected.has(v);
   const check = async () => {
     if (checking || !idle()) return;
@@ -72,23 +74,23 @@ export function createRetirement({ initial, current = codeVersion, runtimeExists
         if (runtimeExists()) return;
         const v = await current();
         if (target !== undefined) return;
-        target = v; missing = true;
+        set(v, true);
       } else {
-        if (missing && runtimeExists()) { target = undefined; return; }
+        if (missing && runtimeExists()) { set(undefined, false); return; }
         // Code that lands while the daemon waits becomes the update, unless a Pi asked for it and it is the running or a
         // rejected version.
-        const was = target, wasMissing = missing, v = await current();
-        if (target !== was || missing !== wasMissing) return;
-        if (v !== target) target = !missing && stale(v) ? undefined : v;
+        const was = generation, v = await current();
+        if (generation !== was) return;
+        if (v !== target) set(!missing && stale(v) ? undefined : v, missing);
         if (target === undefined) return;
       }
       if (!idle()) return;
-      const checked = target, checkedMissing = missing, ok = await loads();
-      if (await current() !== checked || target !== checked || missing !== checkedMissing) return;
-      if (missing && runtimeExists()) target = undefined;
+      const checked = target, was = generation, ok = await loads();
+      if (await current() !== checked || generation !== was) return;
+      if (missing && runtimeExists()) set(undefined, false);
       else if (!ok) {
         if (!missing) { if (!rejected.has(target)) log('updated code does not load; keeping the running daemon'); rejected.add(target); }
-        target = undefined;
+        set(undefined, false);
       } else if (idle()) { clearInterval(timer); handover(); }
     } finally { checking = false; }
   };
@@ -96,7 +98,7 @@ export function createRetirement({ initial, current = codeVersion, runtimeExists
   return async version => {
     // A Pi's request for other code than the pending update replaces it, and makes a runtime-only target its own.
     if ((version === target && !missing) || stale(version) || await current() !== version || stale(version) || (version === target && !missing)) return false;
-    target = version; missing = false;
+    set(version, false);
     log('code updated; handing over to a new daemon once idle');
     return true;
   };

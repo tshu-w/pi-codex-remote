@@ -234,6 +234,28 @@ test('a Pi request during a runtime-only check is checked again on its own', asy
   assert.equal(handover.mock.callCount(), 1);
 });
 
+test('a check that read across new requests discards what it read', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let disk = 'b', hold;
+  const handover = t.mock.fn();
+  const retire = createRetirement({ initial: 'a', current: () => hold ?? disk, idle: () => true, loads: async () => true, handover });
+  assert.equal(await retire('b'), true);
+  // A read that samples the running version stays pending while requests for c and then b are accepted.
+  const { promise, resolve } = Promise.withResolvers();
+  hold = promise;
+  t.mock.timers.tick(1000);
+  hold = undefined;
+  disk = 'c';
+  assert.equal(await retire('c'), true);
+  disk = 'b';
+  assert.equal(await retire('b'), true);
+  resolve('a');
+  await drain();
+  t.mock.timers.tick(1000);
+  await drain();
+  assert.equal(handover.mock.callCount(), 1);
+});
+
 test('a failed check of a different version does not reject a pending update', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   let disk = 'new';
