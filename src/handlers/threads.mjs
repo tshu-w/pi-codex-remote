@@ -438,6 +438,8 @@ export const threadsMethods = {
       (this.meta.owned ??= {})[childId] = true; (this.meta.parents ??= {})[childId] = p.threadId;
       if (p.attachToSource) (this.meta.attached ??= {})[childId] = { parent: p.threadId, ...(instructions && { instructions }) };
       await this.saveMetadata();
+      // A source deleted while this one started took none of its Side Chats with it that it did not know.
+      if (!this.catalog.has(p.threadId)) throw invalid('Thread not found.');
       // The new session joins the catalog as it is, rather than by a scan of every session.
       this.register(rpc);
       lap('register');

@@ -131,3 +131,23 @@ test('a Side Chat rejects settings it cannot honour', { timeout: 60000 }, async 
   // A plain fork still takes no instructions.
   assert.equal(await error({ threadId: parent.id, developerInstructions: 'x' }), 'developerInstructions overrides are not supported by Codex Remote.');
 });
+
+test('opening a Side Chat holds no lock on its source, and one whose source goes meanwhile goes too', { timeout: 120000 }, async t => {
+  const f = await setup(t);
+  const { protocol, client } = f.start();
+  const parent = (await client.request('thread/start', { cwd: f.cwd })).thread;
+  await client.turn(parent.id, 'first');
+  // The source is deleted once its Side Chat's Pi has forked it.
+  const open = protocol.sessions.open.bind(protocol.sessions);
+  protocol.sessions.open = async options => {
+    if (!options.forkFrom) return open(options);
+    protocol.sessions.open = open;
+    const rpc = await open(options);
+    await client.request('thread/delete', { threadId: parent.id });
+    return rpc;
+  };
+  const forked = await client.raw('thread/fork', sideChat(parent.id, { attachToSource: true }));
+  assert.equal(forked.error?.message, 'Thread not found.');
+  assert.deepEqual(protocol.meta.attached ?? {}, {});
+  assert.deepEqual(readdirSync(protocol.attachedDir, { recursive: true }).filter(name => name.endsWith('.jsonl')), []);
+});

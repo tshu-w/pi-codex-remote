@@ -401,7 +401,9 @@ export class Protocol {
     try {
       await this.ready;
       if (threadId) { await this.releases.get(threadId); this.inUse.set(threadId, (this.inUse.get(threadId) ?? 0) + 1); }
-      if (threadId && mutatingMethods.has(message.method)) releaseMutation = await this.acquireThreadMutation(threadId);
+      // A Side Chat only reads its source's file, so it does not hold the source up; it checks the source is still there.
+      const sideChat = message.method === 'thread/fork' && (message.params?.attachToSource || message.params?.ephemeral === true);
+      if (threadId && mutatingMethods.has(message.method) && !sideChat) releaseMutation = await this.acquireThreadMutation(threadId);
       if (threadId && barrierMethods.has(message.method)) this.notificationBarriers.set(threadId, (barrier = { threadId, pending: [] }));
       const result = await this.dispatch(message.method, message.params ?? {}, emit, message.id);
       if (message.method === 'thread/resume') this.scheduleQueue(threadId);
