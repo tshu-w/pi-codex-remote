@@ -18,7 +18,7 @@ import { threadsHandlers, threadsMethods } from './handlers/threads.mjs';
 const checkSchema = (msg, method) => { const p = schemaViolation(msg, method); if (p) process.emitWarning(p, 'CodexSchemaWarning'); };
 const handlers = { ...configHandlers, ...execHandlers, ...filesHandlers, ...turnsHandlers, ...threadsHandlers, ...historyHandlers, ...queueHandlers };
 const mutatingMethods = new Set([
-  'thread/resume', 'thread/settings/update', 'thread/fork', 'thread/revert', 'thread/name/set', 'thread/compact/start',
+  'thread/resume', 'thread/settings/update', 'thread/fork', 'thread/inject_items', 'thread/revert', 'thread/name/set', 'thread/compact/start',
   'thread/shellCommand', 'thread/delete', 'thread/archive', 'thread/unarchive', 'turn/start', 'turn/interrupt',
   'thread/queue/add', 'thread/queue/list', 'thread/queue/update', 'thread/queue/delete', 'thread/queue/reorder', 'thread/queue/start',
 ]);

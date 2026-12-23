@@ -26,7 +26,9 @@ test('a persistent Side Chat forks the thread beside it, keeps its instructions,
 
   // As the App then copies the parent context in: model-visible, not shown as a turn.
   const item = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'PARENT CONTEXT' }] };
+  const before = await client.turns(thread.id);
   assert.deepEqual(await client.request('thread/inject_items', { threadId: thread.id, items: [item] }), {});
+  assert.deepEqual(await client.turns(thread.id), before);
   await client.request('thread/queue/list', { threadId: thread.id });
   assert.equal((await client.turns(thread.id)).flatMap(t => t.items).some(i => i.type !== 'agentMessage' && JSON.stringify(i).includes('PARENT CONTEXT')), false);
   assert.equal((await client.turn(thread.id, 'aside')).items.at(-1).text, 'echo:first|PARENT CONTEXT|aside');
@@ -99,7 +101,7 @@ test('a Side Chat rejects settings it cannot honour', { timeout: 60000 }, async 
   assert.equal(await error(sideChat(side.id, { ephemeral: true })), 'A Side Chat cannot be forked; fork its source thread instead.');
   // Only text message items go in.
   const inject = async items => (await client.raw('thread/inject_items', { threadId: side.id, items })).error?.message;
-  assert.equal(await inject([{ type: 'function_call', name: 'x', arguments: '{}', call_id: 'c' }]), 'Codex Remote adds only message items with input_text content.');
+  assert.equal(await inject([{ type: 'function_call', name: 'x', arguments: '{}', call_id: 'c' }]), 'Codex Remote adds only user message items with input_text content.');
   // A plain fork still takes no instructions.
   assert.equal(await error({ threadId: parent.id, developerInstructions: 'x' }), 'developerInstructions overrides are not supported by Codex Remote.');
 });
