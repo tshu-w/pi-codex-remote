@@ -1,6 +1,6 @@
 # Codex app-server methods
 
-Generated from the Codex 0.179.0 schema and `src/methods.mjs`. 53 implemented, 11 empty, 133 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
+Generated from the Codex 0.179.0 schema and `src/methods.mjs`. 54 implemented, 11 empty, 132 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
 Empty methods return no resources; unimplemented requests return -32601. Wildcards cover methods not already listed above them.
 
 ## Sessions and history
@@ -24,12 +24,13 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | --- | --- | --- |
 | `turn/start`, `turn/steer`, `turn/interrupt` | implemented | additionalContext is ignored; include needed context in the message. Default collaborationMode maps model and effort; conflicts, plan mode, custom instructions and nonempty disabledPluginIds are unsupported |
 | `thread/settings/update` | implemented | Model and thinking level only |
+| `thread/inject_items` | implemented | User or developer message items with input_text content only; the model sees them from the next turn on, and they do not show as turns |
 | `thread/compact/start`, `thread/revert` | implemented | Keeps the abandoned branch in the Pi session file |
 | `thread/queue/*` | implemented | Loaded Remote-owned threads automatically consume queued input; interrupt pauses consumption; Durable pending submissions; text and base64 data URL images only; Loaded Remote-owned threads only; resumes a paused queue. Uncertain dispatches are not retried: inspect history before deleting and resubmitting the entry |
 | `thread/goal/get`, `threadSection/list`, `collaborationMode/list` | empty |  |
 | `thread/goal/*`, `threadSection/*`, `thread/section/move`, `project/*` | unimplemented |  |
 | `thread/realtime/*`, `thread/sample`, `thread/sample/cancel`, `thread/prediction/request` | unimplemented |  |
-| `turn/settings/update`, `review/start`, `thread/inject_items`, `thread/prepareApprovedPlan` | unimplemented |  |
+| `turn/settings/update`, `review/start`, `thread/prepareApprovedPlan` | unimplemented |  |
 | `thread/increment_elicitation`, `thread/decrement_elicitation`, `thread/approveGuardianDeniedAction`, `thread/guardianReview` | unimplemented |  |
 
 ## Commands and files

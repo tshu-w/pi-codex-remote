@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import QRCode from "qrcode";
 import { codeVersion, control, paths, setEnabled, start } from "./src/daemon.mjs";
 import { createLiveSessionRegistry } from "./src/live-sessions.mjs";
+import { registerInjectCommand } from "./src/inject-command.mjs";
 import { registerRevertCommand } from "./src/revert-command.mjs";
 
 const version = codeVersion().then(value => ({ value }), error => ({ error }));
@@ -16,6 +17,7 @@ const actions = [
 
 export default function codexRemote(pi: ExtensionAPI) {
   registerRevertCommand(pi);
+  registerInjectCommand(pi);
   const liveSessions = createLiveSessionRegistry();
   pi.on("model_select", (_e, ctx) => {
     const p = paths();

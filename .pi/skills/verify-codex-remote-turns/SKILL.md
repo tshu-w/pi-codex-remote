@@ -59,6 +59,10 @@ When a fix lands, the run reports `FINDING NO LONGER REPRODUCES`. Remove the fin
 - Not modeled: host stops and reopens, `saveMetadata` disk I/O failures, `thread/shellCommand`, `entry_appended` hook compaction, image attachment rewriting, and Pi's real queue semantics beyond FIFO steering at turn boundaries.
 - Queue runs never let `startTurn` fail before it prompts; such a failure leaves an intent for a prompt that never ran, which blocks the submission until the user deletes it.
 
+## Replay the App's whole request sequence
+
+The models check Remote's own state machines; they cannot tell which requests the App sends. Before supporting an App feature, take the requests it sends from its frontend code (`webview.asar` of the installed app, searched for the method names and their callers) and from `daemon.log` after trying the feature in the real app, and write the end-to-end test to replay the whole sequence with the App's parameters, through the first turn and later reopening, not only the request that failed. Look for every method in it that `src/methods.mjs` does not implement. A Side Chat, for example, is `thread/fork`, `thread/resume` of the child, `thread/inject_items`, `thread/queue/list`, then `turn/start`; a test of `thread/fork` alone passed while the App still failed on `thread/inject_items`. Then try the feature in the real app once more and check `daemon.log` for `-32601` and `-32602`.
+
 ## Triage a counterexample
 
 1. Compare the drift diff with the model step named in the trace. Each step label names the code path it stands for.

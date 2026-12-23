@@ -3,6 +3,7 @@ import { mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { historyPath, sessionSettings } from '../history.mjs';
+import { injectCommand } from '../inject-command.mjs';
 import { revertCommand, revertEntryType } from '../revert-command.mjs';
 import { modelKey, invalid, reqStr, applyEffort, selectModel, workspaceSettings, executionSettings, providerSettings, modelIdentity } from '../codex.mjs';
 import { offsetPage, historyCursor, historyPage, pageLimit, turnView } from '../pages.mjs';
@@ -268,6 +269,28 @@ export const threadsHandlers = {
       await rpc.close(); this.loaded.delete(threadId);
       throw new Error(`History revert was not confirmed: ${e.message} Reopen the thread to inspect its saved branch before retrying.`, { cause: e });
     } finally { unsub(); }
+  },
+
+  /** Message items the model sees from the next turn on, as the App copies a Side Chat's context in; not shown as turns. */
+  async 'thread/inject_items'(p) {
+    reqStr(p.threadId, 'threadId');
+    const texts = Array.isArray(p.items) && p.items.length ? p.items.map(item => {
+      const parts = item?.type === 'message' && ['user', 'developer'].includes(item.role) && Array.isArray(item.content) ? item.content : [];
+      return parts.length && parts.every(c => c?.type === 'input_text' && typeof c.text === 'string') ? parts.map(c => c.text).join('\n') : undefined;
+    }) : [undefined];
+    if (texts.includes(undefined)) throw invalid('Codex Remote adds only message items with input_text content.');
+    if (!this.meta.owned?.[p.threadId]) throw invalid('Externally created Pi sessions are read-only in Codex Remote. Fork before adding items.');
+    const rpc = await this.rpc(p.threadId);
+    if (this.active.has(p.threadId) || rpc.state.isStreaming || rpc.state.isCompacting || rpc.state.pendingMessageCount > 0) throw invalid('Wait for Pi to finish active work, compaction, and queued messages before adding items.');
+    if (!(await rpc.request('get_commands')).commands.some(c => c.name === injectCommand && c.source === 'extension')) throw invalid('The Codex Remote item command is unavailable. Reload the Codex Remote RPC extension before adding items.');
+    let commandError;
+    const unsub = rpc.onEvent(e => { if (e.type === 'extension_error' && e.extensionPath === `command:${injectCommand}`) commandError = e.error; });
+    try {
+      const result = await rpc.request('prompt', { message: `/${injectCommand} ${JSON.stringify({ threadId: p.threadId, texts })}` });
+      if (commandError) throw new Error(commandError);
+      if (result?.disposition !== 'handled') throw new Error('Pi did not handle the Codex Remote item command.');
+    } finally { unsub(); }
+    return {};
   },
 
   async 'thread/fork'(p, emit) {

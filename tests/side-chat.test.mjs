@@ -15,15 +15,23 @@ test('a persistent Side Chat forks the thread beside it, keeps its instructions,
   const parent = (await client.request('thread/start', { cwd: f.cwd })).thread;
   await client.turn(parent.id, 'first');
 
+  // The App's requests as it opens a Side Chat: fork, resume of the child, its context copied in, its queue, then turns.
   const { thread } = await client.request('thread/fork', sideChat(parent.id, { attachToSource: true }));
+  await client.request('thread/resume', { threadId: thread.id, developerInstructions: 'SIDE CHAT RULES' });
   assert.equal(thread.ephemeral, false);
   assert.equal(thread.attachedToThreadId, parent.id);
   assert.equal(thread.forkedFromId, parent.id);
   assert.equal(client.records.some(r => r.method === 'thread/started' && r.params.thread.id === thread.id), false, 'no thread/started');
   assert.notEqual(dirname(thread.path), dirname(parent.path), 'kept apart from the sessions');
 
-  assert.equal((await client.turn(thread.id, 'aside')).items.at(-1).text, 'echo:first|aside');
+  // As the App then copies the parent context in: model-visible, not shown as a turn.
+  const item = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'PARENT CONTEXT' }] };
+  assert.deepEqual(await client.request('thread/inject_items', { threadId: thread.id, items: [item] }), {});
+  await client.request('thread/queue/list', { threadId: thread.id });
+  assert.equal((await client.turns(thread.id)).flatMap(t => t.items).some(i => i.type !== 'agentMessage' && JSON.stringify(i).includes('PARENT CONTEXT')), false);
+  assert.equal((await client.turn(thread.id, 'aside')).items.at(-1).text, 'echo:first|PARENT CONTEXT|aside');
   assert.match((await f.calls()).at(-1).system, /SIDE CHAT RULES/);
+  assert.equal((await client.turns(thread.id)).flatMap(t => t.items).some(i => i.type !== 'agentMessage' && JSON.stringify(i).includes('PARENT CONTEXT')), false);
   // The parent goes on as before.
   assert.equal((await client.turn(parent.id, 'second')).items.at(-1).text, 'echo:first|second');
   assert.doesNotMatch((await f.calls()).at(-1).system, /SIDE CHAT RULES/);
@@ -37,7 +45,7 @@ test('a persistent Side Chat forks the thread beside it, keeps its instructions,
   ({ protocol, client } = f.start());
   assert.deepEqual(await listed({ attachedToThreadId: parent.id }), [thread.id]);
   await client.request('thread/resume', { threadId: thread.id, developerInstructions: 'ignored' });
-  assert.equal((await client.turn(thread.id, 'again')).items.at(-1).text, 'echo:first|aside|again');
+  assert.equal((await client.turn(thread.id, 'again')).items.at(-1).text, 'echo:first|PARENT CONTEXT|aside|again');
   assert.match((await f.calls()).at(-1).system, /SIDE CHAT RULES/);
 
   // Deleting the parent deletes its Side Chats.
@@ -89,6 +97,9 @@ test('a Side Chat rejects settings it cannot honour', { timeout: 60000 }, async 
   const fresh = (await client.request('thread/start', { cwd: f.cwd })).thread;
   assert.equal(await error(sideChat(fresh.id, { attachToSource: true })), 'Send a message in this thread before opening a Side Chat.');
   assert.equal(await error(sideChat(side.id, { ephemeral: true })), 'A Side Chat cannot be forked; fork its source thread instead.');
+  // Only text message items go in.
+  const inject = async items => (await client.raw('thread/inject_items', { threadId: side.id, items })).error?.message;
+  assert.equal(await inject([{ type: 'function_call', name: 'x', arguments: '{}', call_id: 'c' }]), 'Codex Remote adds only message items with input_text content.');
   // A plain fork still takes no instructions.
   assert.equal(await error({ threadId: parent.id, developerInstructions: 'x' }), 'developerInstructions overrides are not supported by Codex Remote.');
 });
