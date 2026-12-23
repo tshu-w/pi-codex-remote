@@ -249,9 +249,11 @@ test('a refused file read is logged with its kind of path, never the path', asyn
   await writeFile(join(dir, 'id_rsa'), 'secret');
   const cases = [['folder', 'relative'], [`${dir}/folder/`, 'trailing-slash'], [`${dir}/./folder`, 'not-normalized'], [join(dir, 'folder'), 'not-file'],
     [join(dir, 'id_rsa'), 'sensitive'], [join(dir, 'missing'), 'missing'], [join(dir, 'id_rsa', 'x'), 'stat-ENOTDIR'], [join(protocol.stateDir, 'threads.json'), 'state-dir']];
-  for (const [path, reason] of cases) {
-    await client.raw('fs/getMetadata', { path });
-    assert.match(lines.at(-1), new RegExp(` reason:${reason}$`), path);
-    assert.ok(!lines.at(-1).includes(dir), 'no path in the log');
+  for (const method of ['fs/getMetadata', 'fs/readFile']) {
+    for (const [path, reason] of cases) {
+      const { error } = await client.raw(method, { path });
+      // The App gets the error it got before; the log line has only the error and the kind of path.
+      assert.equal(lines.at(-1).replace(/^\S+ /, ''), `${method} error:${error.code}${[-32601, -32602].includes(error.code) ? ` ${error.message}` : ''} reason:${reason}`, path);
+    }
   }
 });
