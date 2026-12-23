@@ -18,7 +18,7 @@ export const methodStatus = {
   'thread/list': ['implemented', 'thread/list shows Side Chats only with attachedToThreadId, or with includeAttachedThreads when searching by searchTerm'],
   'thread/read': ['implemented'],
   'thread/resume': ['implemented', 'Sessions open in another Pi are read-only, unless a pi-agents host has them; path must match threadId; history overrides are unsupported. developerInstructions and unknown config overrides are ignored, and a Side Chat keeps the instructions it was opened with; config overrides Pi cannot honor are rejected'],
-  'thread/fork': ['implemented', 'Whole thread, through a turn, or before a turn. A Side Chat (attachToSource or ephemeral) forks the whole thread, also while it runs, into a Pi of its own outside pi-agents, with developerInstructions added to its system prompt; attached ones are kept in Codex Remote\'s state directory, ephemeral ones in a temporary directory removed when they close'],
+  'thread/fork': ['implemented', 'Whole thread, through a turn, or before a turn. A Side Chat (attachToSource or ephemeral) copies what the thread\'s model sees, from its latest compaction on, also while it runs, into a Pi of its own outside pi-agents, with developerInstructions added to its system prompt; attached ones are kept in Codex Remote\'s state directory, ephemeral ones in a temporary directory removed when they close'],
   'thread/inject_items': ['implemented', 'User message items with input_text content only; the model sees them from the next turn on, and they do not show as turns'],
   'thread/settings/update': ['implemented', 'Model and thinking level only'],
   'thread/loaded/list': ['implemented'],

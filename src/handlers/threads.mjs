@@ -3,6 +3,7 @@ import { mkdtemp, open, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { historyPath, readEntriesFrom, readFirstUserText, readHeader, sessionSettings } from '../history.mjs';
+import { forkCommand } from '../fork-command.mjs';
 import { injectCommand, injectedType } from '../inject-command.mjs';
 import { revertCommand, revertEntryType } from '../revert-command.mjs';
 import { modelKey, invalid, reqStr, applyEffort, selectModel, workspaceSettings, executionSettings, providerSettings, modelIdentity } from '../codex.mjs';
@@ -395,8 +396,8 @@ export const threadsHandlers = {
 
 export const threadsMethods = {
   /**
-   * A Side Chat: the whole thread forked into a Pi of its own, which leaves the source's Pi alone, with the side-chat
-   * instructions added to the system prompt. Attached to its source, it is kept apart and opened again with those
+   * A Side Chat: what the thread's model sees, copied into a Pi of its own, which leaves the source's Pi alone, with the
+   * side-chat instructions added to the system prompt. Attached to its source, it is kept apart and opened again with those
    * instructions; ephemeral, it goes when it closes.
    */
   async sideChat(p, emit) {
@@ -420,8 +421,21 @@ export const threadsMethods = {
     if (header.version !== 3) throw invalid('Legacy Pi history requires a local migration before Codex Remote can fork it.');
     const instructions = typeof p.developerInstructions === 'string' && p.developerInstructions ? p.developerInstructions : undefined;
     const sessionDir = p.attachToSource ? this.attachedDir : await mkdtemp(join(tmpdir(), 'pi-codex-remote-side-'));
-    const rpc = await this.sessions.open({ cwd: source.cwd, forkFrom: source.path, sessionDir, appendSystemPrompt: instructions, plain: true, ephemeral: !p.attachToSource });
+    const rpc = await this.sessions.open({ cwd: source.cwd, sessionDir, appendSystemPrompt: instructions, plain: true, ephemeral: !p.attachToSource });
     lap('pi');
+    // Its Pi replaces its empty session with the copy, as Pi writes sessions.
+    let commandError;
+    const unsub = rpc.onEvent(e => { if (e.type === 'extension_error' && e.extensionPath === `command:${forkCommand}`) commandError = e.error; });
+    try {
+      const result = await rpc.request('prompt', { message: `/${forkCommand} ${JSON.stringify({ source: source.path })}` });
+      if (!commandError && result?.disposition !== 'handled') commandError = 'Pi did not handle the Codex Remote Side Chat command. Reload the Codex Remote RPC extension.';
+      if (!commandError) await rpc.refresh();
+    } catch (e) { commandError = e.message; } finally { unsub(); }
+    if (commandError) {
+      await rpc.close();
+      throw this.deletedThreads.has(p.threadId) || !this.catalog.has(p.threadId) ? invalid('Thread not found.') : new Error(`Pi could not start the Side Chat: ${commandError}`);
+    }
+    lap('fork');
     const childId = rpc.id, forget = async () => {
       this.catalog.delete(childId); this.loaded.delete(childId);
       for (const m of [this.meta.owned, this.meta.parents, this.meta.attached]) if (m) delete m[childId];

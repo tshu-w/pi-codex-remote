@@ -1,9 +1,10 @@
-import { keyHint, resizeImage, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { buildSessionContext, keyHint, resizeImage, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Loader, truncateToWidth } from "@earendil-works/pi-tui";
 import { existsSync } from "node:fs";
 import QRCode from "qrcode";
 import { codeVersion, control, paths, setEnabled, start } from "./src/daemon.mjs";
 import { createLiveSessionRegistry } from "./src/live-sessions.mjs";
+import { registerForkCommand } from "./src/fork-command.mjs";
 import { registerInjectCommand } from "./src/inject-command.mjs";
 import { registerRevertCommand } from "./src/revert-command.mjs";
 
@@ -18,6 +19,7 @@ const actions = [
 export default function codexRemote(pi: ExtensionAPI) {
   registerRevertCommand(pi);
   registerInjectCommand(pi);
+  registerForkCommand(pi, { buildSessionContext });
   const liveSessions = createLiveSessionRegistry();
   pi.on("model_select", (_e, ctx) => {
     const p = paths();

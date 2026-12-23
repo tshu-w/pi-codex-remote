@@ -431,7 +431,7 @@ async function loadExtension(t, overrides = {}) {
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
       const source = specifier === './src/daemon.mjs' ? daemon
-        : specifier === '@earendil-works/pi-coding-agent' ? 'export const resizeImage = () => {}; export const keyHint = (key, text) => key + " " + text;'
+        : specifier === '@earendil-works/pi-coding-agent' ? 'export const resizeImage = () => {}; export const buildSessionContext = () => {}; export const keyHint = (key, text) => key + " " + text;'
           : specifier === '@earendil-works/pi-tui' ? 'export class Loader { setMessage() {} stop() {} } export const truncateToWidth = text => text;' : undefined;
       return source ? { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true } : nextResolve(specifier, context);
     },

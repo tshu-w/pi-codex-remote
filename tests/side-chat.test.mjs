@@ -1,12 +1,14 @@
 import "./isolated.mjs";
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { buildSessionContext } from '@earendil-works/pi-coding-agent';
+import { visibleContext } from '../src/fork-command.mjs';
 import { RpcSession } from '../src/sessions.mjs';
 import { setup, waitFor } from './harness.mjs';
 
-// As the Codex App opens a Side Chat: a whole-thread fork with side-chat instructions, attached to its source when
+// As the Codex App opens a Side Chat: a fork of the whole thread with side-chat instructions, attached to its source when
 // persistent, else ephemeral; it sends no sandbox, approval, or permission settings.
 const sideChat = (threadId, extra) => ({ threadId, path: null, threadSource: 'user', developerInstructions: 'SIDE CHAT RULES', excludeTurns: true, ...extra });
 
@@ -82,6 +84,55 @@ test('a persistent Side Chat forks the thread beside it, keeps its instructions,
   assert.deepEqual(await listed({ attachedToThreadId: parent.id }), []);
 });
 
+const entriesOf = file => readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+
+test('a Side Chat carries only what its source\'s model sees, so its model sees the same', { timeout: 120000 }, async t => {
+  const f = await setup(t);
+  const { client } = f.start();
+  const parent = (await client.request('thread/start', { cwd: f.cwd })).thread;
+  await client.turn(parent.id, 'first');
+  await client.turn(parent.id, 'second');
+  await client.request('thread/compact/start', { threadId: parent.id });
+  const compacted = await client.notification('item/completed', params => params.threadId === parent.id && params.item.type === 'contextCompaction');
+  await client.notification('turn/completed', params => params.turn.id === compacted.params.turnId);
+  await client.turn(parent.id, 'third');
+
+  const { thread } = await client.request('thread/fork', sideChat(parent.id, { attachToSource: true }));
+  const side = entriesOf(thread.path), source = entriesOf(parent.path);
+  assert.equal(side[0].parentSession, parent.path);
+  assert.equal(side[0].cwd, source[0].cwd);
+  assert.equal(side.some(e => e.type === 'compaction'), false);
+  const sees = entries => JSON.stringify(buildSessionContext(entries.filter(e => e.type !== 'session')).messages.map(({ timestamp, ...m }) => m));
+  assert.equal(sees(side), sees(source));
+  assert.ok(statSync(thread.path).size < statSync(parent.path).size);
+  assert.equal(side.filter(e => e.type === 'message' && e.message.role === 'user').some(e => JSON.stringify(e.message.content).includes('first')), false, 'nothing from before the compaction');
+  // Its model gets what the source's would.
+  const aside = (await client.turn(thread.id, 'aside')).items.at(-1).text;
+  assert.match((await f.calls()).at(-1).system, /SIDE CHAT RULES/);
+  assert.equal(aside, (await client.turn(parent.id, 'aside')).items.at(-1).text);
+  assert.match(aside, /third\|aside$/);
+});
+
+test('a Side Chat takes the memory snapshots of the source\'s latest compaction as its own', () => {
+  const line = e => JSON.stringify(e);
+  const message = (id, parentId, role, text) => ({ type: 'message', id, parentId, timestamp: '2026-01-01T00:00:00.000Z', message: role === 'assistant'
+    ? { role, content: [{ type: 'text', text }], api: 'x', provider: 'p', model: 'm', stopReason: 'stop', timestamp: 1, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } }
+    : { role, content: text, timestamp: 1 } });
+  const memory = (id, parentId, boundary, section) => ({ type: 'custom', id, parentId, timestamp: '2026-01-01T00:00:00.000Z', customType: 'tape-memory', data: { boundary, kind: 'base', section, timestamp: 1 } });
+  const text = [
+    { type: 'session', version: 3, id: 's', timestamp: '2026-01-01T00:00:00.000Z', cwd: '/w' },
+    memory('m0', null, null, 'old'),
+    message('u1', 'm0', 'user', 'first'), message('a1', 'u1', 'assistant', 'one'),
+    message('u2', 'a1', 'user', 'second'), message('a2', 'u2', 'assistant', 'two'),
+    { type: 'compaction', id: 'c1', parentId: 'a2', timestamp: '2026-01-01T00:00:00.000Z', summary: 'S', firstKeptEntryId: 'u2', tokensBefore: 10 },
+    memory('m1', 'c1', 'c1', 'new'),
+    message('u3', 'm1', 'user', 'third'),
+  ].map(line).join('\n') + '\n{"type":"mess';
+  const { messages, custom } = visibleContext(text, buildSessionContext);
+  assert.deepEqual(custom, [{ customType: 'tape-memory', data: { boundary: null, kind: 'base', section: 'new', timestamp: 1 } }]);
+  assert.deepEqual(messages.map(m => m.role), ['compactionSummary', 'user', 'assistant', 'user']);
+});
+
 test('an ephemeral Side Chat leaves nothing behind once it closes', { timeout: 120000 }, async t => {
   const f = await setup(t);
   const { protocol, client } = f.start({ releaseDelayMs: 200 });
@@ -133,21 +184,32 @@ test('a Side Chat rejects settings it cannot honour', { timeout: 60000 }, async 
 });
 
 test('opening a Side Chat holds no lock on its source, and one whose source goes meanwhile goes too', { timeout: 120000 }, async t => {
-  const f = await setup(t);
-  const { protocol, client } = f.start();
-  const parent = (await client.request('thread/start', { cwd: f.cwd })).thread;
-  await client.turn(parent.id, 'first');
-  // The source is deleted once its Side Chat's Pi has forked it.
-  const open = protocol.sessions.open.bind(protocol.sessions);
-  protocol.sessions.open = async options => {
-    if (!options.forkFrom) return open(options);
-    protocol.sessions.open = open;
-    const rpc = await open(options);
-    await client.request('thread/delete', { threadId: parent.id });
-    return rpc;
-  };
-  const forked = await client.raw('thread/fork', sideChat(parent.id, { attachToSource: true }));
-  assert.equal(forked.error?.message, 'Thread not found.');
-  assert.deepEqual(protocol.meta.attached ?? {}, {});
-  assert.deepEqual(readdirSync(protocol.attachedDir, { recursive: true }).filter(name => name.endsWith('.jsonl')), []);
+  // The source is deleted once its Side Chat's Pi has started, and once that Pi has copied it.
+  for (const when of ['started', 'copied']) {
+    const f = await setup(t);
+    const { protocol, client } = f.start();
+    const parent = (await client.request('thread/start', { cwd: f.cwd })).thread;
+    await client.turn(parent.id, 'first');
+    const open = protocol.sessions.open.bind(protocol.sessions);
+    protocol.sessions.open = async options => {
+      if (!options.plain) return open(options);
+      protocol.sessions.open = open;
+      const rpc = await open(options);
+      if (when === 'started') await client.request('thread/delete', { threadId: parent.id });
+      else {
+        const request = rpc.request.bind(rpc);
+        rpc.request = async (type, params) => {
+          const result = await request(type, params);
+          if (type === 'prompt') { rpc.request = request; await client.request('thread/delete', { threadId: parent.id }); }
+          return result;
+        };
+      }
+      return rpc;
+    };
+    const forked = await client.raw('thread/fork', sideChat(parent.id, { attachToSource: true }));
+    assert.equal(forked.error?.message, 'Thread not found.', when);
+    assert.deepEqual(protocol.meta.attached ?? {}, {}, when);
+    assert.deepEqual(existsSync(protocol.attachedDir) ? readdirSync(protocol.attachedDir, { recursive: true }).filter(name => name.endsWith('.jsonl')) : [], [], when);
+    await protocol.close();
+  }
 });
