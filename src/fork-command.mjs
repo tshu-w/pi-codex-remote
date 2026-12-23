@@ -36,8 +36,6 @@ export function visibleContext(text, { buildSessionContext, buildSessionProjecti
     if (compaction) {
       const end = at.get(compaction.id);
       for (const [pos, e] of branch.entries()) if (pos < end && e.type === 'message' && e.message.role === 'system') steps.push({ pos, message: e.message, pinned: true });
-      // A history whose prompt lives only in the latest compaction's record gives the copy that record.
-      if (!steps.some(x => x.pinned) && compaction.systemMessage) steps.push({ pos: end - 0.5, message: compaction.systemMessage, pinned: true });
       steps.push({ pos: end, compaction: { summary: compaction.summary, tokensBefore: compaction.tokensBefore, details: compaction.details, fromHook: compaction.fromHook, systemMessage: compaction.systemMessage } });
     }
   } else {
