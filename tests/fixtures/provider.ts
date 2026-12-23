@@ -38,7 +38,8 @@ export default function (pi) {
     parameters: { type: 'object', properties: {} },
     async execute() { return { content: [{ type: 'text', text: 'lookup result' }], details: { server: 'fixture-server', tool: 'lookup-original' } }; },
   });
-  pi.registerTool({ name: 'program', label: 'Program fixture', description: 'Exercise nested calls',
+  // pi-agents registers the real tool when its hosts are tested.
+  if (!process.env.FIXTURE_HOSTED) pi.registerTool({ name: 'program', label: 'Program fixture', description: 'Exercise nested calls',
     parameters: { type: 'object', properties: { action: { type: 'string' }, code: { type: 'string' } } },
     async execute(_id, _args, _signal, _update, ctx) {
       await ctx.executeTool('read', { path: 'input.txt' });
@@ -120,7 +121,7 @@ export default function (pi) {
           unsigned = text(users.at(-1).content).startsWith('unsigned ');
           const prompt = text(users.at(-1).content).replace(/^unsigned /, '');
           const images = users.flatMap(value => typeof value.content === 'string' ? [] : value.content.filter(b => b.type === 'image'));
-          appendFileSync(process.env.FIXTURE_CALLS, JSON.stringify({ prompt, images: images.map(image => image.data) }) + '\n');
+          appendFileSync(process.env.FIXTURE_CALLS, JSON.stringify({ prompt, images: images.map(image => image.data), system: JSON.stringify([context.systemPrompt, ...context.messages.filter(value => value.role === "system")]) }) + "\n");
           const result = context.messages.slice(last + 1).find(value => value.role === 'toolResult');
           const [tool, ...rest] = prompt.split(' ');
           push({ type: 'start', partial: message });

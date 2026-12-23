@@ -316,7 +316,7 @@ test('thread/list sorts section_position by recency', async () => {
     ['old', { id: 'old', created: '2026-01-02T00:00:00Z', modified: '2026-01-03T00:00:00Z' }],
     ['new', { id: 'new', created: '2026-01-01T00:00:00Z', modified: '2026-01-04T00:00:00Z' }],
   ]);
-  const protocol = { catalog, meta: { archives: {} }, thread: async id => ({ id }) };
+  const protocol = { catalog, loaded: new Map(), meta: { archives: {} }, thread: async id => ({ id }) };
   const list = sortKey => threadsHandlers['thread/list'].call(protocol, { useStateDbOnly: true, sortKey });
   assert.deepEqual((await list('section_position')).data.map(thread => thread.id), ['new', 'old']);
   assert.deepEqual((await list('created_at')).data.map(thread => thread.id), ['old', 'new']);

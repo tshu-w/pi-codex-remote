@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { realpath, stat } from 'node:fs/promises';
-import { isAbsolute, resolve } from 'node:path';
+import { mkdtemp, realpath, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
 import { historyPath, sessionSettings } from '../history.mjs';
 import { revertCommand, revertEntryType } from '../revert-command.mjs';
 import { modelKey, invalid, reqStr, applyEffort, selectModel, workspaceSettings, executionSettings, providerSettings, modelIdentity } from '../codex.mjs';
@@ -49,7 +50,10 @@ export const threadsHandlers = {
     const filtered = [...this.catalog.values()].filter(r => {
       if (Boolean(this.meta.archives[r.id]) !== Boolean(p.archived) || (cwds && !cwds.has(r.cwd))) return false;
       if (term && !`${r.name ?? ''} ${r.firstMessage ?? ''}`.toLowerCase().includes(term)) return false;
-      if ((p.modelProviders?.length && !p.modelProviders.includes('custom')) || p.projectId != null || p.sectionId != null || p.attachedToThreadId != null || p.excludedThreadIds?.includes(r.id)) return false;
+      if ((p.modelProviders?.length && !p.modelProviders.includes('custom')) || p.projectId != null || p.sectionId != null || p.excludedThreadIds?.includes(r.id)) return false;
+      // Side Chats are listed with their source, or found by title when asked for; ephemeral ones never.
+      const attached = this.meta.attached?.[r.id]?.parent;
+      if (this.loaded.get(r.id)?.sideChat || (p.attachedToThreadId != null ? attached !== p.attachedToThreadId : attached && !(term && p.includeAttachedThreads))) return false;
       if (p.sourceKinds?.length) {
         const kind = r.isSubAgent ? (this.threadSource(r).subAgent.thread_spawn ? 'subAgentThreadSpawn' : 'subAgentOther') : 'unknown';
         if (!p.sourceKinds.includes(kind) && !(r.isSubAgent && p.sourceKinds.includes('subAgent'))) return false;
@@ -163,9 +167,10 @@ export const threadsHandlers = {
 
   async 'thread/delete'({ threadId }) {
     await this.discover(); await this.thread(threadId);
+    for (const [id, a] of Object.entries(this.meta.attached ?? {})) if (a.parent === threadId) await this.dispatch('thread/delete', { threadId: id });
     if (this.catalog.get(threadId)?.isSubAgent) throw invalid('Sub-agent threads are read-only in Codex Remote.');
     if (!this.meta.trashed?.[threadId]) await this.archive(threadId);
-    for (const m of [this.meta.trashed, this.meta.archives, this.meta.owned, this.meta.parents, this.meta.queues]) if (m) delete m[threadId];
+    for (const m of [this.meta.trashed, this.meta.archives, this.meta.owned, this.meta.parents, this.meta.queues, this.meta.attached]) if (m) delete m[threadId];
     if (this.meta.trashPending?.[threadId]) this.meta.trashPending[threadId] = { ...this.meta.trashPending[threadId], deleted: true };
     this.catalog.delete(threadId); this.inputEligibility.delete(threadId);
     await this.saveMetadata();
@@ -256,6 +261,7 @@ export const threadsHandlers = {
   },
 
   async 'thread/fork'(p, emit) {
+    if (p.attachToSource || p.ephemeral === true) return this.sideChat(p, emit);
     const effort = executionSettings(p);
     if (this.active.has(p.threadId)) throw invalid('Cannot fork an active turn.');
     if (p.path || p.ephemeral || p.truncationTurnId != null) throw invalid('Fork path, ephemeral, and truncationTurnId are unsupported. Use threadId with beforeTurnId or lastTurnId.');
@@ -345,6 +351,48 @@ export const threadsHandlers = {
 };
 
 export const threadsMethods = {
+  /**
+   * A Side Chat: the whole thread forked into a Pi of its own, which leaves the source's Pi alone, with the side-chat
+   * instructions added to the system prompt. Attached to its source, it is kept apart and opened again with those
+   * instructions; ephemeral, it goes when it closes.
+   */
+  async sideChat(p, emit) {
+    const effort = executionSettings(p, { ignoreDeveloperInstructions: true });
+    if (p.attachToSource && p.ephemeral) throw invalid('attachToSource and ephemeral cannot be combined.');
+    if (p.path || p.truncationTurnId != null || p.beforeTurnId != null || p.lastTurnId != null) throw invalid('A Side Chat forks the whole thread; path, truncationTurnId, beforeTurnId, and lastTurnId are unsupported.');
+    if (p.model) modelIdentity(p.model);
+    await this.discover();
+    const source = this.catalog.get(p.threadId);
+    if (!source) throw invalid('Thread not found.');
+    workspaceSettings(p, source.cwd);
+    if ((await this.history.readHistory(source.path)).header.version !== 3) throw invalid('Legacy Pi history requires a local migration before Codex Remote can fork it.');
+    const instructions = typeof p.developerInstructions === 'string' && p.developerInstructions ? p.developerInstructions : undefined;
+    const sessionDir = p.attachToSource ? this.attachedDir : await mkdtemp(join(tmpdir(), 'pi-codex-remote-side-'));
+    const rpc = await this.sessions.open({ cwd: source.cwd, forkFrom: source.path, sessionDir, appendSystemPrompt: instructions, plain: true, ephemeral: !p.attachToSource });
+    const childId = rpc.id;
+    this.mutating.add(childId);
+    try {
+      if (childId === p.threadId) throw new Error('Pi did not create a new fork.');
+      rpc.sideChat = !p.attachToSource;
+      (this.meta.owned ??= {})[childId] = true; (this.meta.parents ??= {})[childId] = p.threadId;
+      if (p.attachToSource) (this.meta.attached ??= {})[childId] = { parent: p.threadId, ...(instructions && { instructions }) };
+      await this.saveMetadata();
+      this.register(rpc);
+      await this.discover();
+      providerSettings(p, rpc);
+      await this.applyRpcSettings(rpc, p.model, effort, { force: true });
+      this.subscribe(childId, emit);
+      const res = await this.threadResponse(rpc, !p.excludeTurns);
+      if (!p.attachToSource) this.notify(childId, 'thread/started', { thread: res.thread });
+      return res;
+    } catch (e) {
+      this.loaded.delete(childId); this.catalog.delete(childId);
+      for (const m of [this.meta.owned, this.meta.parents, this.meta.attached]) if (m) delete m[childId];
+      await rpc.close();
+      throw e;
+    } finally { this.mutating.delete(childId); }
+  },
+
   async saveOrRollback({ label, from, to, fallbackPath, beforeRestore, rollbackMeta }) {
     try { await this.saveMetadata(); }
     catch (e) {

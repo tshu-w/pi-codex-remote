@@ -172,7 +172,8 @@ async function withScanBudget(bytes, isAborted, fn) {
   finally { scanInFlight -= bytes; wakeScanWaiters(); }
 }
 
-export async function listSessions({ cwd } = {}) {
+/** The sessions under Pi's session directory, or under `root`. */
+export async function listSessions({ cwd, root } = {}) {
   const files = [], targetCwd = cwd ? resolve(cwd) : null;
   const collect = async dir => {
     const children = await readdir(dir, { withFileTypes: true }).catch(e => { if (e.code === 'ENOENT') return []; throw e; });
@@ -182,7 +183,7 @@ export async function listSessions({ cwd } = {}) {
       else if (c.isFile() && c.name.endsWith('.jsonl')) files.push(p);
     }
   };
-  await collect(sessionRoot());
+  await collect(root ?? sessionRoot());
   let aborted = false;
   const abort = () => { aborted = true; wakeScanWaiters(); };
   const sessions = (await mapConcurrent(files, 32, async path => {

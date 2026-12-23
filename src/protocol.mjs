@@ -29,7 +29,7 @@ export class Protocol {
     this.previews = new ImagePreviews({ stateDir, loadEntries: async id => { if (!this.catalog.has(id)) await this.discover(); return (await this.entries(id)).entries; } });
     const previewed = o => ({ ...o, imageMapper: o?.senderThreadId ? b => this.previews.image(b, o.senderThreadId) : undefined });
     Object.assign(this, {
-      sessions, trash, cwd: resolve(cwd), stateDir, attachments: new Attachments({ stateDir }), onResponse, releaseDelayMs,
+      sessions, trash, cwd: resolve(cwd), stateDir, attachedDir: join(stateDir, 'attached-sessions'), attachments: new Attachments({ stateDir }), onResponse, releaseDelayMs,
       history: { ...history, projectTurns: (e, o) => history.projectTurns(e, previewed(o)), projectHistory: (e, o) => history.projectHistory(e, previewed(o)) },
       loaded: new Map(), opening: new Map(), catalog: new Map(), diskIds: new Set(), probes: new Map(),
       inputEligibility: new Map(), subscribers: new Map(), notificationFilters: new Map(), notificationBarriers: new Map(),
@@ -141,7 +141,7 @@ export class Protocol {
   }
 
   async refreshCatalog() {
-    const records = await this.history.listSessions(), found = new Map(records.map(r => [r.id, r])), ids = new Set(found.keys());
+    const records = [...await this.history.listSessions(), ...await this.history.listSessions({ root: this.attachedDir })], found = new Map(records.map(r => [r.id, r])), ids = new Set(found.keys());
     for (const id of new Set([...this.diskIds, ...this.loaded.keys()])) {
       let rpc = this.loaded.get(id);
       const cur = found.get(id), same = () => rpc && this.loaded.get(id) === rpc && rpc.id === id;
@@ -169,7 +169,7 @@ export class Protocol {
   async openVerified(record, threadId) {
     const conflict = () => invalid('Session is open in a Pi outside pi-agents, so Codex Remote cannot join it. Quit that Pi first, then retry.');
     let rpc;
-    try { rpc = await this.sessions.open({ cwd: record.cwd, sessionFile: record.path }); }
+    try { rpc = await this.sessions.open({ cwd: record.cwd, sessionFile: record.path, ...this.sideChatOptions(threadId) }); }
     catch (e) { if (this.sessions.hosted && (await this.trash.sessionPids(record.path)).length) throw conflict(); throw e; }
     try {
       if (this.sessions.hosted && (await this.trash.sessionPids(record.path)).length > 1) throw conflict();
@@ -178,6 +178,12 @@ export class Protocol {
       }
       return rpc;
     } catch (e) { await rpc.close(); throw e; }
+  }
+
+  /** A Side Chat runs in Pi itself, with the instructions it was opened with. */
+  sideChatOptions(threadId) {
+    const attached = this.meta.attached?.[threadId];
+    return attached ? { plain: true, appendSystemPrompt: attached.instructions } : {};
   }
 
   async rpc(threadId) {
@@ -321,7 +327,8 @@ export class Protocol {
     return {
       id: threadId, sessionId: threadId, cwd: r.cwd, path: r.path ?? null, name: rpc?.state.sessionName ?? r.name ?? null,
       preview: r.firstMessage ?? '', modelProvider: 'custom', cliVersion: 'pi', createdAt: seconds(r.created),
-      updatedAt: seconds(r.modified), recencyAt: seconds(r.modified), ephemeral: !r.path,
+      updatedAt: seconds(r.modified), recencyAt: seconds(r.modified), ephemeral: !r.path || Boolean(this.loaded.get(threadId)?.sideChat),
+      attachedToThreadId: this.meta.attached?.[threadId]?.parent ?? null,
       forkedFromId: r.isSubAgent ? null : this.meta.parents?.[threadId] ?? r.parentSessionId ?? null,
       parentThreadId: r.isSubAgent ? r.parentSessionId ?? null : null, status: this.threadStatus(threadId),
       turns: includeTurns ? await this.turns(threadId) : [], source: this.threadSource(r, nickname), threadSource: 'pi',

@@ -96,3 +96,18 @@ test('Remote does not add a Pi to a session open outside pi-agents', { skip, tim
   await waitFor(async () => !(await sessionPids(thread.path)).length, 'every Pi left the session');
   assert.equal((await client.turn(thread.id, 'second')).items[0].text, 'echo:first|second');
 });
+
+test('a Side Chat of a hosted session runs in Pi itself, outside pi-agents', { skip, timeout: 180000 }, async t => {
+  const f = await setup(t, { hosted: dirname(dirname(realpathSync(executable))) });
+  const { protocol, client } = f.start();
+  const thread = (await client.request('thread/start', { cwd: f.cwd, model })).thread;
+  await client.turn(thread.id, 'first');
+  const hosts = () => readdirSync(join(f.state, 'pi/agents/runtime')).filter(file => /^h-\d+\.sock$/.test(file)).length;
+  const before = hosts();
+  const { thread: side } = await client.request('thread/fork', { threadId: thread.id, threadSource: 'user', attachToSource: true, developerInstructions: 'SIDE CHAT RULES', excludeTurns: true });
+  assert.equal((await client.turn(side.id, 'aside')).items.at(-1).text, 'echo:first|aside');
+  assert.equal(protocol.loaded.get(side.id).child.spawnargs.includes('pi-agents'), false);
+  assert.equal(hosts(), before, 'no pi-agents host for the Side Chat');
+  assert.equal(readdirSync(f.sessions, { recursive: true }).filter(file => file.endsWith('.jsonl')).some(file => file.includes(side.id)), false, 'not among the sessions pi-agents lists');
+  killHosts(f);
+});

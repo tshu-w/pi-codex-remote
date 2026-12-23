@@ -8,11 +8,11 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | Methods | Status | Limits and behavior |
 | --- | --- | --- |
 | `thread/start`, `thread/unsubscribe` | implemented | Config overrides Pi cannot honor are rejected; unknown config overrides are ignored |
-| `thread/resume` | implemented | Sessions open in another Pi are read-only, unless a pi-agents host has them; path must match threadId; history overrides are unsupported. developerInstructions and unknown config overrides are ignored; config overrides Pi cannot honor are rejected |
-| `thread/fork` | implemented | Whole thread, through a turn, or before a turn |
-| `thread/archive`, `thread/unarchive`, `thread/delete` | implemented | Moves the session file to the macOS Trash; Restores the session file from the Trash; Moves the session file to the macOS Trash and removes the thread from Codex Remote |
+| `thread/resume` | implemented | Sessions open in another Pi are read-only, unless a pi-agents host has them; path must match threadId; history overrides are unsupported. developerInstructions and unknown config overrides are ignored, and a Side Chat keeps the instructions it was opened with; config overrides Pi cannot honor are rejected |
+| `thread/fork` | implemented | Whole thread, through a turn, or before a turn. A Side Chat (attachToSource or ephemeral) forks the whole thread, also while it runs, into a Pi of its own outside pi-agents, with developerInstructions added to its system prompt; attached ones are kept in Codex Remote's state directory, ephemeral ones in a temporary directory removed when they close |
+| `thread/archive`, `thread/unarchive`, `thread/delete` | implemented | Moves the session file to the macOS Trash; its Side Chats stay, hidden; Restores the session file from the Trash; Moves the session file to the macOS Trash and removes the thread from Codex Remote, with its Side Chats |
 | `thread/name/set` | implemented |  |
-| `thread/list`, `thread/loaded/list`, `thread/read`, `thread/turns/list`, `thread/items/list`, `thread/items/read` | implemented |  |
+| `thread/list`, `thread/loaded/list`, `thread/read`, `thread/turns/list`, `thread/items/list`, `thread/items/read` | implemented | thread/list shows Side Chats only with attachedToThreadId, or with includeAttachedThreads when searching by searchTerm |
 | `thread/search`, `thread/search/*` | implemented | Session names and message text on the active branch |
 | `thread/searchOccurrences` | implemented | Visible user messages and final assistant messages, with UTF-16 match ranges and turn cursors |
 | `thread/timeline/list` | implemented | Ordinary history only; newest page first, chronological order within each page |

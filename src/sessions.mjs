@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { rmSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 
@@ -174,10 +175,16 @@ export class Sessions {
 
   async closeMissing(rpc, file) { const e = missingError(file); rpc.fail(e); await rpc.close(); throw e; }
 
-  async start({ cwd = process.cwd(), sessionFile, forkFrom, model, effort, ephemeral = false } = {}) {
-    const host = this.hosted && !ephemeral;
+  /**
+   * `sessionDir` keeps the session out of Pi's own, removed when it closes if `ephemeral`; `appendSystemPrompt` adds to
+   * Pi's system prompt; `plain` runs Pi itself, not in a pi-agents host.
+   */
+  async start({ cwd = process.cwd(), sessionFile, forkFrom, model, effort, ephemeral = false, sessionDir, appendSystemPrompt, plain = false } = {}) {
+    const host = this.hosted && !ephemeral && !plain;
     const args = [...(host ? this.hosted.args ?? [] : this.args), '--mode', 'rpc',
-      ...(ephemeral ? ['--no-session'] : []), ...(sessionFile ? ['--session', sessionFile] : []), ...(forkFrom ? ['--fork', forkFrom] : []),
+      ...(ephemeral && !sessionDir ? ['--no-session'] : []), ...(sessionDir ? ['--session-dir', sessionDir] : []),
+      ...(sessionFile ? ['--session', sessionFile] : []), ...(forkFrom ? ['--fork', forkFrom] : []),
+      ...(appendSystemPrompt ? ['--append-system-prompt', appendSystemPrompt] : []),
       ...(model ? ['--model', typeof model === 'string' ? model : `${model.provider}/${model.modelId ?? model.id}`] : []), ...(effort ? ['--thinking', effort] : [])];
     const child = spawn(host ? this.hosted.command : this.command, args, {
       cwd: resolve(cwd), env: host ? process.env : { ...process.env, PI_OFFLINE: '1', PI_CODEX_REMOTE_RPC: '1' }, stdio: ['pipe', 'pipe', 'pipe'],
@@ -196,6 +203,7 @@ export class Sessions {
         if (!ephemeral && exists) this.persistedPaths.set(file, rpc);
       },
       onClose: rpc => {
+        if (ephemeral && sessionDir) rmSync(sessionDir, { recursive: true, force: true });
         this.sessions.delete(rpc); drop(this.paths, rpc); drop(this.persistedPaths, rpc);
         for (const [alias, file] of this.aliases) if (!this.paths.has(file)) this.aliases.delete(alias);
       },
