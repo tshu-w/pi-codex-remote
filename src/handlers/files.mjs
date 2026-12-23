@@ -11,25 +11,36 @@ const isBlocked = p => p.split(sep).some(part => blockedDirs.has(part.toLowerCas
 const isNormalized = v => typeof v === 'string' && v.length <= 4096 && isAbsolute(v) && !/[\x00-\x1f\x7f\\]/.test(v) && normalize(v) === v && !v.endsWith('/');
 
 const isWithin = (p, dir) => p === dir || p.startsWith(`${dir}/`);
+/** An error that says, for the log, what kind of path was refused. */
+const because = (reason, error) => Object.assign(error, { reason });
+
+/** Why a path no file read takes falls to the attachments, for the log; never the path itself. */
+async function skipReason(p, stateDir) {
+  if (typeof p !== 'string' || !isAbsolute(p)) return 'relative';
+  if (p.length > 1 && p.endsWith('/') && isNormalized(p.slice(0, -1))) return 'trailing-slash';
+  if (!isNormalized(p)) return 'not-normalized';
+  if (isWithin(p, resolve(stateDir)) || isWithin(p, await realpath(stateDir).catch(() => resolve(stateDir)))) return 'state-dir';
+  return lstat(p).then(() => 'attachment', e => `stat-${e.code ?? 'error'}`);
+}
 
 // Codex Remote's own state stays private: its paths answer like any non-attachment path.
 async function withFile(filePath, stateDir, fn) {
   if (!isNormalized(filePath)) return null;
-  const privateDir = await realpath(stateDir).catch(() => resolve(stateDir)), sensitive = () => invalid('Access to sensitive files is not allowed through Codex Remote.');
+  const privateDir = await realpath(stateDir).catch(() => resolve(stateDir)), sensitive = () => because('sensitive', invalid('Access to sensitive files is not allowed through Codex Remote.'));
   if (isWithin(filePath, resolve(stateDir)) || isWithin(filePath, privateDir)) return null;
   if (isBlocked(filePath)) throw sensitive();
   let link, target, targetInfo;
   try { link = await lstat(filePath); target = await realpath(filePath); targetInfo = await lstat(target); }
-  catch (e) { if (e.code === 'ENOENT') throw invalidRequest('File not found.'); return null; }
+  catch (e) { if (e.code === 'ENOENT') throw because('missing', invalidRequest('File not found.')); return null; }
   if (isBlocked(target) || isWithin(target, privateDir)) throw sensitive();
-  if (!targetInfo.isFile()) throw invalid('Only regular files are accessible through Codex Remote.');
+  if (!targetInfo.isFile()) throw because('not-file', invalid('Only regular files are accessible through Codex Remote.'));
   let handle;
   try { handle = await open(target, openFlags); }
-  catch (e) { if (e.code === 'ENOENT') throw invalidRequest('File not found.'); if (e.code === 'ELOOP') throw invalid('File changed while opening.'); throw e; }
+  catch (e) { if (e.code === 'ENOENT') throw because('missing', invalidRequest('File not found.')); if (e.code === 'ELOOP') throw because('changed', invalid('File changed while opening.')); throw e; }
   try {
     const info = await handle.stat();
-    if (!info.isFile()) throw invalid('Only regular files are accessible through Codex Remote.');
-    if (info.dev !== targetInfo.dev || info.ino !== targetInfo.ino) throw invalid('File changed while opening.');
+    if (!info.isFile()) throw because('not-file', invalid('Only regular files are accessible through Codex Remote.'));
+    if (info.dev !== targetInfo.dev || info.ino !== targetInfo.ino) throw because('changed', invalid('File changed while opening.'));
     return await fn(handle, info, link.isSymbolicLink());
   } finally { await handle.close(); }
 }
@@ -37,7 +48,10 @@ async function withFile(filePath, stateDir, fn) {
 const dispatchFile = (method, fileFn) => async function (params, emit) {
   if (this.previews.contains(params.path)) return this.previews[method](params);
   if (this.attachments.owns(params.path, emit)) return this.attachments[method](params, emit);
-  return (await withFile(params.path, this.stateDir, fileFn)) ?? this.attachments[method](params, emit);
+  const found = await withFile(params.path, this.stateDir, fileFn);
+  if (found) return found;
+  try { return await this.attachments[method](params, emit); }
+  catch (e) { e.reason ??= await skipReason(params.path, this.stateDir); throw e; }
 };
 
 export const filesHandlers = {

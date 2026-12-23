@@ -8,7 +8,8 @@ import { randomUUID } from 'node:crypto';
 import { projectTurns } from '../src/history.mjs';
 import { ImagePreviews } from '../src/image-previews.mjs';
 import test from 'node:test';
-import { model, setup } from './harness.mjs';
+import { responseLine } from '../src/daemon.mjs';
+import { model, setup, stubProtocol, tempDir } from './harness.mjs';
 
 // A valid 2x2 RGBA PNG.
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR4nGP4z8DwHwyBNBgAAEnICff5q7YNAAAAAElFTkSuQmCC', 'base64');
@@ -237,4 +238,20 @@ test('fs/readFile and fs/getMetadata expose read-only regular files at any path 
   await client.raw('fs/createDirectory', { path: join(f.cwd, 'new-dir') });
   assert.equal(await readFile(file, 'utf8'), 'hello workspace\n');
   await assert.rejects(stat(join(f.cwd, 'new-dir')), { code: 'ENOENT' });
+});
+
+test('a refused file read is logged with its kind of path, never the path', async t => {
+  const { protocol, client } = await stubProtocol(t, { real: true });
+  const dir = await tempDir(t, 'files-', { real: true });
+  const lines = [];
+  protocol.onResponse = (req, err, res) => lines.push(responseLine(req, err, res));
+  await mkdir(join(dir, 'folder'));
+  await writeFile(join(dir, 'id_rsa'), 'secret');
+  const cases = [['folder', 'relative'], [`${dir}/folder/`, 'trailing-slash'], [`${dir}/./folder`, 'not-normalized'], [join(dir, 'folder'), 'not-file'],
+    [join(dir, 'id_rsa'), 'sensitive'], [join(dir, 'missing'), 'missing'], [join(dir, 'id_rsa', 'x'), 'stat-ENOTDIR'], [join(protocol.stateDir, 'threads.json'), 'state-dir']];
+  for (const [path, reason] of cases) {
+    await client.raw('fs/getMetadata', { path });
+    assert.match(lines.at(-1), new RegExp(` reason:${reason}$`), path);
+    assert.ok(!lines.at(-1).includes(dir), 'no path in the log');
+  }
 });

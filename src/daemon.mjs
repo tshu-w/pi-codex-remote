@@ -55,7 +55,7 @@ export async function codeVersion(dir = root) {
 export function responseLine(req, err, res) {
   const tid = req.params?.threadId ?? res?.thread?.id;
   const outcome = !err ? 'ok' : err.expected ? 'refused' : `error:${err.code ?? -32000}${[-32601, -32602].includes(err.code) ? ` ${err.message}` : ''}`;
-  return `${new Date().toISOString()} ${req.method} ${outcome}${typeof tid === 'string' && /^[0-9a-f-]{36}$/i.test(tid) ? ` thread:${tid}` : ''}`;
+  return `${new Date().toISOString()} ${req.method} ${outcome}${typeof tid === 'string' && /^[0-9a-f-]{36}$/i.test(tid) ? ` thread:${tid}` : ''}${err?.reason ? ` reason:${err.reason}` : ''}`;
 }
 
 export function createRetirement({ initial, current = codeVersion, runtimeExists = () => existsSync(process.execPath), idle, loads, handover, log = () => {}, intervalMs = 1000 }) {
