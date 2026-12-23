@@ -143,6 +143,23 @@ test('a pending update does not hand over after disk rolls back while busy', asy
   assert.equal(checks, 0);
 });
 
+test('a pending update follows the code that lands while the daemon is busy', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let disk = 'new', idle = false;
+  const loaded = [];
+  let handovers = 0;
+  const retire = createRetirement({ initial: 'old', current: async () => disk, idle: () => idle,
+    loads: async () => { loaded.push(disk); return true; }, handover: () => { handovers++; } });
+  assert.equal(await retire('new'), true);
+  disk = 'newer';
+  t.mock.timers.tick(1000);
+  await drain();
+  idle = true;
+  t.mock.timers.tick(1000);
+  await drain();
+  assert.deepEqual([loaded, handovers], [['newer'], 1]);
+});
+
 test('a failed check of a different version does not reject a pending update', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   let disk = 'new';
@@ -161,7 +178,9 @@ test('a failed check of a different version does not reject a pending update', a
   await drain();
   assert.equal(handover.mock.callCount(), 0);
   disk = 'new';
-  assert.equal(await retire('new'), true);
+  t.mock.timers.tick(1000);
+  await drain();
+  assert.equal(handover.mock.callCount(), 1, 'the pending update still hands over');
 });
 
 test('a version request cannot hand over before its disk version is validated', async t => {

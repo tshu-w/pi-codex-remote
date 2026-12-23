@@ -69,10 +69,15 @@ export function createRetirement({ initial, current = codeVersion, runtimeExists
         const v = await current();
         if (target !== undefined) return;
         target = v;
-      } else if (await current() !== target) { target = undefined; return; }
+      } else {
+        // Code that lands while the daemon waits becomes the update, unless it is the running or a rejected version.
+        const v = await current();
+        if (v !== target) target = v === initial || v === rejected ? undefined : v;
+        if (target === undefined) return;
+      }
       if (!idle()) return;
-      const ok = await loads();
-      if (await current() !== target) { target = undefined; return; }
+      const checked = target, ok = await loads();
+      if (await current() !== checked || target !== checked) return;
       if (!ok) { if (rejected !== target) log('updated code does not load; keeping the running daemon'); rejected = target; target = undefined; }
       else if (idle()) { clearInterval(timer); handover(); }
     } finally { checking = false; }
