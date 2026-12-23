@@ -9,7 +9,8 @@ export function registerInjectCommand(pi) {
       const { operationId, threadId, texts } = JSON.parse(args);
       if (ctx.sessionManager.getSessionId() !== threadId) throw new Error('Pi session changed before the items were added. Refresh the thread before retrying.');
       if (!ctx.isIdle() || ctx.hasPendingMessages()) throw new Error('Wait for Pi to become idle before adding items.');
-      for (const text of texts) pi.sendMessage({ customType: injectedType, content: text, display: false, details: { operationId } });
+      // One entry for the request, so that a failed write leaves none of it.
+      pi.sendMessage({ customType: injectedType, content: texts.map(text => ({ type: 'text', text })), display: false, details: { operationId } });
     },
   });
 }

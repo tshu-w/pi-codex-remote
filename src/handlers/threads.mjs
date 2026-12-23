@@ -293,8 +293,9 @@ export const threadsHandlers = {
       const result = await rpc.request('prompt', { message: `/${injectCommand} ${JSON.stringify({ operationId, threadId: p.threadId, texts })}` });
       if (commandError) throw new Error(commandError);
       if (result?.disposition !== 'handled') throw new Error('Pi did not handle the Codex Remote item command.');
-      const { entries, leafId } = await rpc.request('get_entries'), added = activeBranch(entries, leafId).slice(-texts.length);
-      if (!texts.every((text, i) => added[i]?.type === 'custom_message' && added[i].customType === injectedType && added[i].details?.operationId === operationId && added[i].content === text)) throw new Error('Pi did not add the items.');
+      const { entries, leafId } = await rpc.request('get_entries'), added = activeBranch(entries, leafId).at(-1);
+      if (added?.type !== 'custom_message' || added.customType !== injectedType || added.details?.operationId !== operationId
+        || JSON.stringify(added.content) !== JSON.stringify(texts.map(text => ({ type: 'text', text })))) throw new Error('Pi did not add the items.');
     } finally { unsub(); }
     return {};
   },
