@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import * as piPackage from '@earendil-works/pi-coding-agent';
-import { visibleContext } from '../src/fork-command.mjs';
+import { visibleContext, writeCopy } from '../src/fork-command.mjs';
 
 const { buildSessionContext } = piPackage, buildSessionProjection = piPackage.buildSessionProjection;
 import { RpcSession } from '../src/sessions.mjs';
@@ -143,6 +143,38 @@ test('a Side Chat takes the memory snapshots of the source\'s latest compaction 
   const order = steps.map(s => s.compaction ? `compaction:${s.compaction.summary}` : s.custom ? `${s.custom.kind}:${s.custom.section}` : s.message.role);
   if (buildSessionProjection) assert.deepEqual(order, ['user', 'assistant', 'compaction:S', 'base:new', 'user', 'assistant', 'update:newer', 'user']);
   else assert.deepEqual(order, ['compactionSummary', 'user', 'assistant', 'user', 'assistant', 'user']);
+});
+
+test('a copy sees what its source sees, through compactions and a prompt kept only in a compaction', { skip: !buildSessionProjection }, () => {
+  const { SessionManager } = piPackage;
+  const answer = text => ({ role: 'assistant', content: [{ type: 'text', text }], api: 'x', provider: 'p', model: 'm', stopReason: 'stop', timestamp: 1, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+  const user = text => ({ role: 'user', content: text, timestamp: 1 });
+  const system = sections => ({ role: 'system', content: '', sections, timestamp: 1 });
+  const sees = sm => JSON.stringify(buildSessionContext(sm.getEntries()).messages.map(({ timestamp, ...m }) => m));
+  const copyOf = source => {
+    const text = [source.getHeader(), ...source.getEntries()].map(e => JSON.stringify(e)).join('\n');
+    const copy = SessionManager.inMemory('/w');
+    writeCopy(copy, visibleContext(text, { buildSessionContext, buildSessionProjection }).steps);
+    return copy;
+  };
+  // Two compactions, with a prompt section changed between them.
+  const a = SessionManager.inMemory('/w');
+  a.appendMessage(system({ preamble: 'P', cwd: '/w' })); a.appendMessage(user('one')); a.appendMessage(answer('1'));
+  a.appendCompaction('S1', null, 10);
+  a.appendMessage(system({ cwd: '/x' })); const kept = a.appendMessage(user('two')); a.appendMessage(answer('2'));
+  a.appendCompaction('S2', kept, 20);
+  a.appendMessage(user('three')); a.appendMessage(answer('3'));
+  assert.equal(sees(copyOf(a)), sees(a));
+  // A history whose prompt is only in its compaction's record: the raw system message is on another branch.
+  const b = SessionManager.inMemory('/w');
+  b.appendMessage(system({ preamble: 'Q' })); b.appendMessage(user('x')); b.appendMessage(answer('x'));
+  b.appendCompaction('S', null, 10);
+  const entries = b.getEntries(), compaction = entries.at(-1);
+  const text = [b.getHeader(), { ...compaction, parentId: null }, { type: 'message', id: 'u9', parentId: compaction.id, timestamp: compaction.timestamp, message: user('y') }].map(e => JSON.stringify(e)).join('\n');
+  const copy = SessionManager.inMemory('/w');
+  writeCopy(copy, visibleContext(text, { buildSessionContext, buildSessionProjection }).steps);
+  const sourceEntries = text.split('\n').slice(1).map(l => JSON.parse(l));
+  assert.equal(JSON.stringify(buildSessionContext(copy.getEntries()).messages.map(({ timestamp, ...m }) => m)), JSON.stringify(buildSessionContext(sourceEntries).messages.map(({ timestamp, ...m }) => m)));
 });
 
 test('an ephemeral Side Chat leaves nothing behind once it closes', { timeout: 120000 }, async t => {

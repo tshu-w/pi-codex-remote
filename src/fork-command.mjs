@@ -35,7 +35,14 @@ export function visibleContext(text, { buildSessionContext, buildSessionProjecti
     }
     if (compaction) {
       const end = at.get(compaction.id);
-      for (const [pos, e] of branch.entries()) if (pos < end && e.type === 'message' && e.message.role === 'system') steps.push({ pos, message: e.message, pinned: true });
+      // Earlier compactions record the system prompt they held, which later system messages patch.
+      for (const [pos, e] of branch.entries()) {
+        if (pos >= end) break;
+        const system = e.type === 'message' && e.message.role === 'system' ? e.message : e.type === 'compaction' ? e.systemMessage : undefined;
+        if (system) steps.push({ pos, message: system, pinned: true });
+      }
+      // A history whose prompt lives only in the latest compaction's record gives the copy that record.
+      if (!steps.some(x => x.pinned) && compaction.systemMessage) steps.push({ pos: end - 0.5, message: compaction.systemMessage, pinned: true });
       steps.push({ pos: end, compaction: { summary: compaction.summary, tokensBefore: compaction.tokensBefore, details: compaction.details, fromHook: compaction.fromHook } });
     }
   } else {
@@ -48,6 +55,18 @@ export function visibleContext(text, { buildSessionContext, buildSessionProjecti
   }
   steps.sort((x, y) => x.pos - y.pos);
   return { header, steps };
+}
+
+/** Appends `steps` from visibleContext to a SessionManager, as Pi writes each kind of entry. */
+export function writeCopy(sm, steps) {
+  let firstKept = null, boundary = null;
+  for (const s of steps) {
+    if (s.compaction) boundary = sm.appendCompaction(s.compaction.summary, firstKept, s.compaction.tokensBefore, s.compaction.details, s.compaction.fromHook);
+    else if (s.custom) sm.appendCustomEntry(memoryType, { ...s.custom, boundary });
+    else if (s.setting?.type === 'model_change') sm.appendModelChange(s.setting.provider, s.setting.modelId);
+    else if (s.setting) sm.appendThinkingLevelChange(s.setting.thinkingLevel);
+    else { const entryId = sm.appendMessage(s.message); if (boundary === null && !s.pinned) firstKept ??= entryId; }
+  }
 }
 
 /**
@@ -63,14 +82,7 @@ export function registerForkCommand(pi, pkg) {
       if (header?.id !== threadId) throw new Error('The thread changed before its Side Chat started.');
       if (!steps.some(s => s.message?.role === 'user' || s.message?.role === 'assistant')) throw new Error('The thread has no history to start a Side Chat from.');
       const sm = pkg.SessionManager.create(ctx.cwd, ctx.sessionManager.getSessionDir(), { id, parentSession: source });
-      let firstKept = null, boundary = null;
-      for (const s of steps) {
-        if (s.compaction) boundary = sm.appendCompaction(s.compaction.summary, firstKept, s.compaction.tokensBefore, s.compaction.details, s.compaction.fromHook);
-        else if (s.custom) sm.appendCustomEntry(memoryType, { ...s.custom, boundary });
-        else if (s.setting?.type === 'model_change') sm.appendModelChange(s.setting.provider, s.setting.modelId);
-        else if (s.setting) sm.appendThinkingLevelChange(s.setting.thinkingLevel);
-        else { const entryId = sm.appendMessage(s.message); if (boundary === null && !s.pinned) firstKept ??= entryId; }
-      }
+      writeCopy(sm, steps);
       // Pi writes a session file once it has an answer; this one is written whole, never over another.
       const file = sm.getSessionFile();
       if (!existsSync(file)) { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, `${[sm.getHeader(), ...sm.getEntries()].map(e => JSON.stringify(e)).join('\n')}\n`, { flag: 'wx' }); }
