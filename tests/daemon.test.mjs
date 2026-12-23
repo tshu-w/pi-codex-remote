@@ -256,6 +256,40 @@ test('a check that read across new requests discards what it read', async t => {
   assert.equal(handover.mock.callCount(), 1);
 });
 
+test('a repeated request keeps its update against an older read', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let hold;
+  const handover = t.mock.fn();
+  const retire = createRetirement({ initial: 'a', current: () => hold ?? 'b', idle: () => true, loads: async () => true, handover });
+  assert.equal(await retire('b'), true);
+  const { promise, resolve } = Promise.withResolvers();
+  hold = promise;
+  t.mock.timers.tick(1000);
+  hold = undefined;
+  assert.equal(await retire('b'), false);
+  resolve('a');
+  await drain();
+  t.mock.timers.tick(1000);
+  await drain();
+  assert.equal(handover.mock.callCount(), 1);
+});
+
+test('a check that cannot start Node leaves the update pending', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let runtime = true;
+  const handover = t.mock.fn();
+  const retire = createRetirement({ initial: 'a', current: async () => 'b', runtimeExists: () => runtime, idle: () => true,
+    loads: async () => { if (!runtime) return false; return true; }, handover });
+  assert.equal(await retire('b'), true);
+  runtime = false;
+  t.mock.timers.tick(1000);
+  await drain();
+  runtime = true;
+  t.mock.timers.tick(1000);
+  await drain();
+  assert.equal(handover.mock.callCount(), 1);
+});
+
 test('a failed check of a different version does not reject a pending update', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   let disk = 'new';

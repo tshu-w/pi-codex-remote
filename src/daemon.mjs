@@ -88,6 +88,8 @@ export function createRetirement({ initial, current = codeVersion, runtimeExists
       const checked = target, was = generation, ok = await loads();
       if (await current() !== checked || generation !== was) return;
       if (missing && runtimeExists()) set(undefined, false);
+      // A check that could not start Node says nothing of the code: it stays pending.
+      else if (!ok && !runtimeExists()) return;
       else if (!ok) {
         if (!missing) { if (!rejected.has(target)) log('updated code does not load; keeping the running daemon'); rejected.add(target); }
         set(undefined, false);
@@ -96,8 +98,10 @@ export function createRetirement({ initial, current = codeVersion, runtimeExists
   };
   const timer = setInterval(() => void check().catch(e => log(`update check failed: ${e.message}`)), intervalMs).unref();
   return async version => {
-    // A Pi's request for other code than the pending update replaces it, and makes a runtime-only target its own.
-    if ((version === target && !missing) || stale(version) || await current() !== version || stale(version) || (version === target && !missing)) return false;
+    // A Pi's request for other code than the pending update replaces it, and makes a runtime-only target its own; one
+    // for the pending update reaffirms it against reads made before.
+    if (stale(version) || await current() !== version || stale(version)) return false;
+    if (version === target && !missing) { generation++; return false; }
     set(version, false);
     log('code updated; handing over to a new daemon once idle');
     return true;
