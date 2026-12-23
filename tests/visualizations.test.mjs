@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile, readdir, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
+import { responseLine } from '../src/daemon.mjs';
 import { model, setup } from './harness.mjs';
 
 test('desktop can skip denied optional visualization setup without gaining filesystem access', async t => {
@@ -15,6 +16,11 @@ test('desktop can skip denied optional visualization setup without gaining files
   assert.equal(denied.error.code, -32000);
   // The desktop treats this OS error prefix as recoverable for optional writable roots.
   assert.match(denied.error.message, /^EACCES:/);
+  // An expected refusal, logged as such rather than as an error.
+  const responses = [];
+  protocol.onResponse = (req, err) => responses.push(responseLine(req, err));
+  await protocol.handle({ id: 1, method: 'fs/createDirectory', params: { path, recursive: true } }, () => {});
+  assert.match(responses[0], /^\S+ fs\/createDirectory refused$/);
   await assert.rejects(stat(root), { code: 'ENOENT' });
   const turn = await client.turn(thread.id, 'plain text');
   assert.equal(turn.status, 'completed');

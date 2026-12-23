@@ -51,6 +51,13 @@ export async function codeVersion(dir = root) {
     : JSON.parse(await readFile(join(dir, 'package.json'), 'utf8')).version;
 }
 
+/** A response's log line; a refusal the App expects, as of optional visualization setup, is no error. */
+export function responseLine(req, err, res) {
+  const tid = req.params?.threadId ?? res?.thread?.id;
+  const outcome = !err ? 'ok' : err.expected ? 'refused' : `error:${err.code ?? -32000}${[-32601, -32602].includes(err.code) ? ` ${err.message}` : ''}`;
+  return `${new Date().toISOString()} ${req.method} ${outcome}${typeof tid === 'string' && /^[0-9a-f-]{36}$/i.test(tid) ? ` thread:${tid}` : ''}`;
+}
+
 export function createRetirement({ initial, current = codeVersion, runtimeExists = () => existsSync(process.execPath), idle, loads, handover, log = () => {}, intervalMs = 1000 }) {
   let rejected, target, checking = false;
   const check = async () => {
@@ -158,10 +165,7 @@ export async function serve({ auto = false } = {}) {
   const log = msg => console.error(`${new Date().toISOString()} daemon pid:${process.pid} version:${code} ${msg}`);
   log(`sessions ${hosted ? 'pi-agents hosts' : 'pi'}`);
   const sessions = new Sessions({ hosted: hosted ? { command: 'pi-agents' } : undefined });
-  const protocol = new Protocol({ sessions, cwd: process.env.HOME, stateDir: p.state, onResponse: (req, err, res) => {
-    const tid = req.params?.threadId ?? res?.thread?.id;
-    console.error(`${new Date().toISOString()} ${req.method} ${err ? `error:${err.code ?? -32000}${[-32601, -32602].includes(err.code) ? ` ${err.message}` : ''}` : 'ok'}${typeof tid === 'string' && /^[0-9a-f-]{36}$/i.test(tid) ? ` thread:${tid}` : ''}`);
-  } });
+  const protocol = new Protocol({ sessions, cwd: process.env.HOME, stateDir: p.state, onResponse: (req, err, res) => console.error(responseLine(req, err, res)) });
   let requests = 0, server, running, stopping, handingOver = false, stopRequested = false, onSignal, retire = async () => false;
   const pairings = new Map();
   const remote = new Remote({

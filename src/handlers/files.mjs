@@ -45,7 +45,7 @@ export const filesHandlers = {
   async 'fs/createDirectory'(params, emit) {
     const root = `${join(this.stateDir, 'visualizations')}/`;
     const m = typeof params.path === 'string' && params.path.startsWith(root) ? /^\d{4}\/\d{2}\/\d{2}\/([0-9a-f-]{36})$/i.exec(params.path.slice(root.length)) : null;
-    if (m && this.catalog.has(m[1])) throw Object.assign(new Error('EACCES: Codex Remote does not expose visualization filesystem access.'), { code: -32000 });
+    if (m && this.catalog.has(m[1])) throw Object.assign(new Error('EACCES: Codex Remote does not expose visualization filesystem access.'), { code: -32000, expected: true });
     return this.attachments.createDirectory(params, emit);
   },
   'fs/readFile': dispatchFile('readFile', async (handle, info) => {
