@@ -119,11 +119,12 @@ export function nodeCommand(executable = process.execPath, path = process.env.PA
 
 export const hasPiAgents = (path = process.env.PATH ?? '') => path.split(delimiter).some(d => executableFile(resolve(d, 'pi-agents')));
 
-/** Whether the code on disk loads; undefined when Node could not start to tell. */
+/** Whether the code on disk loads; undefined when Node could not start or finish to tell. */
 const loads = () => new Promise(res => {
   const child = spawn(nodeCommand(), [fileURLToPath(import.meta.url), '--check'], { stdio: 'ignore' });
   child.on('error', () => res(undefined));
-  child.on('exit', code => res(code === 0));
+  // A probe the system stopped tells nothing either.
+  child.on('exit', (code, signal) => res(signal ? undefined : code === 0));
 });
 
 export function readLine(socket, onLine, limit = Infinity) {
