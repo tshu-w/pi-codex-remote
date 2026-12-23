@@ -40,7 +40,8 @@ export const threadsHandlers = {
   },
 
   async 'thread/list'(p) {
-    if (!p.useStateDbOnly) await this.discover({ cached: true });
+    // Side Chats live outside the watched session directory.
+    if (!p.useStateDbOnly) await this.discover({ cached: p.attachedToThreadId == null });
     if (p.parentThreadId && p.ancestorThreadId) throw invalid('parentThreadId and ancestorThreadId cannot be combined.');
     if (p.sortKey != null && !['created_at', 'updated_at', 'recency_at', 'section_position'].includes(p.sortKey)) {
       throw invalid(`Unsupported sortKey ${JSON.stringify(typeof p.sortKey === 'string' ? p.sortKey.slice(0, 64) : typeof p.sortKey)}; use created_at, updated_at, recency_at, or section_position.`);
@@ -170,26 +171,20 @@ export const threadsHandlers = {
     // An ephemeral Side Chat goes with its Pi.
     const side = this.loaded.get(threadId);
     if (side?.sideChat) { await side.close(); this.notify(null, 'thread/deleted', { threadId }); return {}; }
-    const sideChats = Object.entries(this.meta.attached ?? {}).flatMap(([id, a]) => a.parent === threadId ? [id] : []);
-    // Side Chats another Pi holds stop the deletion before anything moves.
-    for (const id of sideChats) {
-      const r = this.catalog.get(id);
-      if (r?.path && this.plain(id)) await this.trash.assertSessionNotOpen(r.path, ignorePidsOf(this.loaded.get(id)));
-    }
     if (this.catalog.get(threadId)?.isSubAgent) throw invalid('Sub-agent threads are read-only in Codex Remote.');
+    // Its Side Chats go first, so that a failure leaves the source to delete again; one whose file is gone only loses its
+    // metadata.
+    for (const [id, a] of Object.entries(this.meta.attached ?? {})) {
+      if (a.parent !== threadId) continue;
+      if (this.catalog.has(id)) await this.dispatch('thread/delete', { threadId: id });
+      else { for (const m of [this.meta.owned, this.meta.parents, this.meta.attached]) if (m) delete m[id]; await this.saveMetadata(); }
+    }
     if (!this.meta.trashed?.[threadId]) await this.archive(threadId);
     for (const m of [this.meta.trashed, this.meta.archives, this.meta.owned, this.meta.parents, this.meta.queues, this.meta.attached]) if (m) delete m[threadId];
     if (this.meta.trashPending?.[threadId]) this.meta.trashPending[threadId] = { ...this.meta.trashPending[threadId], deleted: true };
     this.catalog.delete(threadId); this.inputEligibility.delete(threadId);
     await this.saveMetadata();
     this.notify(null, 'thread/deleted', { threadId });
-    // A Side Chat whose file is gone only loses its metadata; one that cannot be moved stays, and the error is reported.
-    let failure;
-    for (const id of sideChats) {
-      if (!this.catalog.has(id)) { for (const m of [this.meta.owned, this.meta.parents, this.meta.attached]) if (m) delete m[id]; await this.saveMetadata(); continue; }
-      try { await this.dispatch('thread/delete', { threadId: id }); } catch (e) { failure ??= e; }
-    }
-    if (failure) throw failure;
     return {};
   },
 
