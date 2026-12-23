@@ -167,7 +167,15 @@ export const threadsHandlers = {
 
   async 'thread/delete'({ threadId }) {
     await this.discover(); await this.thread(threadId);
+    // An ephemeral Side Chat goes with its Pi.
+    const side = this.loaded.get(threadId);
+    if (side?.sideChat) { await side.close(); this.notify(null, 'thread/deleted', { threadId }); return {}; }
     const sideChats = Object.entries(this.meta.attached ?? {}).flatMap(([id, a]) => a.parent === threadId ? [id] : []);
+    // Side Chats another Pi holds stop the deletion before anything moves.
+    for (const id of sideChats) {
+      const r = this.catalog.get(id);
+      if (r?.path && this.plain(id)) await this.trash.assertSessionNotOpen(r.path, ignorePidsOf(this.loaded.get(id)));
+    }
     if (this.catalog.get(threadId)?.isSubAgent) throw invalid('Sub-agent threads are read-only in Codex Remote.');
     if (!this.meta.trashed?.[threadId]) await this.archive(threadId);
     for (const m of [this.meta.trashed, this.meta.archives, this.meta.owned, this.meta.parents, this.meta.queues, this.meta.attached]) if (m) delete m[threadId];
@@ -390,7 +398,7 @@ export const threadsMethods = {
       providerSettings(p, rpc);
       await this.applyRpcSettings(rpc, p.model, effort, { force: true });
       rpc.sideChat = !p.attachToSource;
-      if (rpc.sideChat) void rpc.exited.then(forget, forget);
+      if (rpc.sideChat) void rpc.exited.then(forget, forget).catch(e => console.error(`${new Date().toISOString()} Side Chat cleanup failed: ${e.message}`));
       (this.meta.owned ??= {})[childId] = true; (this.meta.parents ??= {})[childId] = p.threadId;
       if (p.attachToSource) (this.meta.attached ??= {})[childId] = { parent: p.threadId, ...(instructions && { instructions }) };
       await this.saveMetadata();
@@ -489,7 +497,7 @@ export const threadsMethods = {
     const r = this.catalog.get(threadId);
     if (r?.isSubAgent) throw invalid('Sub-agent threads are read-only in Codex Remote.');
     if (this.isArchived(threadId)) return {};
-    if (!r.path) throw invalid('Ephemeral sessions have no history file to move to Trash.');
+    if (!r.path || this.loaded.get(threadId)?.sideChat) throw invalid('Ephemeral sessions have no history file to move to Trash.');
     try { await stat(r.path); } catch (e) { if (e.code === 'ENOENT') throw invalid('Session history is not on disk. Send a message first, or refresh the list if it was removed.'); throw e; }
     if ((await this.history.readHistory(r.path)).header.id !== threadId) throw invalid('Session history identity changed. Refresh the list before archiving.');
     const rpc = this.loaded.get(threadId), active = this.active.get(threadId);
