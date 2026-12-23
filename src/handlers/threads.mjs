@@ -197,7 +197,7 @@ export const threadsHandlers = {
     const active = this.startOperationTurn(rpc, 'compaction');
     active.priorEntries = new Set(entries.map(e => e.id));
     void rpc.request('compact').then(() => this.finish(active)).catch(e => {
-      if (active.finished || (this.queueClosing && rpc.hosted)) return;
+      if (active.finished || (this.queueClosing && rpc.hosted && rpc.closing)) return;
       active.error = e.message;
       if (!active.compactionErrorReported && !active.interrupted) this.notifyError(rpc.id, active.turn.id, e.message);
       this.finishNotification(active);
