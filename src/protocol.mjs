@@ -39,7 +39,9 @@ export class Protocol {
       probeUsed: new Map(), releases: new Map(),
     });
     this.ready = mkdir(stateDir, { recursive: true, mode: 0o700 })
-      .then(() => readFile(join(stateDir, 'threads.json'), 'utf8').then(s => { this.meta = JSON.parse(s); }, e => { if (e.code !== 'ENOENT') throw e; }));
+      .then(() => readFile(join(stateDir, 'threads.json'), 'utf8').then(s => { this.meta = JSON.parse(s); }, e => { if (e.code !== 'ENOENT') throw e; }))
+      // Threads deleted before a restart whose files still wait to move stay gone too.
+      .then(() => { for (const [id, t] of Object.entries(this.meta.trashPending ?? {})) if (t?.deleted) this.deletedThreads.add(id); });
     this.releaseTimer = setInterval(() => { for (const a of this.active.values()) this.reconcileTurn(a); void this.releaseIdle(); void this.drainTrash(); }, Math.min(releaseDelayMs, 60_000)).unref();
   }
 
