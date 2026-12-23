@@ -219,5 +219,6 @@ export class Sessions {
     } catch (e) { await session.close(); throw e; }
   }
 
-  async close() { this.closed = true; await Promise.allSettled([...this.sessions].map(s => s.close())); }
+  /** Closes every session; `detached` tells their ends from failures. */
+  async close() { this.closed = true; await Promise.allSettled([...this.sessions].map(s => { s.detached = true; return s.close(); })); }
 }

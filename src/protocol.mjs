@@ -500,12 +500,11 @@ export class Protocol {
     this.searches.clear();
     // Turns a pi-agents host goes on with: record the user messages they showed, so the next Remote keeps their items.
     // A host that does not answer within seconds holds no one up.
-    await Promise.race([Promise.allSettled([...this.active.values()].filter(a => a.rpc.hosted && a.priorEntries).map(async a => {
-      // One that settled finishes first.
-      if (a.finishing) return a.finishing;
+    // One that settled meanwhile also finishes.
+    await Promise.race([Promise.allSettled([...this.active.values()].filter(a => a.rpc.hosted && a.priorEntries).flatMap(a => [a.finishing, (async () => {
       const { entries } = await this.rpcEntries(a.rpc);
       if (this.recordUsers(a, entries) || a.metaDirty) { a.metaDirty = false; await this.saveMetadata(); }
-    })), new Promise(r => setTimeout(r, 5000).unref())]);
+    })()])), new Promise(r => setTimeout(r, 5000).unref())]);
     await this.sessions.close();
     await this.saving;
   }
