@@ -197,6 +197,25 @@ test('a runtime that comes back stops a handover no Pi asked for', async t => {
   assert.equal(handover.mock.callCount(), 0);
 });
 
+test('a check made only for a missing runtime rejects no code, and every rejected version stays rejected', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let disk = 'b', runtime = false;
+  const loads = t.mock.fn(async () => false);
+  const retire = createRetirement({ initial: 'a', current: async () => disk, runtimeExists: () => runtime, idle: () => true, loads, handover: () => {} });
+  const settle = async () => { t.mock.timers.tick(1000); await drain(); };
+  await settle();
+  assert.equal(loads.mock.callCount(), 1);
+  runtime = true;
+  assert.equal(await retire('b'), true, 'not rejected by the runtime check');
+  await settle();
+  disk = 'c';
+  assert.equal(await retire('c'), true);
+  await settle();
+  disk = 'b';
+  assert.equal(await retire('b'), false);
+  assert.equal(loads.mock.callCount(), 3);
+});
+
 test('a failed check of a different version does not reject a pending update', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   let disk = 'new';

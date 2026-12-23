@@ -59,8 +59,11 @@ export function responseLine(req, err, res) {
 }
 
 export function createRetirement({ initial, current = codeVersion, runtimeExists = () => existsSync(process.execPath), idle, loads, handover, log = () => {}, intervalMs = 1000 }) {
-  // `missing`: the target stands for a runtime that went away, not for a Pi's request.
-  let rejected, target, missing = false, checking = false;
+  // `missing`: the target stands for a runtime that went away, not for a Pi's request; such a target goes when the
+  // runtime is back, and its failed check rejects no code.
+  const rejected = new Set();
+  let target, missing = false, checking = false;
+  const stale = v => v === initial || rejected.has(v);
   const check = async () => {
     if (checking || !idle()) return;
     checking = true;
@@ -71,24 +74,28 @@ export function createRetirement({ initial, current = codeVersion, runtimeExists
         if (target !== undefined) return;
         target = v; missing = true;
       } else {
-        // Code that lands while the daemon waits becomes the update, unless it is the running or a rejected version, or
-        // the runtime that went away is back.
-        const v = await current();
-        if (v !== target) target = v === initial || v === rejected || (missing && runtimeExists()) ? undefined : v;
+        if (missing && runtimeExists()) { target = undefined; return; }
+        // Code that lands while the daemon waits becomes the update, unless a Pi asked for it and it is the running or a
+        // rejected version.
+        const was = target, v = await current();
+        if (target !== was) return;
+        if (v !== target) target = !missing && stale(v) ? undefined : v;
         if (target === undefined) return;
       }
       if (!idle()) return;
       const checked = target, ok = await loads();
       if (await current() !== checked || target !== checked) return;
-      if (!ok) { if (rejected !== target) log('updated code does not load; keeping the running daemon'); rejected = target; target = undefined; }
-      else if (missing && runtimeExists()) target = undefined;
-      else if (idle()) { clearInterval(timer); handover(); }
+      if (missing && runtimeExists()) target = undefined;
+      else if (!ok) {
+        if (!missing) { if (!rejected.has(target)) log('updated code does not load; keeping the running daemon'); rejected.add(target); }
+        target = undefined;
+      } else if (idle()) { clearInterval(timer); handover(); }
     } finally { checking = false; }
   };
   const timer = setInterval(() => void check().catch(e => log(`update check failed: ${e.message}`)), intervalMs).unref();
   return async version => {
-    // A request for other code than the pending update replaces it.
-    if (version === target || version === initial || version === rejected || await current() !== version || version === target) return false;
+    // A Pi's request for other code than the pending update replaces it, and makes a runtime-only target its own.
+    if ((version === target && !missing) || stale(version) || await current() !== version || stale(version) || (version === target && !missing)) return false;
     target = version; missing = false;
     log('code updated; handing over to a new daemon once idle');
     return true;
