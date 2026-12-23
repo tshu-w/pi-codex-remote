@@ -118,8 +118,7 @@ export const threadsHandlers = {
       workspaceSettings(p, rpc.cwd); providerSettings(p, rpc);
       await this.applyRpcSettings(rpc, p.model, effort, { checkActive: true });
       this.subscribe(rpc.id, emit);
-      // A Side Chat's client reads its turns itself, as on its fork.
-      res = await this.threadResponse(rpc, !p.excludeTurns, rpc.id, { skipTurns: p.excludeTurns === true && Boolean(this.meta.attached?.[rpc.id] || rpc.sideChat) });
+      res = await this.threadResponse(rpc, !p.excludeTurns);
     }
     if (p.initialTurnsPage) res.initialTurnsPage = await this.dispatch('thread/turns/list', { ...p.initialTurnsPage, threadId: p.threadId }, emit);
     return res;
@@ -444,7 +443,7 @@ export const threadsMethods = {
       lap('register');
       this.subscribe(childId, emit);
       // Its preview: the source's, which it starts with; from the source's head only when the catalog has none.
-      this.catalog.set(childId, { ...this.catalog.get(childId), firstMessage: source.firstMessage || await readFirstUserText(source.path).catch(() => '') });
+      this.catalog.set(childId, { ...this.catalog.get(childId), firstMessage: source.firstMessage ?? await readFirstUserText(source.path).catch(() => '') });
       const res = await this.threadResponse(rpc, !p.excludeTurns, childId, { skipTurns: p.excludeTurns === true });
       lap('response');
       if (!p.attachToSource) this.notify(childId, 'thread/started', { thread: res.thread });

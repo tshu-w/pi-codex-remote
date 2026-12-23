@@ -39,10 +39,7 @@ test('a persistent Side Chat forks the thread beside it, keeps its instructions,
   assert.equal(scans, 0);
   assert.equal(wholeReads, 0);
   assert.ok(logged.some(line => /^\S+ thread\/fork side chat ms(?: [a-z]+=\d+)+$/.test(line)), JSON.stringify(logged));
-  RpcSession.prototype.request = function (type, params) { if (type === 'get_entries' && !params?.since) wholeReads++; return request.call(this, type, params); };
-  try { await client.request('thread/resume', { threadId: thread.id, developerInstructions: 'SIDE CHAT RULES', excludeTurns: true }); }
-  finally { RpcSession.prototype.request = request; }
-  assert.equal(wholeReads, 0, 'nor on its resume');
+  await client.request('thread/resume', { threadId: thread.id, developerInstructions: 'SIDE CHAT RULES' });
   assert.equal(thread.ephemeral, false);
   assert.equal(thread.attachedToThreadId, parent.id);
   assert.equal(thread.forkedFromId, parent.id);

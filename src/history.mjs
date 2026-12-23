@@ -191,7 +191,11 @@ export async function readHeader(path) {
 /** The entries an open session file gained after `offset` bytes, as an append wrote them. */
 export async function readEntriesFrom(handle, offset) {
   const { size } = await handle.stat(), buf = Buffer.alloc(Math.max(0, size - offset));
-  if (buf.length) await handle.read(buf, 0, buf.length, offset);
+  for (let at = 0; at < buf.length; ) {
+    const { bytesRead } = await handle.read(buf, at, buf.length - at, offset + at);
+    if (!bytesRead) break;
+    at += bytesRead;
+  }
   return buf.toString('utf8').split('\n').flatMap(line => { try { return line.trim() ? [JSON.parse(line)] : []; } catch { return []; } });
 }
 
