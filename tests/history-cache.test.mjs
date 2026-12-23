@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
-import { listSessions, loadSession, projectHistory, readHistory, readSearchText } from '../src/history.mjs';
+import { listSessions, loadSession, projectHistory, readFirstUserText, readHeader, readHistory, readSearchText } from '../src/history.mjs';
 import { Protocol } from '../src/protocol.mjs';
 import { restoreEnv, tempDir } from './harness.mjs';
 
@@ -204,4 +204,17 @@ test('cached history endings copy the tail instead of retaining large read or ap
     assert.equal(ending.length, 64);
     assert.equal(ending.buffer.byteLength, 64);
   }
+});
+
+test('a session file head is read whole across a multibyte character split between reads', async t => {
+  const dir = await tempDir(t, 'pi-head-');
+  const header = JSON.stringify({ type: 'session', version: 3, id: 'h', timestamp: new Date().toISOString(), cwd: dir }) + '\n';
+  // A user text whose '中' straddles the first 64 KiB read.
+  const before = { type: 'message', id: 'u', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: [{ type: 'text', text: '' }] } };
+  const prefix = header + JSON.stringify(before).replace('"text":""', '"text":"');
+  const text = 'x'.repeat(64 * 1024 - Buffer.byteLength(prefix) - 1) + '中文';
+  const path = join(dir, 's.jsonl');
+  await fs.writeFile(path, header + JSON.stringify({ ...before, message: { role: 'user', content: [{ type: 'text', text }] } }) + '\n');
+  assert.equal(await readFirstUserText(path), text);
+  assert.equal((await readHeader(path)).id, 'h');
 });

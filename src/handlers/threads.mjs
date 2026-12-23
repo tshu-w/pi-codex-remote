@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, realpath, rm, stat } from 'node:fs/promises';
+import { mkdtemp, open, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { historyPath, readEntriesFrom, readFirstUserText, readHeader, sessionSettings } from '../history.mjs';
@@ -118,7 +118,8 @@ export const threadsHandlers = {
       workspaceSettings(p, rpc.cwd); providerSettings(p, rpc);
       await this.applyRpcSettings(rpc, p.model, effort, { checkActive: true });
       this.subscribe(rpc.id, emit);
-      res = await this.threadResponse(rpc, !p.excludeTurns);
+      // A Side Chat's client reads its turns itself, as on its fork.
+      res = await this.threadResponse(rpc, !p.excludeTurns, rpc.id, { skipTurns: p.excludeTurns === true && Boolean(this.meta.attached?.[rpc.id] || rpc.sideChat) });
     }
     if (p.initialTurnsPage) res.initialTurnsPage = await this.dispatch('thread/turns/list', { ...p.initialTurnsPage, threadId: p.threadId }, emit);
     return res;
@@ -287,18 +288,18 @@ export const threadsHandlers = {
     const rpc = await this.rpc(p.threadId);
     if (this.active.has(p.threadId) || rpc.state.isStreaming || rpc.state.isCompacting || rpc.state.pendingMessageCount > 0) throw invalid('Wait for Pi to finish active work, compaction, and queued messages before adding items.');
     if (!(await rpc.request('get_commands')).commands.some(c => c.name === injectCommand && c.source === 'extension')) throw invalid('The Codex Remote item command is unavailable. Reload the Codex Remote RPC extension before adding items.');
-    // What Pi appends is read from the file's tail alone.
-    const file = rpc.sessionFile, offset = (await stat(file)).size;
+    // What Pi appends is read from the file's tail alone, through a handle opened before, which a rename leaves valid.
+    const handle = await open(rpc.sessionFile, 'r'), offset = (await handle.stat()).size;
     const operationId = randomUUID(); let commandError;
     const unsub = rpc.onEvent(e => { if (e.type === 'extension_error' && e.extensionPath === `command:${injectCommand}`) commandError = e.error; });
     try {
       const result = await rpc.request('prompt', { message: `/${injectCommand} ${JSON.stringify({ operationId, threadId: p.threadId, texts })}` });
       if (commandError) throw new Error(commandError);
       if (result?.disposition !== 'handled') throw new Error('Pi did not handle the Codex Remote item command.');
-      const added = (await readEntriesFrom(file, offset)).findLast(e => e.type === 'custom_message' && e.customType === injectedType && e.details?.operationId === operationId);
+      const added = (await readEntriesFrom(handle, offset)).findLast(e => e.type === 'custom_message' && e.customType === injectedType && e.details?.operationId === operationId);
       if (added?.type !== 'custom_message' || added.customType !== injectedType || added.details?.operationId !== operationId
         || JSON.stringify(added.content) !== JSON.stringify(texts.map(text => ({ type: 'text', text })))) throw new Error('Pi did not add the items.');
-    } finally { unsub(); }
+    } finally { unsub(); await handle.close(); }
     return {};
   },
 
@@ -442,8 +443,8 @@ export const threadsMethods = {
       this.register(rpc);
       lap('register');
       this.subscribe(childId, emit);
-      // Its preview, the source's first user message, which it starts with.
-      this.catalog.set(childId, { ...this.catalog.get(childId), firstMessage: await readFirstUserText(source.path) });
+      // Its preview: the source's, which it starts with; from the source's head only when the catalog has none.
+      this.catalog.set(childId, { ...this.catalog.get(childId), firstMessage: source.firstMessage || await readFirstUserText(source.path).catch(() => '') });
       const res = await this.threadResponse(rpc, !p.excludeTurns, childId, { skipTurns: p.excludeTurns === true });
       lap('response');
       if (!p.attachToSource) this.notify(childId, 'thread/started', { thread: res.thread });

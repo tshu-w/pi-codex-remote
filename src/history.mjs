@@ -1,6 +1,7 @@
 import { open, readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { readFileSync, realpathSync, watch } from 'node:fs';
 import { homedir } from 'node:os';
+import { StringDecoder } from 'node:string_decoder';
 import { basename, dirname, join, resolve } from 'node:path';
 import { marked } from 'marked';
 import { decodeHTML } from 'entities';
@@ -177,24 +178,21 @@ export async function readHeader(path) {
   const handle = await open(path, 'r');
   try {
     let text = '';
-    for (let at = 0, buf = Buffer.alloc(64 * 1024); ; ) {
+    for (let at = 0, buf = Buffer.alloc(64 * 1024), utf8 = new StringDecoder('utf8'); ; ) {
       const line = text.split('\n').slice(0, -1).find(l => l.trim());
       if (line) { const header = JSON.parse(line); return header?.type === 'session' ? header : undefined; }
       const { bytesRead } = await handle.read(buf, 0, buf.length, at);
-      if (!bytesRead) { const rest = text.trim(); if (!rest) return undefined; const header = JSON.parse(rest); return header?.type === 'session' ? header : undefined; }
-      text += buf.toString('utf8', 0, bytesRead); at += bytesRead;
+      if (!bytesRead) { const rest = (text + utf8.end()).trim(); if (!rest) return undefined; const header = JSON.parse(rest); return header?.type === 'session' ? header : undefined; }
+      text += utf8.write(buf.subarray(0, bytesRead)); at += bytesRead;
     }
   } finally { await handle.close(); }
 }
 
-/** The entries a session file gained after `offset` bytes, as an append wrote them. */
-export async function readEntriesFrom(path, offset) {
-  const handle = await open(path, 'r');
-  try {
-    const { size } = await handle.stat(), buf = Buffer.alloc(Math.max(0, size - offset));
-    if (buf.length) await handle.read(buf, 0, buf.length, offset);
-    return buf.toString('utf8').split('\n').flatMap(line => { try { return line.trim() ? [JSON.parse(line)] : []; } catch { return []; } });
-  } finally { await handle.close(); }
+/** The entries an open session file gained after `offset` bytes, as an append wrote them. */
+export async function readEntriesFrom(handle, offset) {
+  const { size } = await handle.stat(), buf = Buffer.alloc(Math.max(0, size - offset));
+  if (buf.length) await handle.read(buf, 0, buf.length, offset);
+  return buf.toString('utf8').split('\n').flatMap(line => { try { return line.trim() ? [JSON.parse(line)] : []; } catch { return []; } });
 }
 
 /** The text of a session file's first user message, read only as far as it. */
@@ -202,9 +200,9 @@ export async function readFirstUserText(path) {
   const handle = await open(path, 'r');
   try {
     let rest = '';
-    for (let at = 0, buf = Buffer.alloc(64 * 1024); ; ) {
+    for (let at = 0, buf = Buffer.alloc(64 * 1024), utf8 = new StringDecoder('utf8'); ; ) {
       const { bytesRead } = await handle.read(buf, 0, buf.length, at);
-      const lines = (rest + buf.toString('utf8', 0, bytesRead)).split('\n');
+      const lines = (rest + (bytesRead ? utf8.write(buf.subarray(0, bytesRead)) : utf8.end())).split('\n');
       rest = bytesRead ? lines.pop() : '';
       for (const line of lines) {
         let e; try { e = line.trim() && JSON.parse(line); } catch { continue; }
