@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { RpcSession } from '../src/sessions.mjs';
 import { setup, waitFor } from './harness.mjs';
 
 // As the Codex App opens a Side Chat: a whole-thread fork with side-chat instructions, attached to its source when
@@ -23,15 +24,20 @@ test('a persistent Side Chat forks the thread beside it, keeps its instructions,
   const listSessions = protocol.history.listSessions;
   let scans = 0;
   protocol.history.listSessions = (...args) => { scans++; return listSessions(...args); };
+  // Nor does it read whole sessions from Pi: the client reads the turns itself.
+  const request = RpcSession.prototype.request;
+  let wholeReads = 0;
+  RpcSession.prototype.request = function (type, params) { if (type === 'get_entries' && !params?.since) wholeReads++; return request.call(this, type, params); };
   const logged = [], error = console.error;
   console.error = (...args) => logged.push(args.join(' '));
   let thread;
   try { ({ thread } = await client.request('thread/fork', sideChat(parent.id, { attachToSource: true }))); }
-  finally { console.error = error; }
+  finally { console.error = error; RpcSession.prototype.request = request; }
   assert.equal(thread.preview, 'first');
   assert.equal((await client.request('thread/read', { threadId: thread.id })).thread.preview, 'first');
   protocol.history.listSessions = listSessions;
   assert.equal(scans, 0);
+  assert.equal(wholeReads, 0);
   assert.ok(logged.some(line => /^\S+ thread\/fork side chat ms(?: [a-z]+=\d+)+$/.test(line)), JSON.stringify(logged));
   await client.request('thread/resume', { threadId: thread.id, developerInstructions: 'SIDE CHAT RULES' });
   assert.equal(thread.ephemeral, false);
@@ -43,7 +49,11 @@ test('a persistent Side Chat forks the thread beside it, keeps its instructions,
   // As the App then copies the parent context in: model-visible, not shown as a turn.
   const item = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'PARENT CONTEXT' }] };
   const before = await client.turns(thread.id);
-  assert.deepEqual(await client.request('thread/inject_items', { threadId: thread.id, items: [item] }), {});
+  wholeReads = 0;
+  RpcSession.prototype.request = function (type, params) { if (type === 'get_entries' && !params?.since) wholeReads++; return request.call(this, type, params); };
+  try { assert.deepEqual(await client.request('thread/inject_items', { threadId: thread.id, items: [item] }), {}); }
+  finally { RpcSession.prototype.request = request; }
+  assert.equal(wholeReads, 0, 'the injected items are checked from the file tail');
   assert.deepEqual(await client.turns(thread.id), before);
   await client.request('thread/queue/list', { threadId: thread.id });
   assert.equal((await client.turns(thread.id)).flatMap(t => t.items).some(i => i.type !== 'agentMessage' && JSON.stringify(i).includes('PARENT CONTEXT')), false);

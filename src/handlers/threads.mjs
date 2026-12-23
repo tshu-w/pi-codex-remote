@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { activeBranch, historyPath, readHeader, sessionSettings, textContent } from '../history.mjs';
+import { historyPath, readEntriesFrom, readFirstUserText, readHeader, sessionSettings } from '../history.mjs';
 import { injectCommand, injectedType } from '../inject-command.mjs';
 import { revertCommand, revertEntryType } from '../revert-command.mjs';
 import { modelKey, invalid, reqStr, applyEffort, selectModel, workspaceSettings, executionSettings, providerSettings, modelIdentity } from '../codex.mjs';
@@ -287,13 +287,15 @@ export const threadsHandlers = {
     const rpc = await this.rpc(p.threadId);
     if (this.active.has(p.threadId) || rpc.state.isStreaming || rpc.state.isCompacting || rpc.state.pendingMessageCount > 0) throw invalid('Wait for Pi to finish active work, compaction, and queued messages before adding items.');
     if (!(await rpc.request('get_commands')).commands.some(c => c.name === injectCommand && c.source === 'extension')) throw invalid('The Codex Remote item command is unavailable. Reload the Codex Remote RPC extension before adding items.');
+    // What Pi appends is read from the file's tail alone.
+    const file = rpc.sessionFile, offset = (await stat(file)).size;
     const operationId = randomUUID(); let commandError;
     const unsub = rpc.onEvent(e => { if (e.type === 'extension_error' && e.extensionPath === `command:${injectCommand}`) commandError = e.error; });
     try {
       const result = await rpc.request('prompt', { message: `/${injectCommand} ${JSON.stringify({ operationId, threadId: p.threadId, texts })}` });
       if (commandError) throw new Error(commandError);
       if (result?.disposition !== 'handled') throw new Error('Pi did not handle the Codex Remote item command.');
-      const { entries, leafId } = await rpc.request('get_entries'), added = activeBranch(entries, leafId).at(-1);
+      const added = (await readEntriesFrom(file, offset)).findLast(e => e.type === 'custom_message' && e.customType === injectedType && e.details?.operationId === operationId);
       if (added?.type !== 'custom_message' || added.customType !== injectedType || added.details?.operationId !== operationId
         || JSON.stringify(added.content) !== JSON.stringify(texts.map(text => ({ type: 'text', text })))) throw new Error('Pi did not add the items.');
     } finally { unsub(); }
@@ -440,11 +442,9 @@ export const threadsMethods = {
       this.register(rpc);
       lap('register');
       this.subscribe(childId, emit);
-      const res = await this.threadResponse(rpc, !p.excludeTurns);
-      // Its preview, from the history it starts with, which the response has just read.
-      const first = activeBranch(rpc.knownEntries ?? []).find(e => e.type === 'message' && e.message.role === 'user');
-      this.catalog.set(childId, { ...this.catalog.get(childId), firstMessage: textContent(first?.message.content) });
-      res.thread.preview = this.catalog.get(childId).firstMessage;
+      // Its preview, the source's first user message, which it starts with.
+      this.catalog.set(childId, { ...this.catalog.get(childId), firstMessage: await readFirstUserText(source.path) });
+      const res = await this.threadResponse(rpc, !p.excludeTurns, childId, { skipTurns: p.excludeTurns === true });
       lap('response');
       if (!p.attachToSource) this.notify(childId, 'thread/started', { thread: res.thread });
       console.error(`${new Date().toISOString()} thread/fork side chat ms total=${Math.round(performance.now() - started)} ${Object.entries(ms).map(([k, v]) => `${k}=${v}`).join(' ')}`);

@@ -187,6 +187,35 @@ export async function readHeader(path) {
   } finally { await handle.close(); }
 }
 
+/** The entries a session file gained after `offset` bytes, as an append wrote them. */
+export async function readEntriesFrom(path, offset) {
+  const handle = await open(path, 'r');
+  try {
+    const { size } = await handle.stat(), buf = Buffer.alloc(Math.max(0, size - offset));
+    if (buf.length) await handle.read(buf, 0, buf.length, offset);
+    return buf.toString('utf8').split('\n').flatMap(line => { try { return line.trim() ? [JSON.parse(line)] : []; } catch { return []; } });
+  } finally { await handle.close(); }
+}
+
+/** The text of a session file's first user message, read only as far as it. */
+export async function readFirstUserText(path) {
+  const handle = await open(path, 'r');
+  try {
+    let rest = '';
+    for (let at = 0, buf = Buffer.alloc(64 * 1024); ; ) {
+      const { bytesRead } = await handle.read(buf, 0, buf.length, at);
+      const lines = (rest + buf.toString('utf8', 0, bytesRead)).split('\n');
+      rest = bytesRead ? lines.pop() : '';
+      for (const line of lines) {
+        let e; try { e = line.trim() && JSON.parse(line); } catch { continue; }
+        if (e?.type === 'message' && e.message?.role === 'user') return textContent(e.message.content);
+      }
+      if (!bytesRead) return '';
+      at += bytesRead;
+    }
+  } finally { await handle.close(); }
+}
+
 /** The sessions under Pi's session directory, or under `root`. */
 export async function listSessions({ cwd, root } = {}) {
   const files = [], targetCwd = cwd ? resolve(cwd) : null;

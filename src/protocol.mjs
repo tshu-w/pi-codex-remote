@@ -355,9 +355,10 @@ export class Protocol {
     return anc && !anc.isSubAgent ? { subAgent: { thread_spawn: { parent_thread_id: r.parentSessionId, depth, agent_nickname: nickname } } } : { subAgent: { other: 'pi-agents' } };
   }
 
-  async threadResponse(rpc, includeTurns = true, threadId = rpc.id) {
+  /** `skipTurns`: the client reads the turns itself, so none are projected for the response. */
+  async threadResponse(rpc, includeTurns = true, threadId = rpc.id, { skipTurns = false } = {}) {
     await rpc.refresh();
-    const thread = await this.thread(threadId), turns = await this.turns(threadId);
+    const thread = await this.thread(threadId), turns = skipTurns ? [] : await this.turns(threadId);
     if (includeTurns) thread.turns = turns;
     return {
       thread, cwd: rpc.cwd, model: modelKey(rpc.state.model), reasoningEffort: rpc.state.thinkingLevel,
