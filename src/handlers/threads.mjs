@@ -467,10 +467,10 @@ export const threadsMethods = {
       // Without settings from the App, the source's, which the copy records but its Pi, started before the copy, does not hold.
       let copied = {};
       if (!p.model || effort == null) { const handle = await open(rpc.sessionFile, 'r'); try { copied = sessionSettings(await readEntriesFrom(handle, 0)); } finally { await handle.close(); } }
+      // The source's first, as Pi reopening a session: a model or level it cannot use leaves the one it has. Then the App's.
+      if (!p.model && copied.model) await this.applyRpcSettings(rpc, modelKey(copied.model), undefined).catch(() => {});
+      if (effort == null && copied.thinkingLevel) await this.applyRpcSettings(rpc, undefined, copied.thinkingLevel).catch(() => {});
       await this.applyRpcSettings(rpc, p.model, effort, { force: true });
-      // As Pi opening a session whose model it cannot use: it keeps the one it has.
-      if (!p.model && copied.model) await this.applyRpcSettings(rpc, modelKey(copied.model), effort ?? copied.thinkingLevel).catch(() => {});
-      else if (effort == null && copied.thinkingLevel) await this.applyRpcSettings(rpc, undefined, copied.thinkingLevel).catch(() => {});
       lap('settings');
       rpc.sideChat = !p.attachToSource;
       if (rpc.sideChat) void rpc.exited.then(forget, forget).catch(e => console.error(`${new Date().toISOString()} Side Chat cleanup failed: ${e.message}`));

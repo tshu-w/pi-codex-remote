@@ -105,7 +105,9 @@ test('a Side Chat carries only what its source\'s model sees, so its model sees 
   assert.equal(protocol.loaded.get(thread.id).state.model.id, 'reasoning');
   assert.equal(side[0].parentSession, parent.path);
   assert.equal(side[0].cwd, source[0].cwd);
-  assert.equal(side.some(e => e.type === 'compaction'), false);
+  // The source's compaction, as one of its own.
+  assert.deepEqual(side.filter(e => e.type === 'compaction').map(e => e.summary), source.filter(e => e.type === 'compaction').map(e => e.summary));
+  assert.ok(side.findIndex(e => e.type === 'compaction') < side.findLastIndex(e => e.type === 'message'));
   const sees = entries => JSON.stringify(buildSessionContext(entries.filter(e => e.type !== 'session')).messages.map(({ timestamp, ...m }) => m));
   assert.equal(sees(side), sees(source));
   assert.ok(statSync(thread.path).size < statSync(parent.path).size);
@@ -115,6 +117,9 @@ test('a Side Chat carries only what its source\'s model sees, so its model sees 
   assert.match((await f.calls()).at(-1).system, /SIDE CHAT RULES/);
   assert.equal(aside, (await client.turn(parent.id, 'aside')).items.at(-1).text);
   assert.match(aside, /third\|aside$/);
+  // One asking for an effort alone takes it on the source's model.
+  const { thread: high } = await client.request('thread/fork', sideChat(parent.id, { attachToSource: true, effort: 'high' }));
+  assert.deepEqual([protocol.loaded.get(high.id).state.model.id, protocol.loaded.get(high.id).state.thinkingLevel], ['reasoning', 'high']);
 });
 
 test('a Side Chat takes the memory snapshots of the source\'s latest compaction as its own, where they were', () => {
@@ -135,8 +140,8 @@ test('a Side Chat takes the memory snapshots of the source\'s latest compaction 
   ].map(line).join('\n') + '\n{"type":"mess\n' + line(message('u4', 'm2', 'user', 'fourth')) + '\n';
   const { header, steps } = visibleContext(text, { buildSessionContext, buildSessionProjection });
   assert.equal(header.id, 's');
-  const order = steps.map(s => s.custom ? `${s.custom.data.kind}:${s.custom.data.section}:${s.custom.data.boundary}` : s.message.role);
-  if (buildSessionProjection) assert.deepEqual(order, ['compactionSummary', 'user', 'assistant', 'base:new:null', 'user', 'assistant', 'update:newer:null', 'user']);
+  const order = steps.map(s => s.compaction ? `compaction:${s.compaction.summary}` : s.custom ? `${s.custom.kind}:${s.custom.section}` : s.message.role);
+  if (buildSessionProjection) assert.deepEqual(order, ['user', 'assistant', 'compaction:S', 'base:new', 'user', 'assistant', 'update:newer', 'user']);
   else assert.deepEqual(order, ['compactionSummary', 'user', 'assistant', 'user', 'assistant', 'user']);
 });
 
