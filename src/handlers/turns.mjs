@@ -1102,6 +1102,8 @@ export const turnsMethods = {
   finishNotification(active, split = false) {
     if (active.finished || (active.split && !split)) return;
     if (active.metaDirty) { active.metaDirty = false; void this.saveMetadata().catch(() => {}); }
+    // A turn a host goes on with after Remote stops does not end here; the next Remote joins it.
+    if (this.queueClosing && active.rpc.hosted) { active.finished = true; if (this.active.get(active.rpc.id) === active) this.active.delete(active.rpc.id); return; }
     // Plain text held while the loadout stayed unknown may belong to a session that speaks through message_user.
     if (active.deferred && active.startCapable === undefined) for (const blocks of [...active.messages, active.blocks]) this.dropText(active, blocks);
     if (active.deferred && !active.interrupted && !active.error && (active.foldInto || !active.turn.items.length)) return this.foldTurn(active);

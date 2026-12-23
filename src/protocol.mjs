@@ -498,6 +498,11 @@ export class Protocol {
     for (const m of this.execProcesses.values()) for (const { kill } of m.values()) kill();
     for (const m of this.searches.values()) for (const { controller } of m.values()) controller.abort();
     this.searches.clear();
+    // Turns a pi-agents host goes on with: record the user messages they showed, so the next Remote keeps their items.
+    await Promise.allSettled([...this.active.values()].filter(a => a.rpc.hosted && a.priorEntries).map(async a => {
+      const { entries } = await this.rpcEntries(a.rpc);
+      if (this.recordUsers(a, entries) || a.metaDirty) { a.metaDirty = false; await this.saveMetadata(); }
+    }));
     await this.sessions.close();
     await this.saving;
   }

@@ -35,7 +35,7 @@ async function loadDaemon(t, stubs, suffix = '') {
 
 async function startServedDaemon(t, p, stubs, suffix = '') {
   const { serve, start, control } = await loadDaemon(t, {
-    './protocol.mjs': 'export class Protocol { ready = Promise.resolve(); active = new Map(); async close() {} }',
+    './protocol.mjs': 'export class Protocol { ready = Promise.resolve(); active = new Map(); steerSplits = new Map(); async close() {} }',
     './sessions.mjs': 'export class Sessions { async close() {} }',
     ...stubs,
   }, suffix);
@@ -606,7 +606,7 @@ test('SIGTERM during handover stops the daemon without spawning a replacement', 
       './remote.mjs': `export const remotePaths = () => ({ state: ${JSON.stringify(p.state)} });
         export class Remote { status = 'connected'; pending = new Map(); pendingBytes = 0;
           async initialize() {} async enroll() {} run() { return Promise.resolve(); } async close() {} }`,
-      './protocol.mjs': `export class Protocol { ready = Promise.resolve(); active = new Map();
+      './protocol.mjs': `export class Protocol { ready = Promise.resolve(); active = new Map(); steerSplits = new Map();
         async close() { await globalThis.codexRemoteHandoverTest.onClose(); } }`,
       'node:fs/promises': `export * from 'node:fs/promises'; import { open as realOpen } from 'node:fs/promises';
         export const open = async (path, ...rest) => globalThis.codexRemoteHandoverTest.onOpen(path, await realOpen(path, ...rest));`,
