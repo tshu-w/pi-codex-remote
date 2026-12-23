@@ -149,7 +149,7 @@ test('a copy sees what its source sees, through compactions and a prompt kept on
   const { SessionManager } = piPackage;
   const answer = text => ({ role: 'assistant', content: [{ type: 'text', text }], api: 'x', provider: 'p', model: 'm', stopReason: 'stop', timestamp: 1, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
   const user = text => ({ role: 'user', content: text, timestamp: 1 });
-  const system = sections => ({ role: 'system', content: '', sections, timestamp: 1 });
+  const system = (sections, content = '') => ({ role: 'system', content, sections, timestamp: 1 });
   const sees = sm => JSON.stringify(buildSessionContext(sm.getEntries()).messages.map(({ timestamp, ...m }) => m));
   const copyOf = source => {
     const text = [source.getHeader(), ...source.getEntries()].map(e => JSON.stringify(e)).join('\n');
@@ -159,9 +159,9 @@ test('a copy sees what its source sees, through compactions and a prompt kept on
   };
   // Two compactions, with a prompt section changed between them.
   const a = SessionManager.inMemory('/w');
-  a.appendMessage(system({ preamble: 'P', cwd: '/w' })); a.appendMessage(user('one')); a.appendMessage(answer('1'));
+  a.appendMessage(system({ preamble: 'P', cwd: '/w' }, 'base instructions')); a.appendMessage(user('one')); a.appendMessage(answer('1'));
   a.appendCompaction('S1', null, 10);
-  a.appendMessage(system({ cwd: '/x' })); const kept = a.appendMessage(user('two')); a.appendMessage(answer('2'));
+  a.appendMessage(system({ cwd: '/x' }, 'more instructions')); const kept = a.appendMessage(user('two')); a.appendMessage(answer('2'));
   a.appendCompaction('S2', kept, 20);
   a.appendMessage(user('three')); a.appendMessage(answer('3'));
   assert.equal(sees(copyOf(a)), sees(a));

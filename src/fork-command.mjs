@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { join } from 'node:path';
 
 export const forkCommand = 'codex-remote-fork';
 const memoryType = 'tape-memory';
@@ -35,15 +35,10 @@ export function visibleContext(text, { buildSessionContext, buildSessionProjecti
     }
     if (compaction) {
       const end = at.get(compaction.id);
-      // Earlier compactions record the system prompt they held, which later system messages patch.
-      for (const [pos, e] of branch.entries()) {
-        if (pos >= end) break;
-        const system = e.type === 'message' && e.message.role === 'system' ? e.message : e.type === 'compaction' ? e.systemMessage : undefined;
-        if (system) steps.push({ pos, message: system, pinned: true });
-      }
+      for (const [pos, e] of branch.entries()) if (pos < end && e.type === 'message' && e.message.role === 'system') steps.push({ pos, message: e.message, pinned: true });
       // A history whose prompt lives only in the latest compaction's record gives the copy that record.
       if (!steps.some(x => x.pinned) && compaction.systemMessage) steps.push({ pos: end - 0.5, message: compaction.systemMessage, pinned: true });
-      steps.push({ pos: end, compaction: { summary: compaction.summary, tokensBefore: compaction.tokensBefore, details: compaction.details, fromHook: compaction.fromHook } });
+      steps.push({ pos: end, compaction: { summary: compaction.summary, tokensBefore: compaction.tokensBefore, details: compaction.details, fromHook: compaction.fromHook, systemMessage: compaction.systemMessage } });
     }
   } else {
     const messages = buildSessionContext(body).messages;
@@ -61,7 +56,12 @@ export function visibleContext(text, { buildSessionContext, buildSessionProjecti
 export function writeCopy(sm, steps) {
   let firstKept = null, boundary = null;
   for (const s of steps) {
-    if (s.compaction) boundary = sm.appendCompaction(s.compaction.summary, firstKept, s.compaction.tokensBefore, s.compaction.details, s.compaction.fromHook);
+    if (s.compaction) {
+      boundary = sm.appendCompaction(s.compaction.summary, firstKept, s.compaction.tokensBefore, s.compaction.details, s.compaction.fromHook);
+      // The source's record of its prompt, rather than one folded again from what the copy holds.
+      const entry = sm.getEntry(boundary);
+      if (s.compaction.systemMessage) entry.systemMessage = s.compaction.systemMessage; else delete entry.systemMessage;
+    }
     else if (s.custom) sm.appendCustomEntry(memoryType, { ...s.custom, boundary });
     else if (s.setting?.type === 'model_change') sm.appendModelChange(s.setting.provider, s.setting.modelId);
     else if (s.setting) sm.appendThinkingLevelChange(s.setting.thinkingLevel);
@@ -81,11 +81,13 @@ export function registerForkCommand(pi, pkg) {
       const { header, steps } = visibleContext(await readFile(source, 'utf8'), pkg);
       if (header?.id !== threadId) throw new Error('The thread changed before its Side Chat started.');
       if (!steps.some(s => s.message?.role === 'user' || s.message?.role === 'assistant')) throw new Error('The thread has no history to start a Side Chat from.');
-      const sm = pkg.SessionManager.create(ctx.cwd, ctx.sessionManager.getSessionDir(), { id, parentSession: source });
+      // Built in memory, then written whole, never over another, as Pi names its files.
+      const sm = pkg.SessionManager.inMemory(ctx.cwd);
+      sm.newSession({ id, parentSession: source });
       writeCopy(sm, steps);
-      // Pi writes a session file once it has an answer; this one is written whole, never over another.
-      const file = sm.getSessionFile();
-      if (!existsSync(file)) { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, `${[sm.getHeader(), ...sm.getEntries()].map(e => JSON.stringify(e)).join('\n')}\n`, { flag: 'wx' }); }
+      const head = sm.getHeader(), dir = ctx.sessionManager.getSessionDir(), file = join(dir, `${head.timestamp.replace(/[:.]/g, '-')}_${id}.jsonl`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(file, `${[head, ...sm.getEntries()].map(e => JSON.stringify(e)).join('\n')}\n`, { flag: 'wx' });
       const { cancelled } = await ctx.switchSession(file);
       if (cancelled) throw new Error('Pi did not start the Side Chat.');
     },
