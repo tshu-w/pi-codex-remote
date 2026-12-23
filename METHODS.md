@@ -42,7 +42,7 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | `thread/backgroundTerminals/list` | empty | Pi has no background terminal registry |
 | `thread/backgroundTerminals/*`, `command/exec/resize`, `process/*` | unimplemented |  |
 | `fs/watch`, `fs/unwatch`, `fs/createUniqueDirectory` | unimplemented |  |
-| `fs/*` | implemented | Private attachment cache, image previews, and read-only regular files at normalized absolute paths, except blocked credential paths; Optional visualization setup returns EACCES |
+| `fs/*` | implemented | Private attachment cache, image previews, and read-only regular files at normalized absolute paths, except blocked credential paths; Optional visualization setup returns EACCES; Metadata of regular files and folders at normalized absolute paths, except blocked credential paths and Codex Remote's own state directory, where only the folders and files of thread visualizations answer |
 | `thread/attachment/list` | empty |  |
 | `thread/attachment/add`, `thread/attachment/remove`, `thread/attachmentOwner/list` | unimplemented |  |
 

@@ -123,3 +123,49 @@ test('desktop reads a visualization filed under its thread, and nothing else in 
   const meta = await client.request('fs/getMetadata', { path: root });
   assert.deepEqual([meta.createdAtMs, meta.modifiedAtMs], [0, 0]);
 });
+
+test("a visualization read finds a thread the catalog has not listed yet, and a refusal there says which check failed", async t => {
+	const f = await setup(t);
+	const { protocol, client } = f.start();
+	const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+	await client.turn(thread.id, 'first');
+	const time = new Date(Number.parseInt(`${thread.id.slice(0, 8)}${thread.id.slice(9, 13)}`, 16));
+	const date = [String(time.getUTCFullYear()), String(time.getUTCMonth() + 1).padStart(2, '0'), String(time.getUTCDate()).padStart(2, '0')];
+	const dir = join(protocol.stateDir, 'visualizations', ...date, thread.id);
+	await mkdir(dir, { recursive: true });
+	await writeFile(join(dir, 'chart-one.html'), 'x');
+	// A daemon started again, whose first request reads the visualization.
+	await protocol.close();
+	const restarted = f.start();
+	// Its first requests come together, as the App sends them; both find the thread.
+	const [folder, file] = await Promise.all([dir, join(dir, 'chart-one.html')].map(path => restarted.client.request('fs/getMetadata', { path })));
+	assert.deepEqual([folder.isDirectory, file.isFile], [true, true]);
+	const lines = [];
+	restarted.protocol.onResponse = (req, err, res) => lines.push(responseLine(req, err, res));
+	const stranger = join(protocol.stateDir, 'visualizations', ...date, `${thread.id.slice(0, 19)}8000-000000000000`);
+	for (const [path, reason] of [[stranger, 'vis-thread-unknown'], [join(dir, 'Chart.html'), 'vis-name'], [join(dir, 'missing.html'), 'vis-missing']]) {
+		const { error } = await restarted.client.raw('fs/getMetadata', { path });
+		assert.equal(lines.at(-1).replace(/^\S+ /, ''), `fs/getMetadata error:${error.code} reason:${reason}`, reason);
+	}
+});
+
+test("a lookup the watched catalog answers spends no rescan, so one after the catalog goes stale still rescans", async t => {
+	const f = await setup(t);
+	const { protocol, client } = f.start();
+	const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+	await client.turn(thread.id, 'first');
+	await client.request('thread/list', {});
+	// A watcher of its own, so that no late file event marks the catalog stale meanwhile.
+	protocol.catalogWatcher?.close(); protocol.catalogWatcher = { close() {} }; protocol.catalogStale = false;
+	const time = new Date(Number.parseInt(`${thread.id.slice(0, 8)}${thread.id.slice(9, 13)}`, 16));
+	const date = [String(time.getUTCFullYear()), String(time.getUTCMonth() + 1).padStart(2, '0'), String(time.getUTCDate()).padStart(2, '0')];
+	const dir = join(protocol.stateDir, 'visualizations', ...date, thread.id);
+	await mkdir(dir, { recursive: true });
+	await writeFile(join(dir, 'chart-one.html'), 'x');
+	// An unknown thread while the catalog is current: no rescan.
+	const stranger = join(protocol.stateDir, 'visualizations', ...date, `${thread.id.slice(0, 19)}8000-000000000000`);
+	assert.ok((await client.raw('fs/getMetadata', { path: stranger })).error);
+	// The catalog then misses the thread and goes stale, as the watcher marks it.
+	protocol.catalog.delete(thread.id); protocol.catalogStale = true;
+	assert.equal((await client.request('fs/getMetadata', { path: join(dir, 'chart-one.html') })).isFile, true);
+});

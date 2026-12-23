@@ -41,7 +41,7 @@ async function privateTo(dir) {
 
 /**
  * A visualization the App reads from where it files them, <codexHome>/visualizations/YYYY/MM/DD/<thread ID>/<name>.html,
- * or a folder on the way there: { kind: 'directory' | 'file', info }. Only real folders and a regular file, none a link,
+ * or a folder on the way there: { kind: 'directory' | 'file', info }, or { reject } with the check a path there failed. Only real folders and a regular file, none a link,
  * of a thread in the catalog, dated as the App dates it; anything else is undefined and answers as before.
  */
 /** Deletes a thread's visualization folder, only where it passes the checks of a read. */
@@ -55,31 +55,44 @@ export async function visualization(path, stateDir, known) {
   const root = resolve(stateDir);
   if (!isNormalized(path) || !isWithin(path, root) || isBlocked(path)) return;
   const parts = path === root ? [] : path.slice(root.length + 1).split('/');
-  if (parts.length > 6 || (parts.length && parts[0] !== 'visualizations')) return;
+  if (parts.length && parts[0] !== 'visualizations') return;
+  // Past this point a refusal says, for the log, which check it failed: never the path.
+  const no = reject => ({ reject });
+  if (parts.length > 6) return no('vis-depth');
   const [, y, m, d, id, file] = parts;
-  if (id !== undefined && !(uuidV7.test(id) && known(id) && dateOf(id).join('/') === `${y}/${m}/${d}`)) return;
+  if (id !== undefined && !uuidV7.test(id)) return no('vis-thread-id');
+  if (id !== undefined && dateOf(id).join('/') !== `${y}/${m}/${d}`) return no('vis-thread-date');
   // Date folders as calendar dates go: a year, a month 01-12, a day the month has.
-  if (y !== undefined && !/^\d{4}$/.test(y)) return;
-  if (m !== undefined && !(/^\d{2}$/.test(m) && +m >= 1 && +m <= 12)) return;
-  if (d !== undefined && !(/^\d{2}$/.test(d) && +d >= 1 && +d <= new Date(Date.UTC(+y, +m, 0)).getUTCDate())) return;
-  if (file !== undefined && !htmlName.test(file)) return;
+  if (y !== undefined && !/^\d{4}$/.test(y)) return no('vis-date');
+  if (m !== undefined && !(/^\d{2}$/.test(m) && +m >= 1 && +m <= 12)) return no('vis-date');
+  if (d !== undefined && !(/^\d{2}$/.test(d) && +d >= 1 && +d <= new Date(Date.UTC(+y, +m, 0)).getUTCDate())) return no('vis-date');
+  if (file !== undefined && !htmlName.test(file)) return no('vis-name');
+  // The catalog last, as it may have to be read again.
+  if (id !== undefined && !(await known(id))) return no('vis-thread-unknown');
   // Only processes of this user may move what is checked: everything is checked and opened at the state directory's
   // real place, every folder up from which is ours or the system's alone. Access lists that grant others more are not
   // read; they are not expected on a home directory.
   // The App takes codexHome itself for a folder that is no link.
   const top = await lstat(root).catch(() => undefined), real0 = await realpath(root).catch(() => undefined);
-  if (!top?.isDirectory() || !real0 || !(await privateTo(dirname(root))) || !(await privateTo(real0))) return;
+  if (!top?.isDirectory() || !real0) return no('vis-root');
+  if (!(await privateTo(dirname(root))) || !(await privateTo(real0))) return no('vis-private');
   const at = await lstat(real0).catch(() => undefined);
-  if (at?.dev !== top.dev || at?.ino !== top.ino) return;
+  if (at?.dev !== top.dev || at?.ino !== top.ino) return no('vis-root');
   let info;
   for (let i = 0; i <= parts.length; i++) {
     info = await lstat(join(real0, ...parts.slice(0, i))).catch(() => undefined);
     const last = i === parts.length;
-    if (!info || info.isSymbolicLink() || !(last && file !== undefined ? info.isFile() && info.nlink === 1 && info.size <= visualizationBytes : info.isDirectory() && owned(info))) return;
+    if (!info) return no('vis-missing');
+    if (info.isSymbolicLink()) return no('vis-link');
+    if (last && file !== undefined) {
+      if (!info.isFile() || info.nlink !== 1) return no('vis-file');
+      if (info.size > visualizationBytes) return no('vis-size');
+    } else if (!info.isDirectory()) return no('vis-folder');
+    else if (!owned(info)) return no('vis-private');
   }
   const real = join(real0, ...parts);
   if (isBlocked(real)) return;
-  if (await realpath(real).catch(() => undefined) !== real) return;
+  if (await realpath(real).catch(() => undefined) !== real) return no('vis-realpath');
   return { kind: file === undefined ? 'directory' : 'file', info, real };
 }
 
@@ -158,16 +171,30 @@ const dispatchFile = (method, fileFn, dirFn) => async function (params, emit) {
   const tagged = async (reason, read) => { try { return await read(); } catch (e) { e.reason ??= reason; throw e; } };
   if (this.previews.contains(params.path)) return tagged('preview', () => this.previews[method](params));
   if (this.attachments.owns(params.path, emit) && accepted(this.attachments, params.path)) return tagged('attachment', () => this.attachments[method](params, emit));
-  const vis = await visualization(params.path, this.stateDir, id => this.catalog.has(id));
+  // A thread not yet in the catalog, as after a restart, is looked for again, at most once a minute for these reads,
+  // and a failed look finds nothing.
+  const known = async id => {
+    if (this.catalog.has(id)) return true;
+    // A rescan under way serves this request too.
+    if (this.discovery) { await this.discovery.catch(() => {}); if (this.catalog.has(id)) return true; }
+    // A catalog the watcher keeps current needs no rescan; one that does counts against the limit only when it runs.
+    if (this.catalogReady && this.catalogWatcher && !this.catalogStale) return false;
+    if (Date.now() - (this.visualizationLookAt ?? 0) < 60_000) return false;
+    this.visualizationLookAt = Date.now();
+    await this.discover({ cached: true }).catch(() => {});
+    return this.catalog.has(id);
+  };
+  const vis = await visualization(params.path, this.stateDir, known);
   if (vis?.kind === 'directory' && method === 'getMetadata') return directoryMetadata();
   if (vis?.kind === 'file') return tagged('visualization', () => withVisualization(vis.real, vis.real, vis.info, fileFn));
   const found = await withFile(params.path, this.stateDir, fileFn, dirFn);
   if (!found.skip) return found;
+  const reason = vis?.reject ?? found.skip;
   // Metadata of a path the attachments do not hold is refused for what it is, not as a misplaced attachment.
   const attachmentPath = typeof params.path === 'string' && this.attachments.roots.some(r => params.path.startsWith(`${r}/`))
     && (found.skip !== 'state-dir' || isWithin(params.path, join(resolve(this.stateDir), 'attachments')));
-  if (method === 'getMetadata' && !attachmentPath) throw because(found.skip, metadataOnly());
-  return tagged(found.skip, () => this.attachments[method](params, emit));
+  if (method === 'getMetadata' && !attachmentPath) throw because(reason, metadataOnly());
+  return tagged(reason, () => this.attachments[method](params, emit));
 };
 
 const getMetadata = dispatchFile('getMetadata', async (_h, info, isSymlink) => metadata(info, isSymlink), async (info, isSymlink) => metadata(info, isSymlink));
