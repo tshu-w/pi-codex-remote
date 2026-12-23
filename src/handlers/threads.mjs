@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { activeBranch, historyPath, sessionSettings } from '../history.mjs';
+import { activeBranch, historyPath, readHeader, sessionSettings } from '../history.mjs';
 import { injectCommand, injectedType } from '../inject-command.mjs';
 import { revertCommand, revertEntryType } from '../revert-command.mjs';
 import { modelKey, invalid, reqStr, applyEffort, selectModel, workspaceSettings, executionSettings, providerSettings, modelIdentity } from '../codex.mjs';
@@ -402,16 +402,24 @@ export const threadsMethods = {
     if (p.attachToSource && p.ephemeral) throw invalid('attachToSource and ephemeral cannot be combined.');
     if (p.path || p.truncationTurnId != null || p.beforeTurnId != null || p.lastTurnId != null) throw invalid('A Side Chat forks the whole thread; path, truncationTurnId, beforeTurnId, and lastTurnId are unsupported.');
     if (p.model) modelIdentity(p.model);
-    await this.discover();
+    // How long each step took, for daemon.log: numbers alone.
+    const ms = {}, started = performance.now();
+    let last = started;
+    const lap = name => { const now = performance.now(); ms[name] = Math.round(now - last); last = now; };
+    await this.discover({ cached: true });
+    if (!this.catalog.has(p.threadId)) await this.discover();
     const source = this.catalog.get(p.threadId);
+    lap('catalog');
     if (!source) throw invalid('Thread not found.');
     workspaceSettings(p, source.cwd);
     const saved = Boolean(source.path) && await stat(source.path).then(() => true, e => { if (e.code === 'ENOENT') return false; throw e; });
     if (!saved) throw invalid('Send a message in this thread before opening a Side Chat.');
-    if ((await this.history.readHistory(source.path)).header.version !== 3) throw invalid('Legacy Pi history requires a local migration before Codex Remote can fork it.');
+    if ((await readHeader(source.path)).version !== 3) throw invalid('Legacy Pi history requires a local migration before Codex Remote can fork it.');
+    lap('header');
     const instructions = typeof p.developerInstructions === 'string' && p.developerInstructions ? p.developerInstructions : undefined;
     const sessionDir = p.attachToSource ? this.attachedDir : await mkdtemp(join(tmpdir(), 'pi-codex-remote-side-'));
     const rpc = await this.sessions.open({ cwd: source.cwd, forkFrom: source.path, sessionDir, appendSystemPrompt: instructions, plain: true, ephemeral: !p.attachToSource });
+    lap('pi');
     const childId = rpc.id, forget = async () => {
       this.catalog.delete(childId); this.loaded.delete(childId);
       for (const m of [this.meta.owned, this.meta.parents, this.meta.attached]) if (m) delete m[childId];
@@ -422,16 +430,20 @@ export const threadsMethods = {
       if (childId === p.threadId) throw new Error('Pi did not create a new fork.');
       providerSettings(p, rpc);
       await this.applyRpcSettings(rpc, p.model, effort, { force: true });
+      lap('settings');
       rpc.sideChat = !p.attachToSource;
       if (rpc.sideChat) void rpc.exited.then(forget, forget).catch(e => console.error(`${new Date().toISOString()} Side Chat cleanup failed: ${e.message}`));
       (this.meta.owned ??= {})[childId] = true; (this.meta.parents ??= {})[childId] = p.threadId;
       if (p.attachToSource) (this.meta.attached ??= {})[childId] = { parent: p.threadId, ...(instructions && { instructions }) };
       await this.saveMetadata();
+      // The new session joins the catalog as it is, rather than by a scan of every session.
       this.register(rpc);
-      await this.discover();
+      lap('register');
       this.subscribe(childId, emit);
       const res = await this.threadResponse(rpc, !p.excludeTurns);
+      lap('response');
       if (!p.attachToSource) this.notify(childId, 'thread/started', { thread: res.thread });
+      console.error(`${new Date().toISOString()} thread/fork side chat ms total=${Math.round(performance.now() - started)} ${Object.entries(ms).map(([k, v]) => `${k}=${v}`).join(' ')}`);
       return res;
     } catch (e) {
       const file = rpc.sessionFile;

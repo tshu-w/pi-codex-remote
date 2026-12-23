@@ -172,6 +172,20 @@ async function withScanBudget(bytes, isAborted, fn) {
   finally { scanInFlight -= bytes; wakeScanWaiters(); }
 }
 
+/** A session file's header, from its first line alone. */
+export async function readHeader(path) {
+  const handle = await open(path, 'r');
+  try {
+    let text = '';
+    for (let at = 0, buf = Buffer.alloc(64 * 1024); !text.includes('\n'); ) {
+      const { bytesRead } = await handle.read(buf, 0, buf.length, at);
+      if (!bytesRead) break;
+      text += buf.toString('utf8', 0, bytesRead); at += bytesRead;
+    }
+    return JSON.parse(text.split('\n', 1)[0]);
+  } finally { await handle.close(); }
+}
+
 /** The sessions under Pi's session directory, or under `root`. */
 export async function listSessions({ cwd, root } = {}) {
   const files = [], targetCwd = cwd ? resolve(cwd) : null;
