@@ -180,6 +180,9 @@ export class Protocol {
     } catch (e) { await rpc.close(); throw e; }
   }
 
+  /** Whether the thread's session runs in Pi itself: always without pi-agents hosts, and for a Side Chat. */
+  plain(threadId) { return !this.sessions.hosted || Boolean(this.meta.attached?.[threadId]); }
+
   /** A Side Chat runs in Pi itself, with the instructions it was opened with. */
   sideChatOptions(threadId) {
     const attached = this.meta.attached?.[threadId];
@@ -204,7 +207,7 @@ export class Protocol {
       const { record, history: { header, entries } } = await this.savedHistory(threadId, `Thread not found: ${threadId}`);
       if (record.isSubAgent) throw invalid('Sub-agent threads are read-only in Codex Remote.');
       this.checkHistory(header, threadId, 'resuming');
-      if (!this.sessions.hosted) await this.trash.assertSessionNotOpen(record.path);
+      if (this.plain(threadId)) await this.trash.assertSessionNotOpen(record.path);
       const rpc = await this.openVerified(record, threadId);
       if (!rpc.loadout) { rpc.loadout = messageUserLoadout(activeBranch(entries ?? []).map(e => e.type === 'message' ? e.message : undefined)); rpc.loadoutReady = true; }
       this.register(rpc);

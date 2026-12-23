@@ -1,6 +1,6 @@
 import "./isolated.mjs";
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { setup, waitFor } from './harness.mjs';
@@ -64,17 +64,31 @@ test('an ephemeral Side Chat leaves nothing behind once it closes', { timeout: 1
   client.disconnect();
   await waitFor(async () => { await protocol.releaseIdle(); return !protocol.loaded.has(thread.id); }, 'released');
   assert.equal(existsSync(dirname(file)), false);
+  assert.deepEqual((await client.request('thread/list', {})).data.map(t => t.id), [parent.id]);
+  assert.equal(protocol.meta.owned[thread.id], undefined);
   assert.ok(existsSync(join(f.sessions)), 'the sessions stay');
 });
 
 test('a Side Chat rejects settings it cannot honour', { timeout: 60000 }, async t => {
   const f = await setup(t);
-  const { client } = f.start();
+  const { protocol, client } = f.start();
   const parent = (await client.request('thread/start', { cwd: f.cwd })).thread;
   await client.turn(parent.id, 'first');
   const error = async params => (await client.raw('thread/fork', params)).error?.message;
   assert.equal(await error(sideChat(parent.id, { attachToSource: true, ephemeral: true })), 'attachToSource and ephemeral cannot be combined.');
   assert.match(await error(sideChat(parent.id, { ephemeral: true, lastTurnId: 'x' })), /whole thread/);
+  // A Side Chat is forked from its source.
+  const { thread: side } = await client.request('thread/fork', sideChat(parent.id, { attachToSource: true }));
+  assert.equal(await error({ threadId: side.id }), 'A Side Chat cannot be forked; fork its source thread instead.');
+  // One whose settings fail leaves nothing behind.
+  const before = Object.keys(protocol.meta.attached);
+  assert.ok(await error(sideChat(parent.id, { attachToSource: true, model: 'fixture/missing' })));
+  assert.deepEqual(Object.keys(protocol.meta.attached), before);
+  assert.deepEqual(readdirSync(join(protocol.stateDir, 'attached-sessions'), { recursive: true }).filter(name => name.endsWith('.jsonl')).length, 1);
+  // A thread without a message yet has a Side Chat that starts empty.
+  const fresh = (await client.request('thread/start', { cwd: f.cwd })).thread;
+  const { thread: empty } = await client.request('thread/fork', sideChat(fresh.id, { attachToSource: true }));
+  assert.equal((await client.turn(empty.id, 'aside')).items.at(-1).text, 'echo:aside');
   // A plain fork still takes no instructions.
   assert.equal(await error({ threadId: parent.id, developerInstructions: 'x' }), 'developerInstructions overrides are not supported by Codex Remote.');
 });

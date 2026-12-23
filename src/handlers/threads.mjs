@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, realpath, stat } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { historyPath, sessionSettings } from '../history.mjs';
@@ -87,10 +87,10 @@ export const threadsHandlers = {
       if (!isAbsolute(p.path) || await realpath(p.path).catch(() => null) !== await realpath(check.path)) throw invalid('Resume path must match the existing Pi session selected by threadId.');
     }
     const viewed = this.catalog.get(p.threadId);
-    if (this.sessions.hosted && viewed && !viewed.isSubAgent && !this.loaded.has(p.threadId) && (await this.trash.sessionPids(viewed.path)).length) await this.rpc(p.threadId).catch(() => {});
+    if (!this.plain(p.threadId) && viewed && !viewed.isSubAgent && !this.loaded.has(p.threadId) && (await this.trash.sessionPids(viewed.path)).length) await this.rpc(p.threadId).catch(() => {});
     let record = this.catalog.get(p.threadId);
     let readOnly = record?.isSubAgent || !this.meta.owned?.[p.threadId];
-    if (!readOnly && !this.loaded.has(p.threadId) && !this.sessions.hosted && record && !this.meta.trashed?.[p.threadId]) {
+    if (!readOnly && !this.loaded.has(p.threadId) && this.plain(p.threadId) && record && !this.meta.trashed?.[p.threadId]) {
       readOnly = await this.trash.assertSessionNotOpen(record.path).then(() => false, () => true);
     }
     let res;
@@ -101,7 +101,7 @@ export const threadsHandlers = {
       const { header, entries } = await this.history.loadSession(record.path);
       this.checkHistory(header, p.threadId, 'resuming');
       this.inputEligibility.set(p.threadId, false);
-      if (!record.isSubAgent && !this.meta.trashed?.[p.threadId] && (this.sessions.hosted || await this.trash.assertSessionNotOpen(record.path).then(() => true, () => false))) {
+      if (!record.isSubAgent && !this.meta.trashed?.[p.threadId] && (!this.plain(p.threadId) || await this.trash.assertSessionNotOpen(record.path).then(() => true, () => false))) {
         this.inputEligibility.set(p.threadId, true);
       }
       const saved = sessionSettings(entries), probe = await this.settingsProbe(record.cwd);
@@ -167,7 +167,7 @@ export const threadsHandlers = {
 
   async 'thread/delete'({ threadId }) {
     await this.discover(); await this.thread(threadId);
-    for (const [id, a] of Object.entries(this.meta.attached ?? {})) if (a.parent === threadId) await this.dispatch('thread/delete', { threadId: id });
+    const sideChats = Object.entries(this.meta.attached ?? {}).flatMap(([id, a]) => a.parent === threadId ? [id] : []);
     if (this.catalog.get(threadId)?.isSubAgent) throw invalid('Sub-agent threads are read-only in Codex Remote.');
     if (!this.meta.trashed?.[threadId]) await this.archive(threadId);
     for (const m of [this.meta.trashed, this.meta.archives, this.meta.owned, this.meta.parents, this.meta.queues, this.meta.attached]) if (m) delete m[threadId];
@@ -175,6 +175,10 @@ export const threadsHandlers = {
     this.catalog.delete(threadId); this.inputEligibility.delete(threadId);
     await this.saveMetadata();
     this.notify(null, 'thread/deleted', { threadId });
+    for (const id of sideChats) {
+      try { await this.dispatch('thread/delete', { threadId: id }); }
+      catch { for (const m of [this.meta.owned, this.meta.parents, this.meta.attached]) if (m) delete m[id]; await this.saveMetadata(); }
+    }
     return {};
   },
 
@@ -229,10 +233,10 @@ export const threadsHandlers = {
     const record = this.catalog.get(threadId);
     if (!record?.path) throw invalid('Revert requires a persisted Pi session.');
     if (!(await this.turns(threadId)).some(t => t.id === beforeTurnId)) throw invalid('beforeTurnId is not in the active thread history. Refresh the thread before retrying.');
-    if (!this.sessions.hosted) await this.trash.assertSessionNotOpen(record.path, ignorePidsOf(this.loaded.get(threadId)));
+    if (this.plain(threadId)) await this.trash.assertSessionNotOpen(record.path, ignorePidsOf(this.loaded.get(threadId)));
     const rpc = await this.rpc(threadId);
     if (rpc.state.isStreaming || rpc.state.isCompacting || rpc.state.pendingMessageCount > 0) throw invalid('Wait for Pi to finish active work, compaction, and queued messages before editing.');
-    if (!this.sessions.hosted) await this.trash.assertSessionNotOpen(record.path, ignorePidsOf(rpc));
+    if (this.plain(threadId)) await this.trash.assertSessionNotOpen(record.path, ignorePidsOf(rpc));
     const { entries, leafId } = await rpc.request('get_entries');
     const targetTurn = this.history.projectTurns(entries, { leafId }).find(t => (this.meta.entries[t.id]?.turnId ?? t.id) === beforeTurnId);
     const target = entries.find(e => e.id === targetTurn?.id);
@@ -262,6 +266,7 @@ export const threadsHandlers = {
 
   async 'thread/fork'(p, emit) {
     if (p.attachToSource || p.ephemeral === true) return this.sideChat(p, emit);
+    if (this.meta.attached?.[p.threadId] || this.loaded.get(p.threadId)?.sideChat) throw invalid('A Side Chat cannot be forked; fork its source thread instead.');
     const effort = executionSettings(p);
     if (this.active.has(p.threadId)) throw invalid('Cannot fork an active turn.');
     if (p.path || p.ephemeral || p.truncationTurnId != null) throw invalid('Fork path, ephemeral, and truncationTurnId are unsupported. Use threadId with beforeTurnId or lastTurnId.');
@@ -365,30 +370,38 @@ export const threadsMethods = {
     const source = this.catalog.get(p.threadId);
     if (!source) throw invalid('Thread not found.');
     workspaceSettings(p, source.cwd);
-    if ((await this.history.readHistory(source.path)).header.version !== 3) throw invalid('Legacy Pi history requires a local migration before Codex Remote can fork it.');
+    // A thread with no message yet has no history file to fork: its Side Chat starts empty.
+    const saved = Boolean(source.path) && await stat(source.path).then(() => true, e => { if (e.code === 'ENOENT') return false; throw e; });
+    if (saved && (await this.history.readHistory(source.path)).header.version !== 3) throw invalid('Legacy Pi history requires a local migration before Codex Remote can fork it.');
     const instructions = typeof p.developerInstructions === 'string' && p.developerInstructions ? p.developerInstructions : undefined;
     const sessionDir = p.attachToSource ? this.attachedDir : await mkdtemp(join(tmpdir(), 'pi-codex-remote-side-'));
-    const rpc = await this.sessions.open({ cwd: source.cwd, forkFrom: source.path, sessionDir, appendSystemPrompt: instructions, plain: true, ephemeral: !p.attachToSource });
-    const childId = rpc.id;
+    const rpc = await this.sessions.open({ cwd: source.cwd, ...(saved && { forkFrom: source.path }), sessionDir, appendSystemPrompt: instructions, plain: true, ephemeral: !p.attachToSource });
+    const childId = rpc.id, forget = async () => {
+      this.catalog.delete(childId); this.loaded.delete(childId);
+      for (const m of [this.meta.owned, this.meta.parents, this.meta.attached]) if (m) delete m[childId];
+      await this.saveMetadata();
+    };
     this.mutating.add(childId);
     try {
       if (childId === p.threadId) throw new Error('Pi did not create a new fork.');
+      providerSettings(p, rpc);
+      await this.applyRpcSettings(rpc, p.model, effort, { force: true });
       rpc.sideChat = !p.attachToSource;
+      if (rpc.sideChat) void rpc.exited.then(forget, forget);
       (this.meta.owned ??= {})[childId] = true; (this.meta.parents ??= {})[childId] = p.threadId;
       if (p.attachToSource) (this.meta.attached ??= {})[childId] = { parent: p.threadId, ...(instructions && { instructions }) };
       await this.saveMetadata();
       this.register(rpc);
       await this.discover();
-      providerSettings(p, rpc);
-      await this.applyRpcSettings(rpc, p.model, effort, { force: true });
       this.subscribe(childId, emit);
       const res = await this.threadResponse(rpc, !p.excludeTurns);
       if (!p.attachToSource) this.notify(childId, 'thread/started', { thread: res.thread });
       return res;
     } catch (e) {
-      this.loaded.delete(childId); this.catalog.delete(childId);
-      for (const m of [this.meta.owned, this.meta.parents, this.meta.attached]) if (m) delete m[childId];
+      const file = rpc.sessionFile;
       await rpc.close();
+      if (p.attachToSource && file) await rm(file, { force: true });
+      await forget();
       throw e;
     } finally { this.mutating.delete(childId); }
   },
