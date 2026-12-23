@@ -253,7 +253,7 @@ test('a refused file read is logged with its kind of path, never the path', asyn
     for (const [path, reason] of cases) {
       const { error } = await client.raw(method, { path });
       // The App gets the error it got before; the log line has only the error and the kind of path.
-      assert.equal(lines.at(-1).replace(/^\S+ /, ''), `${method} error:${error.code}${[-32601, -32602].includes(error.code) ? ` ${error.message}` : ''} reason:${reason}`, path);
+      assert.equal(lines.at(-1).replace(/^\S+ /, ''), `${method} error:${error.code} reason:${reason}`, path);
     }
   }
 });

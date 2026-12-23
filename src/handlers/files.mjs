@@ -31,7 +31,7 @@ async function withFile(filePath, stateDir, fn) {
   if (!targetInfo.isFile()) throw because('not-file', invalid('Only regular files are accessible through Codex Remote.'));
   let handle;
   try { handle = await open(target, openFlags); }
-  catch (e) { if (e.code === 'ENOENT') throw because('missing', invalidRequest('File not found.')); if (e.code === 'ELOOP') throw because('changed', invalid('File changed while opening.')); throw e; }
+  catch (e) { if (e.code === 'ENOENT') throw because('missing', invalidRequest('File not found.')); if (e.code === 'ELOOP') throw because('changed', invalid('File changed while opening.')); throw because(`open-${e.code ?? 'error'}`, e); }
   try {
     const info = await handle.stat();
     if (!info.isFile()) throw because('not-file', invalid('Only regular files are accessible through Codex Remote.'));
