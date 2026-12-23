@@ -216,6 +216,24 @@ test('a check made only for a missing runtime rejects no code, and every rejecte
   assert.equal(loads.mock.callCount(), 3);
 });
 
+test('a Pi request during a runtime-only check is checked again on its own', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let runtime = false, results = [false, true];
+  const { promise: probing, resolve: finish } = Promise.withResolvers();
+  const handover = t.mock.fn();
+  const retire = createRetirement({ initial: 'a', current: async () => 'b', runtimeExists: () => runtime, idle: () => true,
+    loads: async () => { if (results.length === 2) await probing; return results.shift(); }, handover });
+  t.mock.timers.tick(1000);
+  await drain();
+  runtime = true;
+  assert.equal(await retire('b'), true);
+  finish();
+  await drain();
+  t.mock.timers.tick(1000);
+  await drain();
+  assert.equal(handover.mock.callCount(), 1);
+});
+
 test('a failed check of a different version does not reject a pending update', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   let disk = 'new';

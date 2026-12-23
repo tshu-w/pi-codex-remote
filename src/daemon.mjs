@@ -77,14 +77,14 @@ export function createRetirement({ initial, current = codeVersion, runtimeExists
         if (missing && runtimeExists()) { target = undefined; return; }
         // Code that lands while the daemon waits becomes the update, unless a Pi asked for it and it is the running or a
         // rejected version.
-        const was = target, v = await current();
-        if (target !== was) return;
+        const was = target, wasMissing = missing, v = await current();
+        if (target !== was || missing !== wasMissing) return;
         if (v !== target) target = !missing && stale(v) ? undefined : v;
         if (target === undefined) return;
       }
       if (!idle()) return;
-      const checked = target, ok = await loads();
-      if (await current() !== checked || target !== checked) return;
+      const checked = target, checkedMissing = missing, ok = await loads();
+      if (await current() !== checked || target !== checked || missing !== checkedMissing) return;
       if (missing && runtimeExists()) target = undefined;
       else if (!ok) {
         if (!missing) { if (!rejected.has(target)) log('updated code does not load; keeping the running daemon'); rejected.add(target); }
