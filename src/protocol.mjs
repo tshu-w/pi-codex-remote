@@ -141,7 +141,7 @@ export class Protocol {
   }
 
   async refreshCatalog() {
-    const records = [...await this.history.listSessions(), ...await this.history.listSessions({ root: this.attachedDir })], found = new Map(records.map(r => [r.id, r])), ids = new Set(found.keys());
+    const records = [...await this.history.listSessions(), ...(await this.history.listSessions({ root: this.attachedDir })).filter(r => this.meta.attached?.[r.id])], found = new Map(records.map(r => [r.id, r])), ids = new Set(found.keys());
     for (const id of new Set([...this.diskIds, ...this.loaded.keys()])) {
       let rpc = this.loaded.get(id);
       const cur = found.get(id), same = () => rpc && this.loaded.get(id) === rpc && rpc.id === id;

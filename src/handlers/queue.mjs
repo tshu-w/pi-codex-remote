@@ -73,7 +73,7 @@ export const queueMethods = {
     const r = this.catalog.get(threadId);
     if (!r) throw invalid(`Thread not found: ${threadId}`);
     if (this.meta.trashed?.[threadId] || this.meta.archives?.[threadId]) throw invalid('Unarchive the thread before using its queue.');
-    if (!r.path) throw invalid('Ephemeral threads do not support durable queues.');
+    if (!r.path || this.loaded.get(threadId)?.sideChat) throw invalid('Ephemeral threads do not support durable queues.');
     if (r.isSubAgent) throw invalid('Sub-agent threads do not support direct queued input.');
     if (emit) this.subscribe(threadId, emit);
     return this.meta.queues?.[threadId] ?? emptyQueue();

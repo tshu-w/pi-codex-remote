@@ -85,10 +85,10 @@ test('a Side Chat rejects settings it cannot honour', { timeout: 60000 }, async 
   assert.ok(await error(sideChat(parent.id, { attachToSource: true, model: 'fixture/missing' })));
   assert.deepEqual(Object.keys(protocol.meta.attached), before);
   assert.deepEqual(readdirSync(join(protocol.stateDir, 'attached-sessions'), { recursive: true }).filter(name => name.endsWith('.jsonl')).length, 1);
-  // A thread without a message yet has a Side Chat that starts empty.
+  // A thread without a message yet has nothing to talk about aside.
   const fresh = (await client.request('thread/start', { cwd: f.cwd })).thread;
-  const { thread: empty } = await client.request('thread/fork', sideChat(fresh.id, { attachToSource: true }));
-  assert.equal((await client.turn(empty.id, 'aside')).items.at(-1).text, 'echo:aside');
+  assert.equal(await error(sideChat(fresh.id, { attachToSource: true })), 'Send a message in this thread before opening a Side Chat.');
+  assert.equal(await error(sideChat(side.id, { ephemeral: true })), 'A Side Chat cannot be forked; fork its source thread instead.');
   // A plain fork still takes no instructions.
   assert.equal(await error({ threadId: parent.id, developerInstructions: 'x' }), 'developerInstructions overrides are not supported by Codex Remote.');
 });

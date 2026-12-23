@@ -175,10 +175,13 @@ export const threadsHandlers = {
     this.catalog.delete(threadId); this.inputEligibility.delete(threadId);
     await this.saveMetadata();
     this.notify(null, 'thread/deleted', { threadId });
+    // A Side Chat whose file is gone only loses its metadata; one that cannot be moved stays, and the error is reported.
+    let failure;
     for (const id of sideChats) {
-      try { await this.dispatch('thread/delete', { threadId: id }); }
-      catch { for (const m of [this.meta.owned, this.meta.parents, this.meta.attached]) if (m) delete m[id]; await this.saveMetadata(); }
+      if (!this.catalog.has(id)) { for (const m of [this.meta.owned, this.meta.parents, this.meta.attached]) if (m) delete m[id]; await this.saveMetadata(); continue; }
+      try { await this.dispatch('thread/delete', { threadId: id }); } catch (e) { failure ??= e; }
     }
+    if (failure) throw failure;
     return {};
   },
 
@@ -265,8 +268,8 @@ export const threadsHandlers = {
   },
 
   async 'thread/fork'(p, emit) {
-    if (p.attachToSource || p.ephemeral === true) return this.sideChat(p, emit);
     if (this.meta.attached?.[p.threadId] || this.loaded.get(p.threadId)?.sideChat) throw invalid('A Side Chat cannot be forked; fork its source thread instead.');
+    if (p.attachToSource || p.ephemeral === true) return this.sideChat(p, emit);
     const effort = executionSettings(p);
     if (this.active.has(p.threadId)) throw invalid('Cannot fork an active turn.');
     if (p.path || p.ephemeral || p.truncationTurnId != null) throw invalid('Fork path, ephemeral, and truncationTurnId are unsupported. Use threadId with beforeTurnId or lastTurnId.');
@@ -370,12 +373,12 @@ export const threadsMethods = {
     const source = this.catalog.get(p.threadId);
     if (!source) throw invalid('Thread not found.');
     workspaceSettings(p, source.cwd);
-    // A thread with no message yet has no history file to fork: its Side Chat starts empty.
     const saved = Boolean(source.path) && await stat(source.path).then(() => true, e => { if (e.code === 'ENOENT') return false; throw e; });
-    if (saved && (await this.history.readHistory(source.path)).header.version !== 3) throw invalid('Legacy Pi history requires a local migration before Codex Remote can fork it.');
+    if (!saved) throw invalid('Send a message in this thread before opening a Side Chat.');
+    if ((await this.history.readHistory(source.path)).header.version !== 3) throw invalid('Legacy Pi history requires a local migration before Codex Remote can fork it.');
     const instructions = typeof p.developerInstructions === 'string' && p.developerInstructions ? p.developerInstructions : undefined;
     const sessionDir = p.attachToSource ? this.attachedDir : await mkdtemp(join(tmpdir(), 'pi-codex-remote-side-'));
-    const rpc = await this.sessions.open({ cwd: source.cwd, ...(saved && { forkFrom: source.path }), sessionDir, appendSystemPrompt: instructions, plain: true, ephemeral: !p.attachToSource });
+    const rpc = await this.sessions.open({ cwd: source.cwd, forkFrom: source.path, sessionDir, appendSystemPrompt: instructions, plain: true, ephemeral: !p.attachToSource });
     const childId = rpc.id, forget = async () => {
       this.catalog.delete(childId); this.loaded.delete(childId);
       for (const m of [this.meta.owned, this.meta.parents, this.meta.attached]) if (m) delete m[childId];
