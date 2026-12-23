@@ -438,12 +438,13 @@ export const threadsMethods = {
       await this.saveMetadata();
       // The new session joins the catalog as it is, rather than by a scan of every session.
       this.register(rpc);
-      // Its preview, from the history it starts with.
-      const first = activeBranch((await this.rpcEntries(rpc)).entries).find(e => e.type === 'message' && e.message.role === 'user');
-      this.catalog.set(childId, { ...this.catalog.get(childId), firstMessage: textContent(first?.message.content) });
       lap('register');
       this.subscribe(childId, emit);
       const res = await this.threadResponse(rpc, !p.excludeTurns);
+      // Its preview, from the history it starts with, which the response has just read.
+      const first = activeBranch(rpc.knownEntries ?? []).find(e => e.type === 'message' && e.message.role === 'user');
+      this.catalog.set(childId, { ...this.catalog.get(childId), firstMessage: textContent(first?.message.content) });
+      res.thread.preview = this.catalog.get(childId).firstMessage;
       lap('response');
       if (!p.attachToSource) this.notify(childId, 'thread/started', { thread: res.thread });
       console.error(`${new Date().toISOString()} thread/fork side chat ms total=${Math.round(performance.now() - started)} ${Object.entries(ms).map(([k, v]) => `${k}=${v}`).join(' ')}`);
