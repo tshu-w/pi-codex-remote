@@ -159,7 +159,12 @@ export class Protocol {
     this.diskIds = ids;
     for (const r of records) if (!this.meta.trashPending?.[r.id]?.deleted) this.catalog.set(r.id, r);
     // A Side Chat whose file went while no Pi had it leaves no record behind.
-    for (const id of Object.keys(this.meta.attached ?? {})) if (!found.has(id) && !this.loaded.has(id) && !this.meta.trashed?.[id]) this.catalog.delete(id);
+    for (const id of Object.keys(this.meta.attached ?? {})) {
+      const r = this.catalog.get(id);
+      if (!r || found.has(id) || this.loaded.has(id) || this.meta.trashed?.[id]) continue;
+      // A scan may have read the directory before the file was written: only one that is gone goes.
+      if (await stat(r.path).then(() => false, e => e.code === 'ENOENT') && this.catalog.get(id) === r && !this.loaded.has(id)) this.catalog.delete(id);
+    }
     for (const [id, a] of Object.entries(this.meta.trashed ?? {})) this.catalog.set(id, { ...a.record, path: a.trashPath });
     for (const [id, rpc] of this.loaded) if (rpc.id === id) this.catalog.set(id, this.catalogRecord(rpc, this.catalog.get(id), id));
     const resolved = new Map(), real = p => resolved.get(p) ?? resolved.set(p, historyPath(p)).get(p);
