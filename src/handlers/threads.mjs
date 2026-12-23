@@ -183,7 +183,7 @@ export const threadsHandlers = {
     }
     for (const m of [this.meta.trashed, this.meta.archives, this.meta.owned, this.meta.parents, this.meta.queues, this.meta.attached]) if (m) delete m[threadId];
     if (this.meta.trashPending?.[threadId]) this.meta.trashPending[threadId] = { ...this.meta.trashPending[threadId], deleted: true };
-    this.catalog.delete(threadId); this.inputEligibility.delete(threadId);
+    this.catalog.delete(threadId); this.inputEligibility.delete(threadId); this.deletedThreads.add(threadId);
     await this.saveMetadata();
     this.notify(null, 'thread/deleted', { threadId });
     return {};
@@ -428,6 +428,7 @@ export const threadsMethods = {
       await this.saveMetadata();
     };
     this.mutating.add(childId);
+    let releaseSource;
     try {
       if (childId === p.threadId) throw new Error('Pi did not create a new fork.');
       providerSettings(p, rpc);
@@ -435,11 +436,13 @@ export const threadsMethods = {
       lap('settings');
       rpc.sideChat = !p.attachToSource;
       if (rpc.sideChat) void rpc.exited.then(forget, forget).catch(e => console.error(`${new Date().toISOString()} Side Chat cleanup failed: ${e.message}`));
+      // Its Pi started without holding up the source; it is published under the source's mutation, so a deletion of the
+      // source either finished before, and it fails here, or comes after and takes it along.
+      releaseSource = await this.acquireThreadMutation(p.threadId);
+      if (!this.catalog.has(p.threadId) || this.deletedThreads.has(p.threadId)) throw invalid('Thread not found.');
       (this.meta.owned ??= {})[childId] = true; (this.meta.parents ??= {})[childId] = p.threadId;
       if (p.attachToSource) (this.meta.attached ??= {})[childId] = { parent: p.threadId, ...(instructions && { instructions }) };
       await this.saveMetadata();
-      // A source deleted while this one started took none of its Side Chats with it that it did not know.
-      if (!this.catalog.has(p.threadId)) throw invalid('Thread not found.');
       // The new session joins the catalog as it is, rather than by a scan of every session.
       this.register(rpc);
       lap('register');
@@ -457,7 +460,7 @@ export const threadsMethods = {
       if (p.attachToSource && file) await rm(file, { force: true });
       await forget();
       throw e;
-    } finally { this.mutating.delete(childId); }
+    } finally { this.mutating.delete(childId); releaseSource?.(); }
   },
 
   async saveOrRollback({ label, from, to, fallbackPath, beforeRestore, rollbackMeta }) {

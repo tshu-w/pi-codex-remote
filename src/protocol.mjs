@@ -35,7 +35,7 @@ export class Protocol {
       inputEligibility: new Map(), subscribers: new Map(), notificationFilters: new Map(), notificationBarriers: new Map(),
       turnHolds: new Map(), waiting: new Map(), mutating: new Set(), mutationQueues: new Map(), active: new Map(), steerSplits: new Map(), execProcesses: new Map(),
       searches: new Map(), meta: { archives: {}, entries: {}, parents: {} }, runningAgents: new Map(), entryReads: new WeakMap(), joining: new WeakMap(),
-      projections: new Map(), metaRevision: 0, saving: Promise.resolve(), lastUsed: new Map(), inUse: new Map(),
+      projections: new Map(), metaRevision: 0, deletedThreads: new Set(), saving: Promise.resolve(), lastUsed: new Map(), inUse: new Map(),
       probeUsed: new Map(), releases: new Map(),
     });
     this.ready = mkdir(stateDir, { recursive: true, mode: 0o700 })
@@ -157,7 +157,8 @@ export class Protocol {
       if (rpc) { this.loaded.delete(id); await rpc.close(); }
     }
     this.diskIds = ids;
-    for (const r of records) if (!this.meta.trashPending?.[r.id]?.deleted) this.catalog.set(r.id, r);
+    // A deleted thread stays gone for this Remote, also when a scan read its file before it moved.
+    for (const r of records) if (!this.meta.trashPending?.[r.id]?.deleted && !this.deletedThreads.has(r.id)) this.catalog.set(r.id, r);
     // A Side Chat whose file went while no Pi had it leaves no record behind.
     for (const id of Object.keys(this.meta.attached ?? {})) {
       const r = this.catalog.get(id);
