@@ -6,10 +6,10 @@ export function registerInjectCommand(pi) {
   pi.registerCommand(injectCommand, {
     description: 'Add Codex Remote context items',
     handler: async (args, ctx) => {
-      const { threadId, texts } = JSON.parse(args);
+      const { operationId, threadId, texts } = JSON.parse(args);
       if (ctx.sessionManager.getSessionId() !== threadId) throw new Error('Pi session changed before the items were added. Refresh the thread before retrying.');
       if (!ctx.isIdle() || ctx.hasPendingMessages()) throw new Error('Wait for Pi to become idle before adding items.');
-      for (const text of texts) pi.sendMessage({ customType: injectedType, content: text, display: false });
+      for (const text of texts) pi.sendMessage({ customType: injectedType, content: text, display: false, details: { operationId } });
     },
   });
 }

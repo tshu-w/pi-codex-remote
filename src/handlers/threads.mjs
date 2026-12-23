@@ -281,19 +281,20 @@ export const threadsHandlers = {
     if (texts.includes(undefined)) throw invalid('Codex Remote adds only user message items with input_text content.');
     if (!this.meta.owned?.[p.threadId]) throw invalid('Externally created Pi sessions are read-only in Codex Remote. Fork before adding items.');
     // Pi writes a session file with its first message; items before it would not be kept.
+    if (!this.catalog.has(p.threadId)) await this.discover();
     const record = this.catalog.get(p.threadId);
     if (!record?.path || !(await stat(record.path).then(() => true, () => false))) throw invalid('Send a message in this thread before adding items.');
     const rpc = await this.rpc(p.threadId);
     if (this.active.has(p.threadId) || rpc.state.isStreaming || rpc.state.isCompacting || rpc.state.pendingMessageCount > 0) throw invalid('Wait for Pi to finish active work, compaction, and queued messages before adding items.');
     if (!(await rpc.request('get_commands')).commands.some(c => c.name === injectCommand && c.source === 'extension')) throw invalid('The Codex Remote item command is unavailable. Reload the Codex Remote RPC extension before adding items.');
-    let commandError;
+    const operationId = randomUUID(); let commandError;
     const unsub = rpc.onEvent(e => { if (e.type === 'extension_error' && e.extensionPath === `command:${injectCommand}`) commandError = e.error; });
     try {
-      const result = await rpc.request('prompt', { message: `/${injectCommand} ${JSON.stringify({ threadId: p.threadId, texts })}` });
+      const result = await rpc.request('prompt', { message: `/${injectCommand} ${JSON.stringify({ operationId, threadId: p.threadId, texts })}` });
       if (commandError) throw new Error(commandError);
       if (result?.disposition !== 'handled') throw new Error('Pi did not handle the Codex Remote item command.');
       const { entries, leafId } = await rpc.request('get_entries'), added = activeBranch(entries, leafId).slice(-texts.length);
-      if (!texts.every((text, i) => added[i]?.type === 'custom_message' && added[i].customType === injectedType && added[i].content === text)) throw new Error('Pi did not add the items.');
+      if (!texts.every((text, i) => added[i]?.type === 'custom_message' && added[i].customType === injectedType && added[i].details?.operationId === operationId && added[i].content === text)) throw new Error('Pi did not add the items.');
     } finally { unsub(); }
     return {};
   },
