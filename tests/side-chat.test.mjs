@@ -18,6 +18,8 @@ test('a persistent Side Chat forks the thread beside it, keeps its instructions,
   // The App's requests as it opens a Side Chat: fork, resume of the child, its context copied in, its queue, then turns.
   // Opening one rescans no sessions, and logs how long its steps took, as numbers alone.
   await protocol.discover();
+  // No file change the parent's turn left behind may stale the catalog meanwhile.
+  protocol.catalogWatcher?.close(); protocol.catalogWatcher = { close() {} }; protocol.catalogStale = false;
   const listSessions = protocol.history.listSessions;
   let scans = 0;
   protocol.history.listSessions = (...args) => { scans++; return listSessions(...args); };
@@ -25,10 +27,11 @@ test('a persistent Side Chat forks the thread beside it, keeps its instructions,
   console.error = (...args) => logged.push(args.join(' '));
   let thread;
   try { ({ thread } = await client.request('thread/fork', sideChat(parent.id, { attachToSource: true }))); }
-  finally { console.error = error; protocol.history.listSessions = listSessions; }
-  assert.equal(scans, 0);
+  finally { console.error = error; }
   assert.equal(thread.preview, 'first');
   assert.equal((await client.request('thread/read', { threadId: thread.id })).thread.preview, 'first');
+  protocol.history.listSessions = listSessions;
+  assert.equal(scans, 0);
   assert.ok(logged.some(line => /^\S+ thread\/fork side chat ms(?: [a-z]+=\d+)+$/.test(line)), JSON.stringify(logged));
   await client.request('thread/resume', { threadId: thread.id, developerInstructions: 'SIDE CHAT RULES' });
   assert.equal(thread.ephemeral, false);

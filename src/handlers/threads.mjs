@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { activeBranch, historyPath, readHeader, sessionSettings } from '../history.mjs';
+import { activeBranch, historyPath, readHeader, sessionSettings, textContent } from '../history.mjs';
 import { injectCommand, injectedType } from '../inject-command.mjs';
 import { revertCommand, revertEntryType } from '../revert-command.mjs';
 import { modelKey, invalid, reqStr, applyEffort, selectModel, workspaceSettings, executionSettings, providerSettings, modelIdentity } from '../codex.mjs';
@@ -438,9 +438,9 @@ export const threadsMethods = {
       await this.saveMetadata();
       // The new session joins the catalog as it is, rather than by a scan of every session.
       this.register(rpc);
-      // It starts with its source's history, and so with its preview; a kept one is on disk.
-      this.catalog.set(childId, { ...this.catalog.get(childId), firstMessage: source.firstMessage, name: this.catalog.get(childId).name ?? source.name });
-      if (p.attachToSource) this.diskIds.add(childId);
+      // Its preview, from the history it starts with.
+      const first = activeBranch((await this.rpcEntries(rpc)).entries).find(e => e.type === 'message' && e.message.role === 'user');
+      this.catalog.set(childId, { ...this.catalog.get(childId), firstMessage: textContent(first?.message.content) });
       lap('register');
       this.subscribe(childId, emit);
       const res = await this.threadResponse(rpc, !p.excludeTurns);

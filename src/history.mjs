@@ -26,7 +26,7 @@ export function markdownText(markdown) {
 const fileVersion = m => `${m.dev}:${m.ino}:${m.size}:${m.mtimeMs}:${m.ctimeMs}`;
 const expandHome = p => p === '~' ? homedir() : p.startsWith('~/') ? join(homedir(), p.slice(2)) : p;
 const agentDir = () => expandHome(process.env.PI_CODING_AGENT_DIR || join(homedir(), '.pi', 'agent'));
-const textContent = c => typeof c === 'string' ? c : (c || []).filter(b => b.type === 'text').map(b => b.text).join('\n');
+export const textContent = c => typeof c === 'string' ? c : (c || []).filter(b => b.type === 'text').map(b => b.text).join('\n');
 
 export async function historyPath(file) {
   const abs = resolve(file);
