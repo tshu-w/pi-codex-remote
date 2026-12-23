@@ -111,3 +111,27 @@ test('a Side Chat of a hosted session runs in Pi itself, outside pi-agents', { s
   assert.equal(readdirSync(f.sessions, { recursive: true }).filter(file => file.endsWith('.jsonl')).some(file => file.includes(side.id)), false, 'not among the sessions pi-agents lists');
   killHosts(f);
 });
+
+test('a turn a host keeps running goes on across a daemon restart', { skip, timeout: 180000 }, async t => {
+  const f = await setup(t, { hosted: dirname(dirname(realpathSync(executable))) });
+  let { protocol, sessions, client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  await client.turn(thread.id, 'first');
+  const { turn } = await client.request('turn/start', { threadId: thread.id, input: text('hold') });
+  await waitFor(() => client.records.some(r => r.method === 'item/agentMessage/delta' && r.params.turnId === turn.id), 'held');
+  // The daemon stops, as on a restart or handover; the host keeps the turn.
+  await protocol.close();
+  assert.equal(client.records.some(r => r.method === 'turn/completed' && r.params.turn.id === turn.id), false, 'not reported as ended');
+  ({ protocol, client } = f.start());
+  await client.request('thread/resume', { threadId: thread.id });
+  const terminal = await new Sessions({ hosted: sessions.hosted, requestTimeoutMs: 30000, shutdownTimeoutMs: 1000 }).open({ cwd: f.cwd, sessionFile: thread.path });
+  t.after(() => terminal.close());
+  await terminal.request('prompt', { message: '/fixture-release' });
+  const done = await client.notification('turn/completed', params => params.turn.status === 'completed' && params.turn.items?.length !== 0);
+  const turns = (await client.request('thread/turns/list', { threadId: thread.id, itemsView: 'full', sortDirection: 'asc' })).data;
+  assert.equal(turns.at(-1).id, turn.id, 'the same turn');
+  assert.equal(turns.at(-1).status, 'completed');
+  assert.equal(turns.at(-1).items.at(-1).text, 'held:released');
+  assert.ok(done);
+  killHosts(f);
+});

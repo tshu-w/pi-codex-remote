@@ -702,6 +702,8 @@ export const turnsMethods = {
   },
 
   event(rpc, event) {
+    // A Remote that stops lets go of a pi-agents host, whose Pi goes on with the turn; the next Remote joins it.
+    if (event.type === 'process_exit' && this.queueClosing && rpc.hosted) { this.loaded.delete(rpc.id); return; }
     if (this.joining.has(rpc)) {
       if (event.type === 'process_exit') { this.loaded.delete(rpc.id); this.setRunningAgents(rpc.id, new Set()); }
       this.joining.get(rpc).push({ seq: rpc.eventSeq ?? 0, messageEnds: rpc.messageEnds, event });

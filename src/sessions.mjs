@@ -208,6 +208,7 @@ export class Sessions {
         for (const [alias, file] of this.aliases) if (!this.paths.has(file)) this.aliases.delete(alias);
       },
     });
+    session.hosted = host;
     this.sessions.add(session);
     try {
       await session.refresh();
