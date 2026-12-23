@@ -137,7 +137,7 @@ export class Protocol {
   }
 
   catalogRecord(rpc, prev, id = rpc.id) {
-    return { ...prev, id, path: rpc.sessionFile, cwd: rpc.cwd, name: rpc.state.sessionName ?? prev?.name, created: prev?.created ?? new Date(), modified: prev?.modified ?? new Date(), firstMessage: prev?.firstMessage ?? '' };
+    return { ...prev, id, path: rpc.sessionFile, cwd: rpc.cwd, name: rpc.state.sessionName ?? prev?.name, created: prev?.created ?? new Date(), modified: prev?.modified ?? new Date(), firstMessage: prev?.firstMessage };
   }
 
   async refreshCatalog() {
