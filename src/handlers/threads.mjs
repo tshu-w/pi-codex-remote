@@ -275,7 +275,7 @@ export const threadsHandlers = {
     if (p.attachToSource || p.ephemeral === true) return this.sideChat(p, emit);
     const effort = executionSettings(p);
     if (this.active.has(p.threadId)) throw invalid('Cannot fork an active turn.');
-    if (p.path || p.ephemeral || p.truncationTurnId != null) throw invalid('Fork path, ephemeral, and truncationTurnId are unsupported. Use threadId with beforeTurnId or lastTurnId.');
+    if (p.path || p.truncationTurnId != null) throw invalid('Fork path and truncationTurnId are unsupported. Use threadId with beforeTurnId or lastTurnId.');
     if (p.beforeTurnId && p.lastTurnId) throw invalid('beforeTurnId and lastTurnId cannot be combined.');
     const external = !this.meta.owned?.[p.threadId];
     if (p.model) modelIdentity(p.model);
