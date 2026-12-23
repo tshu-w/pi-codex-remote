@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, open, realpath, rm, stat } from 'node:fs/promises';
+import { mkdtemp, open, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { historyPath, readEntriesFrom, readFirstUserText, readHeader, sessionSettings } from '../history.mjs';
@@ -423,30 +423,27 @@ export const threadsMethods = {
     const sessionDir = p.attachToSource ? this.attachedDir : await mkdtemp(join(tmpdir(), 'pi-codex-remote-side-'));
     const rpc = await this.sessions.open({ cwd: source.cwd, sessionDir, appendSystemPrompt: instructions, plain: true, ephemeral: !p.attachToSource });
     lap('pi');
-    // Its Pi replaces its empty session with the copy, as Pi writes sessions.
-    const startId = rpc.id;
+    // Its Pi writes the copy, as Pi writes sessions, under an ID chosen here, and opens it.
+    const copyId = randomUUID();
     let commandError;
     const unsub = rpc.onEvent(e => { if (e.type === 'extension_error' && e.extensionPath === `command:${forkCommand}`) commandError = e.error; });
     try {
       // Without the command, the prompt would go to the model.
       if (!(await rpc.request('get_commands')).commands.some(c => c.name === forkCommand && c.source === 'extension')) commandError = 'The Codex Remote Side Chat command is unavailable. Reload the Codex Remote RPC extension.';
       else {
-        const result = await rpc.request('prompt', { message: `/${forkCommand} ${JSON.stringify({ source: source.path, threadId: p.threadId })}` });
+        const result = await rpc.request('prompt', { message: `/${forkCommand} ${JSON.stringify({ source: source.path, threadId: p.threadId, id: copyId })}` });
         if (!commandError && result?.disposition !== 'handled') commandError = 'Pi did not handle the Codex Remote Side Chat command. Reload the Codex Remote RPC extension.';
         if (!commandError) {
           await rpc.refresh();
-          const copied = rpc.id !== startId && rpc.sessionFile ? await readHeader(rpc.sessionFile).catch(() => undefined) : undefined;
-          if (copied?.id !== rpc.id || copied.parentSession !== source.path) commandError = 'Pi did not save the Side Chat.';
+          const copied = rpc.id === copyId && rpc.sessionFile ? await readHeader(rpc.sessionFile).catch(() => undefined) : undefined;
+          if (copied?.id !== copyId || copied.parentSession !== source.path) commandError = 'Pi did not save the Side Chat.';
         }
       }
     } catch (e) { commandError = e.message; } finally { unsub(); }
     if (commandError) {
-      // A copy Pi began to write goes with it. Should Pi no longer say which, its file stays, outside every list: a scan for
-      // it could take another Side Chat being opened.
-      await rpc.refresh().catch(() => {});
-      const file = rpc.id !== startId ? rpc.sessionFile : undefined;
+      // A copy Pi began to write goes with it: the file of its ID, whatever became of Pi.
       await rpc.close();
-      if (p.attachToSource && file) await rm(file, { force: true });
+      if (p.attachToSource) for (const name of await readdir(sessionDir).catch(() => [])) if (name.endsWith(`_${copyId}.jsonl`)) await rm(join(sessionDir, name), { force: true });
       // A deletion of the source finishes under its mutation.
       const release = await this.acquireThreadMutation(p.threadId);
       const gone = this.deletedThreads.has(p.threadId) || !this.catalog.has(p.threadId);
@@ -464,12 +461,6 @@ export const threadsMethods = {
     try {
       if (childId === p.threadId) throw new Error('Pi did not create a new fork.');
       providerSettings(p, rpc);
-      // Without settings from the App, the source's, which the copy records but its Pi, started before the copy, does not hold.
-      let copied = {};
-      if (!p.model || effort == null) { const handle = await open(rpc.sessionFile, 'r'); try { copied = sessionSettings(await readEntriesFrom(handle, 0)); } finally { await handle.close(); } }
-      // The source's first, as Pi reopening a session: a model or level it cannot use leaves the one it has. Then the App's.
-      if (!p.model && copied.model) await this.applyRpcSettings(rpc, modelKey(copied.model), undefined).catch(() => {});
-      if (effort == null && copied.thinkingLevel) await this.applyRpcSettings(rpc, undefined, copied.thinkingLevel).catch(() => {});
       await this.applyRpcSettings(rpc, p.model, effort, { force: true });
       lap('settings');
       rpc.sideChat = !p.attachToSource;

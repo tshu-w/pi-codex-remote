@@ -21,7 +21,7 @@ export default function codexRemote(pi: ExtensionAPI) {
   registerRevertCommand(pi);
   registerInjectCommand(pi);
   // buildSessionProjection came after the lowest Pi this supports.
-  registerForkCommand(pi, { buildSessionContext: piPackage.buildSessionContext, buildSessionProjection: (piPackage as { buildSessionProjection?: unknown }).buildSessionProjection });
+  registerForkCommand(pi, { SessionManager: piPackage.SessionManager, buildSessionContext: piPackage.buildSessionContext, buildSessionProjection: (piPackage as { buildSessionProjection?: unknown }).buildSessionProjection });
   const liveSessions = createLiveSessionRegistry();
   pi.on("model_select", (_e, ctx) => {
     const p = paths();
