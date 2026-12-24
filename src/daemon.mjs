@@ -3,7 +3,7 @@ import { accessSync, constants, existsSync, realpathSync, statSync, unlinkSync }
 import { promisify } from 'node:util';
 import { execFile, spawn } from 'node:child_process';
 import { open, readFile, readdir, mkdir, unlink, chmod, rename, stat, writeFile } from 'node:fs/promises';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, posix, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { Remote, remotePaths } from './remote.mjs';
@@ -52,12 +52,35 @@ export async function codeVersion(dir = root) {
 }
 
 /** A response's log line; a refusal the App expects, as of optional visualization setup, is no error. */
-export function responseLine(req, err, res) {
+/**
+ * The kind of place a file request names, for the log: which part of the state directory, how deep in the visualization
+ * folders, the App's workspaces, or elsewhere; never the path itself.
+ */
+export function pathKind(path, { stateDir, home }) {
+  if (typeof path !== 'string') return;
+  if (!path.startsWith('/')) return 'relative';
+  // A path in another shape than its normal one, a single trailing slash aside, is not placed by its segments.
+  if (posix.normalize(path) !== path) return 'unnormalized';
+  const slash = path.length > 1 && path.endsWith('/') ? '/' : '', parts = path.split('/').filter(Boolean);
+  const under = root => { const r = root.split('/').filter(Boolean); return r.every((x, i) => parts[i] === x) ? parts.slice(r.length) : undefined; };
+  const inState = under(stateDir), inWorkspaces = under(`${home}/.codex-workspaces`);
+  if (inState) {
+    if (!inState.length) return `state${slash}`;
+    if (inState[0] === 'visualizations') return `vis/${inState.length}${slash}`;
+    return `state/${/^[a-z][a-z0-9._-]{0,39}$/.test(inState[0]) ? inState[0] : 'other'}`;
+  }
+  if (inWorkspaces) return `workspaces/${inWorkspaces.length}${slash}`;
+  if (under(`${home}/.codex`)) return 'dot-codex';
+  return 'other';
+}
+
+export function responseLine(req, err, res, places) {
   const tid = req.params?.threadId ?? res?.thread?.id;
   // A file request's message may name what it read; its kind of path stands in for it.
   const said = [-32601, -32602].includes(err?.code) && !(String(req.method).startsWith('fs/') && err.reason);
   const outcome = !err ? 'ok' : err.expected ? 'refused' : `error:${err.code ?? -32000}${said ? ` ${err.message}` : ''}`;
-  return `${new Date().toISOString()} ${req.method} ${outcome}${typeof tid === 'string' && /^[0-9a-f-]{36}$/i.test(tid) ? ` thread:${tid}` : ''}${err?.reason ? ` reason:${err.reason}` : ''}`;
+  const kind = places && String(req.method).startsWith('fs/') ? pathKind(req.method === 'fs/copy' ? req.params?.sourcePath : req.params?.path, places) : undefined;
+  return `${new Date().toISOString()} ${req.method} ${outcome}${typeof tid === 'string' && /^[0-9a-f-]{36}$/i.test(tid) ? ` thread:${tid}` : ''}${err?.reason ? ` reason:${err.reason}` : ''}${kind ? ` path:${kind}` : ''}`;
 }
 
 export function createRetirement({ initial, current = codeVersion, runtimeExists = () => existsSync(process.execPath), idle, loads, handover, log = () => {}, intervalMs = 1000 }) {
@@ -191,7 +214,7 @@ export async function serve({ auto = false } = {}) {
   const log = msg => console.error(`${new Date().toISOString()} daemon pid:${process.pid} version:${code} ${msg}`);
   log(`sessions ${hosted ? 'pi-agents hosts' : 'pi'}`);
   const sessions = new Sessions({ hosted: hosted ? { command: 'pi-agents' } : undefined });
-  const protocol = new Protocol({ sessions, cwd: process.env.HOME, stateDir: p.state, onResponse: (req, err, res) => console.error(responseLine(req, err, res)) });
+  const protocol = new Protocol({ sessions, cwd: process.env.HOME, stateDir: p.state, onResponse: (req, err, res) => console.error(responseLine(req, err, res, { stateDir: p.state, home: process.env.HOME })) });
   let requests = 0, server, running, stopping, handingOver = false, stopRequested = false, onSignal, retire = async () => false;
   const pairings = new Map();
   const remote = new Remote({

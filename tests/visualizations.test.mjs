@@ -169,3 +169,23 @@ test("a lookup the watched catalog answers spends no rescan, so one after the ca
 	protocol.catalog.delete(thread.id); protocol.catalogStale = true;
 	assert.equal((await client.request('fs/getMetadata', { path: join(dir, 'chart-one.html') })).isFile, true);
 });
+
+test('a file request is logged with the kind of path it named, never the path', () => {
+  const at = { stateDir: '/s/codex-remote', home: '/h' };
+  const line = path => responseLine({ method: 'fs/getMetadata', params: { path } }, null, {}, at).replace(/^\S+ /, '');
+  const id = '01a1a514-c53a-75ff-9e6d-9962d45e18c1';
+  assert.deepEqual([
+    '/s/codex-remote', '/s/codex-remote/visualizations/2026/11/04', `/s/codex-remote/visualizations/2026/11/04/${id}/`,
+    `/s/codex-remote/visualizations/2026/11/04/${id}/a.html`, '/s/codex-remote/plugins/x', '/s/codex-remote/Some Name/x',
+    '/h/.codex-workspaces/instances/abc/visualizations', '/h/.codex/config.toml', '/h/project/a.txt', 'relative', undefined, '/s/codex-remote/visualizations/../../x', '/s//codex-remote', '/s/codex-remote2/x', '//', '/s/codex-remote//',
+  ].map(line), [
+    'fs/getMetadata ok path:state', 'fs/getMetadata ok path:vis/4', 'fs/getMetadata ok path:vis/5/', 'fs/getMetadata ok path:vis/6',
+    'fs/getMetadata ok path:state/plugins', 'fs/getMetadata ok path:state/other', 'fs/getMetadata ok path:workspaces/3',
+    'fs/getMetadata ok path:dot-codex', 'fs/getMetadata ok path:other', 'fs/getMetadata ok path:relative', 'fs/getMetadata ok',
+    'fs/getMetadata ok path:unnormalized', 'fs/getMetadata ok path:unnormalized', 'fs/getMetadata ok path:other',
+    'fs/getMetadata ok path:unnormalized', 'fs/getMetadata ok path:unnormalized',
+  ]);
+  assert.match(responseLine({ method: 'fs/copy', params: { sourcePath: '/s/codex-remote/x', destinationPath: '/h/y', path: '/h/z' } }, null, {}, at), / path:state\/x$/);
+  // Without the places, as before.
+  assert.equal(responseLine({ method: 'fs/getMetadata', params: { path: '/h/x' } }, null, {}).replace(/^\S+ /, ''), 'fs/getMetadata ok');
+});
