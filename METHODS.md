@@ -39,7 +39,7 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | Methods | Status | Limits and behavior |
 | --- | --- | --- |
 | `thread/shellCommand` | implemented | Pi `!` command: runs Pi user_bash hooks without a sandbox and adds the output to the session context |
-| `command/exec`, `command/exec/write`, `command/exec/terminate` | implemented | Official Codex Seatbelt sandbox via `codex sandbox`; readOnly or workspaceWrite only, no network, no PTY |
+| `command/exec`, `command/exec/write`, `command/exec/terminate` | implemented | Official Codex Seatbelt sandbox via `codex sandbox`, with process/spawn's read limits; readOnly or workspaceWrite only, no network, no PTY |
 | `thread/backgroundTerminals/list` | empty | Pi has no background terminal registry |
 | `process/spawn`, `process/writeStdin`, `process/kill` | implemented | Commands run in Codex's read-only Seatbelt sandbox (no network; no reads of credential files or Codex Remote's state; no writes) in a folder `fs/getMetadata` answers; `cat <file>` from `/` reads as `fs/readFile`; no PTY; For processes Codex Remote runs |
 | `thread/backgroundTerminals/*`, `command/exec/resize`, `process/resizePty` | unimplemented |  |

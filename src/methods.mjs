@@ -70,7 +70,7 @@ export const methodStatus = {
   'mcpServerStatus/list': ['implemented', 'Empty unless the MCP Apps switch is on (README); then only the server pi, without tools'],
   'mcpServer/resource/read': ['implemented', 'Only with the MCP Apps switch on (README), otherwise -32601: a visual of the server pi, read from the conversation\'s visualization folder as fs/readFile reads it'],
   'experimentalFeature/list': ['empty'],
-  'command/exec': ['implemented', 'Official Codex Seatbelt sandbox via `codex sandbox`; readOnly or workspaceWrite only, no network, no PTY'],
+  'command/exec': ['implemented', 'Official Codex Seatbelt sandbox via `codex sandbox`, with process/spawn\'s read limits; readOnly or workspaceWrite only, no network, no PTY'],
   'command/exec/write': ['implemented'],
   'command/exec/terminate': ['implemented'],
 };

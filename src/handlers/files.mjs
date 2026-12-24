@@ -150,6 +150,8 @@ async function withFile(filePath, stateDir, fn, dirFn) {
     const info = await handle.stat();
     if (!info.isFile()) throw because('not-file', invalid('Only regular files are accessible through Codex Remote.'));
     if (info.dev !== targetInfo.dev || info.ino !== targetInfo.ino) throw because('changed', invalid('File changed while opening.'));
+    // And its name still leads where it was checked, as a folder's does.
+    if (await realpath(filePath).catch(() => undefined) !== target) throw because('changed', invalid('File changed while opening.'));
     return await fn(handle, info, link.isSymbolicLink());
   } finally { await handle.close(); }
 }

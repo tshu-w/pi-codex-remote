@@ -5,7 +5,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { model, setup, stubProtocol, waitFor } from './harness.mjs';
+import { model, phone, setup, stubProtocol, waitFor } from './harness.mjs';
 
 test('command/exec runs the phone git checks inside the official Codex sandbox', { timeout: 60000 }, async t => {
   const f = await setup(t);
@@ -35,7 +35,7 @@ test('command/exec runs the phone git checks inside the official Codex sandbox',
 
   // Anonymous command/exec without timeout is tracked and killed on disconnect and protocol.close().
   const waitPid = () => waitFor(
-    () => [...protocol.execProcesses.values()].flatMap(map => [...map.values()])[0]?.child.pid,
+    () => [...protocol.execProcesses.values()].flatMap(map => [...map.values()])[0]?.child?.pid,
     'anonymous command/exec registered',
   );
   const onDisconnect = run(['sleep', '30'], { disableTimeout: true });
@@ -45,7 +45,9 @@ test('command/exec runs the phone git checks inside the official Codex sandbox',
   assert.equal(protocol.execProcesses.size, 0);
   assert.throws(() => process.kill(-disconnectPid, 0), { code: 'ESRCH' });
 
-  const onClose = run(['sleep', '30'], { disableTimeout: true });
+  // A connection gone takes no more commands: the next comes on another.
+  const again = phone(protocol);
+  const onClose = again.raw('command/exec', { command: ['sleep', '30'], cwd: f.cwd, disableTimeout: true });
   const closePid = await waitPid();
   await protocol.close();
   assert.notEqual((await onClose).result.exitCode, 0);

@@ -1,11 +1,9 @@
 import { spawn } from 'node:child_process';
-import { constants as fsConstants } from 'node:fs';
-import { access, realpath, stat } from 'node:fs/promises';
 import { constants } from 'node:os';
-import { basename, isAbsolute, join, posix } from 'node:path';
+import { basename, isAbsolute, posix } from 'node:path';
 import { invalid } from '../codex.mjs';
 import { filesHandlers } from './files.mjs';
-import { processControl, SANDBOX_PROFILE, sandboxHome } from './sandbox.mjs';
+import { processControl, sandboxCommand, sandboxFolder } from './sandbox.mjs';
 
 // A spawn that does not start. Never -32601: the App takes that for "this connection cannot spawn" and stops asking.
 const refused = miss => Object.assign(new Error('Codex Remote does not run this command.'), { code: -32000, reason: `spawn-${miss}` });
@@ -15,13 +13,6 @@ const normal = path => typeof path === 'string' && path.length <= 4096 && isAbso
 // The programs commands find unless the App names its own: the developer tools', Homebrew's, the system's, whose git only
 // asks for the developer tools when they are missing.
 const PATH = '/Library/Developer/CommandLineTools/usr/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin';
-// Codex, where the daemon's own PATH finds it now (an update may move it), started with an environment of ours alone:
-// the App's reaches only the command, inside the sandbox.
-async function codex() {
-  for (const f of (process.env.PATH ?? '').split(':').filter(d => isAbsolute(d)).map(d => join(d, 'codex'))) {
-    if (await access(f, fsConstants.X_OK).then(() => stat(f), () => undefined).then(s => s?.isFile(), () => false)) return f;
-  }
-}
 const envName = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const plain = s => !s.includes('\0');
 // What a process may write and how long it may run, whatever it asks.
@@ -90,32 +81,20 @@ async function startChild(p, emit, entry) {
 }
 
 async function startRun(p, emit, entry, release) {
-  const state = await realpath(this.stateDir).catch(() => this.stateDir);
-  const folder = async path => !this.attachments.owns(path, emit) && !this.previews.contains(path)
-    && (await filesHandlers['fs/getMetadata'].call(this, { path }, emit).catch(() => undefined))?.isDirectory === true;
-  const cwd = await folder(p.cwd) ? await realpath(p.cwd).catch(() => undefined) : undefined;
-  if (!cwd || !(await folder(cwd)) || cwd === state || cwd.startsWith(`${state}/`)) throw refused('cwd');
-  const program = await codex();
-  if (!program) throw refused('start');
-  const home = await sandboxHome(this.stateDir).catch(() => undefined);
-  if (!home) throw refused('start');
-  const handle = p.processHandle;
-  // A connection gone, or a daemon closing, while the folder was checked, takes no process.
-  if (this.queueClosing || this.spawnGone.has(emit) || this.spawnProcesses.get(emit)?.get(handle) !== entry) throw refused('start');
-  // The launcher runs before the sandbox does: from a folder of ours, finding programs only where the daemon's PATH names
-  // a place in full.
-  const launcher = { PATH: (process.env.PATH ?? '').split(':').filter(d => isAbsolute(d)).join(':'), HOME: process.env.HOME ?? '/', CODEX_HOME: home };
-  if (process.env.XDG_CACHE_HOME) launcher.XDG_CACHE_HOME = process.env.XDG_CACHE_HOME;
+  const cwd = await sandboxFolder(this, emit, p.cwd);
+  if (!cwd) throw refused('cwd');
   // The App's PATH too, as Codex takes it: inside the sandbox, where what it finds runs.
   const env = Object.assign(Object.create(null), { PATH, HOME: process.env.HOME ?? '/' });
   for (const [k, v] of Object.entries(p.env ?? {})) v === null ? delete env[k] : (env[k] = v);
+  const run = await sandboxCommand(this.stateDir, { cwd, command: p.command, env });
+  if (!run) throw refused('start');
+  const handle = p.processHandle;
+  // A connection gone, or a daemon closing, while the folder was checked, takes no process.
+  if (this.queueClosing || this.spawnGone.has(emit) || this.spawnProcesses.get(emit)?.get(handle) !== entry) throw refused('start');
   const streamIn = p.streamStdin === true;
   let child;
-  try {
-    child = spawn(program, ['sandbox', '-P', SANDBOX_PROFILE, '-C', cwd, '--', '/usr/bin/env', '-i', ...Object.entries(env).map(([k, v]) => `${k}=${v}`), ...p.command], {
-      cwd: home, env: launcher, detached: true, stdio: [streamIn ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-    });
-  } catch { throw refused('start'); }
+  try { child = spawn(run.program, run.args, { ...run.options, detached: true, stdio: [streamIn ? 'pipe' : 'ignore', 'pipe', 'pipe'] }); }
+  catch { throw refused('start'); }
   const label = labelOf(p.command);
   let exited = false, failed = false, drainTimedOut = false;
   // Only while the group is surely ours: until its leader has exited, as the callback of that exit, which Node reaps it
