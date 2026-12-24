@@ -120,6 +120,24 @@ export function modelIdentity(key) {
   catch { throw invalid('Choose a provider-qualified Pi model from model/list.'); }
 }
 
+/**
+ * The App's text elements of a user message (as the placeholder by which it shows what a visualization sent), kept to show
+ * the message again as the App sent it: those of its one text item, when well formed and at most 64 KiB.
+ */
+export function textElementsOf(input) {
+  const texts = Array.isArray(input) ? input.filter(i => i?.type === 'text') : [];
+  const els = texts.length === 1 ? texts[0].text_elements : undefined;
+  if (!Array.isArray(els) || !els.length || els.length > 64 || typeof texts[0].text !== 'string') return;
+  // The size first, before anything is copied.
+  if (els.reduce((n, e) => n + (typeof e?.placeholder === 'string' ? Buffer.byteLength(e.placeholder) : 0), 0) > 60 * 1024) return;
+  const size = Buffer.byteLength(texts[0].text);
+  const ok = els.every(e => e && Number.isSafeInteger(e.byteRange?.start) && Number.isSafeInteger(e.byteRange?.end) && e.byteRange.start >= 0 && e.byteRange.end >= e.byteRange.start && e.byteRange.end <= size
+    && (e.placeholder == null || typeof e.placeholder === 'string'));
+  if (!ok) return;
+  const kept = els.map(e => ({ byteRange: { start: e.byteRange.start, end: e.byteRange.end }, placeholder: e.placeholder ?? null }));
+  return Buffer.byteLength(JSON.stringify(kept)) <= 64 * 1024 ? kept : undefined;
+}
+
 export function inputPrompt(input = [], attachments, owner) {
   if (!Array.isArray(input)) throw invalid('input must be an array.');
   const text = [], images = [];

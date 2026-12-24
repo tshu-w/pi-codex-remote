@@ -6,11 +6,59 @@ import { historyPath, readEntriesFrom, readFirstUserText, readHeader, sessionSet
 import { forkCommand } from '../fork-command.mjs';
 import { removeVisualizations } from './files.mjs';
 import { copyVisualizations } from '../visualize.mjs';
-import { injectCommand, injectedType } from '../inject-command.mjs';
+import { injectCommand, injectContentCommand, injectedType } from '../inject-command.mjs';
 import { revertCommand, revertEntryType } from '../revert-command.mjs';
 import { modelKey, invalid, reqStr, applyEffort, selectModel, workspaceSettings, executionSettings, providerSettings, modelIdentity } from '../codex.mjs';
 import { offsetPage, historyCursor, historyPage, pageLimit, turnView } from '../pages.mjs';
 import { matches, sliceScalars } from './history.mjs';
+
+const imageUrl = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/]+={0,2})$/;
+/**
+ * What thread/inject_items adds, as Pi message content, or undefined: user messages of text, or the App's report of what a
+ * visualization sent (a call of `untrusted_input` and its output), which the model gets marked as untrusted input from it,
+ * as the App frames it, with its images.
+ */
+export function injectedContent(items) {
+  if (!Array.isArray(items) || !items.length) return;
+  // Budgets charged before any parse or decode: 1 MiB of text, 10 images of 20 MiB together.
+  let textLeft = 1024 * 1024, imagesLeft = 10, bytesLeft = 20 * 1024 * 1024;
+  const out = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item?.type === 'message' && item.role === 'user' && Array.isArray(item.content) && item.content.length && item.content.every(c => c?.type === 'input_text' && typeof c.text === 'string')) {
+      if ((textLeft -= item.content.reduce((n, c) => n + Buffer.byteLength(c.text), 0)) < 0) return;
+      out.push({ type: 'text', text: item.content.map(c => c.text).join('\n') });
+      continue;
+    }
+    const output = items[i + 1];
+    if (item?.type !== 'function_call' || item.name !== 'untrusted_input' || typeof item.call_id !== 'string' || output?.type !== 'function_call_output' || output.call_id !== item.call_id || !Array.isArray(output.output)) return;
+    const payloads = [], images = [];
+    for (const part of output.output) {
+      if (part?.type === 'input_text' && typeof part.text === 'string') {
+        if ((textLeft -= Buffer.byteLength(part.text)) < 0) return;
+        let payload;
+        try { payload = JSON.parse(part.text); } catch { return; }
+        // From a visualization only: what other apps send is not taken.
+        if (!payload || typeof payload !== 'object' || (payload.kind === 'message' ? payload.source !== 'visualization' : payload.kind !== 'context')) return;
+        // No `<` of its own, so that only the tags around it are tags.
+        payloads.push(part.text.replace(/</g, '\\u003c'));
+      } else if (part?.type === 'input_image' && typeof part.image_url === 'string') {
+        const m = imageUrl.exec(part.image_url);
+        if (!m || --imagesLeft < 0 || (bytesLeft -= Math.floor(m[2].length * 3 / 4)) < 0) return;
+        const bytes = Buffer.from(m[2], 'base64');
+        if (!m || !bytes.length || bytes.toString('base64').replace(/=+$/, '') !== m[2].replace(/=+$/, '')) return;
+        images.push({ type: 'image', data: m[2], mimeType: m[1] });
+      } else return;
+    }
+    if (!payloads.length) return;
+    // Its images inside the tag too, as part of what it sent.
+    out.push({ type: 'text', text: `<untrusted-input source="visualization">\n${payloads.join('\n')}${images.length ? '' : '\n</untrusted-input>'}` }, ...images, ...(images.length ? [{ type: 'text', text: '</untrusted-input>' }] : []));
+    i++;
+  }
+  // And what the model gets, escapes, separators, and tags included: at most 2 MiB of text.
+  if (out.reduce((n, c) => n + (c.type === 'text' ? Buffer.byteLength(c.text) : 0), 0) > 2 * 1024 * 1024) return;
+  return out;
+}
 
 // A time-ordered ID, as Pi gives its sessions: the App dates a thread's visualizations by it.
 const uuidv7 = () => {
@@ -289,11 +337,9 @@ export const threadsHandlers = {
   /** User message items the model sees from the next turn on, as the App copies a Side Chat's context in; not shown as turns. */
   async 'thread/inject_items'(p) {
     reqStr(p.threadId, 'threadId');
-    const texts = Array.isArray(p.items) && p.items.length ? p.items.map(item => {
-      const parts = item?.type === 'message' && item.role === 'user' && Array.isArray(item.content) ? item.content : [];
-      return parts.length && parts.every(c => c?.type === 'input_text' && typeof c.text === 'string') ? parts.map(c => c.text).join('\n') : undefined;
-    }) : [undefined];
-    if (texts.includes(undefined)) throw invalid('Codex Remote adds only user message items with input_text content.');
+    const content = injectedContent(p.items);
+    if (!content) throw invalid('Codex Remote adds only user message items with input_text content.');
+    const texts = content.filter(c => c.type === 'text').map(c => c.text);
     if (!this.meta.owned?.[p.threadId]) throw invalid('Externally created Pi sessions are read-only in Codex Remote. Fork before adding items.');
     // Pi writes a session file with its first message; items before it would not be kept.
     if (!this.catalog.has(p.threadId)) await this.discover();
@@ -301,18 +347,19 @@ export const threadsHandlers = {
     if (!record?.path || !(await stat(record.path).then(() => true, () => false))) throw invalid('Send a message in this thread before adding items.');
     const rpc = await this.rpc(p.threadId);
     if (this.active.has(p.threadId) || rpc.state.isStreaming || rpc.state.isCompacting || rpc.state.pendingMessageCount > 0) throw invalid('Wait for Pi to finish active work, compaction, and queued messages before adding items.');
-    if (!(await rpc.request('get_commands')).commands.some(c => c.name === injectCommand && c.source === 'extension')) throw invalid('The Codex Remote item command is unavailable. Reload the Codex Remote RPC extension before adding items.');
+    const command = texts.length !== content.length ? injectContentCommand : injectCommand;
+    if (!(await rpc.request('get_commands')).commands.some(c => c.name === command && c.source === 'extension')) throw invalid('The Codex Remote item command is unavailable. Reload the Codex Remote RPC extension before adding items.');
     // What Pi appends is read from the file's tail alone, through a handle opened before, which a rename leaves valid.
     const handle = await open(rpc.sessionFile, 'r'), offset = (await handle.stat()).size;
     const operationId = randomUUID(); let commandError;
-    const unsub = rpc.onEvent(e => { if (e.type === 'extension_error' && e.extensionPath === `command:${injectCommand}`) commandError = e.error; });
+    const unsub = rpc.onEvent(e => { if (e.type === 'extension_error' && e.extensionPath === `command:${command}`) commandError = e.error; });
     try {
-      const result = await rpc.request('prompt', { message: `/${injectCommand} ${JSON.stringify({ operationId, threadId: p.threadId, texts })}` });
+      const result = await rpc.request('prompt', { message: `/${command} ${JSON.stringify({ operationId, threadId: p.threadId, texts, ...(command === injectContentCommand && { content }) })}` });
       if (commandError) throw new Error(commandError);
       if (result?.disposition !== 'handled') throw new Error('Pi did not handle the Codex Remote item command.');
       const added = (await readEntriesFrom(handle, offset)).findLast(e => e.type === 'custom_message' && e.customType === injectedType && e.details?.operationId === operationId);
       if (added?.type !== 'custom_message' || added.customType !== injectedType || added.details?.operationId !== operationId
-        || JSON.stringify(added.content) !== JSON.stringify(texts.map(text => ({ type: 'text', text })))) throw new Error('Pi did not add the items.');
+        || JSON.stringify(added.content) !== JSON.stringify(content)) throw new Error('Pi did not add the items.');
     } finally { unsub(); await handle.close(); }
     return {};
   },

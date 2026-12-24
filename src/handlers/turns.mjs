@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { commandOutputDelta, noticeItems, toolItem, updateToolItem } from '../items.mjs';
-import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, messageUserLoadout, answerText } from '../codex.mjs';
+import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, textElementsOf, agentItem, textPhase, completedTextPhase, messageUserLoadout, answerText } from '../codex.mjs';
 import { answered, canFoldQuietTurn, quietHost, summaryAnswers, turnView } from '../pages.mjs';
 import { remotePrompt } from '../via.mjs';
 import { activeBranch, runningAgents, sessionAgents } from '../history.mjs';
@@ -33,7 +33,7 @@ export const turnsHandlers = {
     this.subscribe(p.threadId, emit);
     const prompt = inputPrompt(p.input, this.attachments, emit);
     if (prompt.images?.length && !active.rpc.state.model?.input?.includes('image')) throw invalid('The selected Pi model does not support image input.');
-    const user = { clientId: p.clientUserMessageId ?? null, steer: true };
+    const user = { clientId: p.clientUserMessageId ?? null, steer: true, textElements: textElementsOf(p.input) };
     const owner = () => { for (let t = active; t; t = t.next) if (t.users.includes(user)) return t; return active; };
     const drop = () => { for (let t = active; t; t = t.next) { const i = t.users.indexOf(user); if (i >= 0) t.users.splice(i, 1); } };
     const steering = active.inputs.then(async () => {
@@ -243,7 +243,7 @@ export const turnsMethods = {
     } else if (!external) await this.applyRpcSettings(rpc, p.model, effort, { force: true });
     if (prompt.images?.length && !rpc.state.model?.input?.includes('image')) throw invalid('The selected Pi model does not support image input.');
     if (this.active.has(p.threadId)) throw invalid('Thread is already running. Use turn/steer.');
-    const initialUser = { clientId: p.clientUserMessageId ?? null };
+    const initialUser = { clientId: p.clientUserMessageId ?? null, textElements: textElementsOf(p.input) };
     const active = this.startOperationTurn(rpc, undefined, turnId, { users: [initialUser], notify: false });
     if (split) {
       this.steerSplits.delete(p.threadId);
@@ -343,6 +343,8 @@ export const turnsMethods = {
     const map = (id, v) => {
       const prev = this.meta.entries[id];
       if (prev?.turnId && v.turnId && prev.turnId !== v.turnId) return;
+      // Text elements once kept stay, as a join after a reconnect does not have them.
+      if (prev?.textElements && !v.textElements) v = { ...v, textElements: prev.textElements };
       if (JSON.stringify(prev) !== JSON.stringify(v)) { this.meta.entries[id] = v; changed = true; }
     };
     for (const e of entries) {
@@ -358,7 +360,7 @@ export const turnsMethods = {
         for (const id of n?.ids ?? []) if (id !== n.id) map(e.id + id.slice(n.id.length), { itemId: id });
       }
       if (e.type !== 'message') continue;
-      if (e.message.role === 'user') { const u = (active.users[ui++] ??= { clientId: null }); u.itemId ??= e.id; map(e.id, { turnId: active.turn.id, clientId: u.clientId, itemId: u.itemId, ...(u.steer ? { steer: true } : {}) }); }
+      if (e.message.role === 'user') { const u = (active.users[ui++] ??= { clientId: null }); u.itemId ??= e.id; map(e.id, { turnId: active.turn.id, clientId: u.clientId, itemId: u.itemId, ...(u.textElements && { textElements: u.textElements }), ...(u.steer ? { steer: true } : {}) }); }
       else if (e.message.role === 'assistant') for (const [i, item] of active.messages[mi++] ?? []) map(`${e.id}:${i}`, { itemId: item.id });
       else if (e.message.role === 'bashExecution') { const s = active.shells?.[si++]; if (s) map(e.id, active.kind === 'shell' ? { itemId: s.id, turnId: active.turn.id } : { itemId: s.id }); }
     }
@@ -374,7 +376,7 @@ export const turnsMethods = {
       if (!m || m.turnId !== active.turn.id || active.completed.has(m.itemId)) continue;
       this.showTurn(active);
       active.quiet = false;
-      this.emitItem(active, Object.assign(this.history.projectTurns([e], { senderThreadId: active.rpc.id })[0].items[0], { id: m.itemId, clientId: m.clientId }));
+      this.emitItem(active, Object.assign(this.history.projectTurns([e], { entryMappings: { [e.id]: m }, senderThreadId: active.rpc.id })[0].items[0], { id: m.itemId, clientId: m.clientId }));
     }
     return changed;
   },
@@ -519,7 +521,7 @@ export const turnsMethods = {
         const priorEntries = new Set(entries.slice(0, first).map(e => e.id));
         for (const e of own) {
           const m = this.meta.entries[e.id];
-          if (e.message?.role === 'user') { const u = { clientId: m?.clientId ?? null, itemId: m?.itemId ?? e.id, steer: m?.steer }; users.push(u); completed.add(u.itemId); }
+          if (e.message?.role === 'user') { const u = { clientId: m?.clientId ?? null, itemId: m?.itemId ?? e.id, steer: m?.steer, textElements: m?.textElements }; users.push(u); completed.add(u.itemId); }
           if (e.message?.role === 'assistant') {
             messages.push(new Map());
             for (const b of e.message.content ?? []) if (b.type === 'toolCall') toolCalls.set(b.id, { name: b.name, args: b.arguments, namespace: b.namespace ?? null });
@@ -921,7 +923,7 @@ export const turnsMethods = {
         const idx = active.observedUsers ?? 0; active.observedUsers = idx + 1;
         const user = (active.users[idx] ??= { clientId: null });
         user.itemId ??= randomUUID();
-        if (!active.completed.has(user.itemId)) this.emitItem(active, Object.assign(this.history.projectTurns([{ type: 'message', id: user.itemId, timestamp: new Date().toISOString(), message: msg }], { senderThreadId: rpc.id })[0].items[0], { clientId: user.clientId }));
+        if (!active.completed.has(user.itemId)) this.emitItem(active, Object.assign(this.history.projectTurns([{ type: 'message', id: user.itemId, timestamp: new Date().toISOString(), message: msg }], { entryMappings: user.textElements ? { [user.itemId]: { textElements: user.textElements } } : {}, senderThreadId: rpc.id })[0].items[0], { clientId: user.clientId }));
       } else if (msg.role === 'custom' && msg.display) {
         const id = randomUUID();
         (active.notices ??= []).push({ id, ids: [id, ...Array.from({ length: (msg.details?.results?.length ?? 0) - 1 }, (_, i) => `${id}:${i + 1}`)], ...(steerNotice ? { steer: true } : {}) });

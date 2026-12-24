@@ -384,7 +384,10 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
     if (role === 'user') {
       // Answers after a user message, as to a steer, follow it in their own item; the turn still has answered.
       answerItem = undefined;
-      turn.items.push({ type: 'userMessage', id: entry.id, clientId: clientIds[entry.id] ?? msg.clientId ?? null, content: userContent(msg.content, imageMapper) });
+      // As the App sent it: its text elements show what a visualization sent in its place.
+      const content = userContent(msg.content, imageMapper), els = mapping?.textElements, first = content.find(c => c.type === 'text');
+      if (els && first) first.text_elements = els;
+      turn.items.push({ type: 'userMessage', id: entry.id, clientId: clientIds[entry.id] ?? msg.clientId ?? null, content });
     } else if (role === 'assistant') {
       const lastText = (msg.content ?? []).findLastIndex(b => b.type === 'text');
       for (const [bi, b] of (msg.content ?? []).entries()) {
