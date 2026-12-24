@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { createServer } from 'node:net';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { join } from 'node:path';
 import { setImmediate as drain } from 'node:timers/promises';
@@ -720,4 +720,27 @@ test('control allows 180s for pair while keeping 35s for other commands', async 
 
   t.mock.timers.tick(1);
   await assert.rejects(pairReq, /control request timed out/);
+});
+
+test('a session says in its live-session record that it takes the App mark out, and stops saying so on reload', async t => {
+  const dir = await temporary(t), before = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = dir;
+  t.after(() => { if (before === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = before; });
+  const { handlers } = register(await loadExtension(t));
+  const sessionFile = join(dir, 's.jsonl');
+  await writeFile(sessionFile, '');
+  const ctx = { mode: 'tui', ui: { notify: () => {} }, sessionManager: { getSessionFile: () => sessionFile, getSessionId: () => 'session' } };
+  const record = async () => JSON.parse(await readFile(join(dir, 'pi/codex-remote/live-sessions', (await readdir(join(dir, 'pi/codex-remote/live-sessions')))[0]), 'utf8'));
+  for (const handler of handlers.get('session_start')) await handler({}, ctx);
+  assert.equal((await record()).via, 1);
+  for (const handler of handlers.get('session_shutdown')) await handler({ reason: 'reload' }, ctx);
+  assert.equal((await record()).via, undefined);
+});
+
+test('input typed in Pi, as an App message taken back from the queue and sent again, goes without the App mark', async t => {
+  const { handlers } = register(await loadExtension(t));
+  const [input] = handlers.get('input');
+  const { SENTINEL } = await import('../src/via.mjs');
+  assert.deepEqual(await input({ type: 'input', text: `taken back ${SENTINEL} and edited`, source: 'interactive' }, {}), { action: 'transform', text: 'taken back and edited', images: undefined });
+  assert.equal(await input({ type: 'input', text: 'plain', source: 'interactive' }, {}), undefined);
 });

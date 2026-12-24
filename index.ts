@@ -10,6 +10,7 @@ import { registerInjectCommand } from "./src/inject-command.mjs";
 import { registerRevertCommand } from "./src/revert-command.mjs";
 import * as files from "./src/handlers/files.mjs";
 import { saveVisualization, VISUALIZE_DESCRIPTION, VISUALIZE_TOOL } from "./src/visualize.mjs";
+import { takeMark, unmarked, VIA, wrapForModel } from "./src/via.mjs";
 
 const version = codeVersion().then(value => ({ value }), error => ({ error }));
 const actions = [
@@ -43,7 +44,8 @@ export default function codexRemote(pi: ExtensionAPI) {
     if (existsSync(p.enabled) && existsSync(p.socket)) void control("settingsChanged", p, { sessionId: ctx.sessionManager.getSessionId() }).catch(() => {});
   });
   pi.on("session_start", (_e, ctx) => {
-    liveSessions.register({ sessionFile: ctx.sessionManager.getSessionFile(), sessionId: ctx.sessionManager.getSessionId() });
+    // The record also says that this extension takes the App's mark out of user messages.
+    liveSessions.register({ sessionFile: ctx.sessionManager.getSessionFile(), sessionId: ctx.sessionManager.getSessionId(), via: 1 });
     if (ctx.mode === "rpc" && process.env.PI_CODEX_REMOTE_RPC === "1") {
       ctx.ui.setStatus("codex-remote-model-scope", JSON.stringify(ctx.scopedModels.map(({ model }) => ({ provider: model.provider, id: model.id }))));
       const { defaultThinkingLevel, modelThinkingLevels } = pi.getSettings() as { defaultThinkingLevel?: string; modelThinkingLevels?: Record<string, string> };
@@ -57,8 +59,18 @@ export default function codexRemote(pi: ExtensionAPI) {
       })().catch((e: Error) => { if (ctx.mode === "tui") ctx.ui.notify(`Codex Remote did not start: ${e.message}`, "warning"); });
     }
   });
-  pi.on("session_shutdown", e => liveSessions.shutdown(e.reason));
+  pi.on("session_shutdown", (e, ctx) => {
+    // A reload may come back without this extension: until it registers again, the record says nothing of the mark.
+    if (e.reason === "reload") liveSessions.register({ sessionFile: ctx.sessionManager.getSessionFile(), sessionId: ctx.sessionManager.getSessionId() });
+    liveSessions.shutdown(e.reason);
+  });
+  // A user message from the App arrives marked; the mark comes out before Pi stores or shows it, and stays on the
+  // message, which the model sees in a <user-message> tag. The live-session record says this Pi takes it out.
+  pi.on("message_start", e => takeMark(e.message));
+  pi.on("context", e => e.messages.some(m => (m as { via?: unknown }).via === VIA) ? { messages: e.messages.map(wrapForModel) } : undefined);
   pi.on("input", async (e, ctx) => {
+    const own = e.source === "rpc" ? undefined : unmarked(e.text);
+    if (own !== undefined) return { action: "transform", text: own, images: e.images };
     if (e.source !== "rpc" || !e.images?.length || pi.getSettings().images?.autoResize === false) return;
     for (const img of e.images) {
       if (!await resizeImage(Buffer.from(img.data, "base64"), img.mimeType, ctx.model?.inputLimits?.images?.resize).catch(() => null)) {

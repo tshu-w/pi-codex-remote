@@ -4,10 +4,13 @@ import { join } from 'node:path';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 
-const text = content => typeof content === 'string' ? content : content.filter(b => b.type === 'text').map(b => b.text).join('');
+// What the model sees, and the words in it: a message from the App comes in a <user-message> tag.
+const seen = content => typeof content === 'string' ? content : content.filter(b => b.type === 'text').map(b => b.text).join('');
+const text = content => seen(content).replace(/^<user-message via="codex-remote">\n([\s\S]*)\n<\/user-message>$/, '$1');
 
 export default function (pi) {
   let release;
+  pi.registerCommand('fixture-args', { description: 'Record its arguments', handler: async args => { appendFileSync(process.env.FIXTURE_CALLS, `${JSON.stringify({ command: 'fixture-args', args })}\n`); } });
   pi.registerCommand('fixture-release', { description: 'Release a held reply', handler: async () => release?.() });
   // Like pi-exec, a background command's result that starts a turn.
   pi.registerCommand('fixture-notify', { description: 'Deliver a bash result', handler: async command => pi.sendMessage({
@@ -24,7 +27,8 @@ export default function (pi) {
   // Like an extension that finishes work as Pi settles, a reply to "settle-slow" keeps Pi settling for 1.5 seconds.
   let slowSettle = false;
   pi.on('agent_settled', async () => { if (slowSettle) { slowSettle = false; await new Promise(resolve => setTimeout(resolve, 1500)); } });
-  pi.on('input', event => { if (event.text === 'settle-slow') slowSettle = true; });
+  // A message from the App still holds its mark here (src/via.mjs).
+  pi.on('input', event => { if (event.text.replace(/ \u2063\u200b\u2063\u200b\u2063$/, '') === 'settle-slow') slowSettle = true; });
   // Children outlive this Pi process, which Remote releases after each turn.
   const childrenFile = process.env.FIXTURE_CALLS + '.children.json';
   const children = new Map(existsSync(childrenFile) ? JSON.parse(readFileSync(childrenFile, 'utf8')) : []);
@@ -121,7 +125,7 @@ export default function (pi) {
           unsigned = text(users.at(-1).content).startsWith('unsigned ');
           const prompt = text(users.at(-1).content).replace(/^unsigned /, '');
           const images = users.flatMap(value => typeof value.content === 'string' ? [] : value.content.filter(b => b.type === 'image'));
-          appendFileSync(process.env.FIXTURE_CALLS, JSON.stringify({ prompt, images: images.map(image => image.data), system: JSON.stringify([context.systemPrompt, ...context.messages.filter(value => value.role === "system")]) }) + "\n");
+          appendFileSync(process.env.FIXTURE_CALLS, JSON.stringify({ prompt, users: users.map(value => seen(value.content)), images: images.map(image => image.data), system: JSON.stringify([context.systemPrompt, ...context.messages.filter(value => value.role === "system")]) }) + "\n");
           const result = context.messages.slice(last + 1).find(value => value.role === 'toolResult');
           const [tool, ...rest] = prompt.split(' ');
           push({ type: 'start', partial: message });

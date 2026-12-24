@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { commandOutputDelta, noticeItems, toolItem, updateToolItem } from '../items.mjs';
 import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, messageUserLoadout, answerText } from '../codex.mjs';
 import { answered, canFoldQuietTurn, quietHost, summaryAnswers, turnView } from '../pages.mjs';
+import { remotePrompt } from '../via.mjs';
 import { activeBranch, runningAgents, sessionAgents } from '../history.mjs';
+
 
 function normalizeTurnParams(p) {
   p = { ...p, additionalContext: undefined };
@@ -54,7 +56,8 @@ export const turnsHandlers = {
       if (idlePrompt && active.rpc.state.pendingMessageCount > 0) throw invalidRequest('no active turn to steer');
       active.users.push(user);
       try {
-        const res = idlePrompt ? await active.rpc.request('prompt', { ...prompt, streamingBehavior: 'steer' }) : await active.rpc.request('steer', prompt);
+        const sent = remotePrompt(active.rpc, prompt);
+        const res = idlePrompt ? await active.rpc.request('prompt', { ...sent, streamingBehavior: 'steer' }) : await active.rpc.request('steer', sent);
         const target = owner();
         if (res?.disposition === 'handled' && (target.imageRejection || active.imageRejection)) {
           const msg = target.imageRejection || active.imageRejection;
@@ -264,7 +267,7 @@ export const turnsMethods = {
       if (split) active.preSendUsers = (active.preSendUserSeqs ?? []).filter(s => s > active.priorSeq).length;
       if (!useSteer) { active.awaitingSteerUser = false; if (split) active.startCapable = rpc.loadout?.capable; }
       active.sent = useSteer ? 'steer' : 'prompt';
-      const res = interrupted ? { disposition: 'handled' } : await rpc.request(useSteer ? 'steer' : 'prompt', prompt);
+      const res = interrupted ? { disposition: 'handled' } : await rpc.request(useSteer ? 'steer' : 'prompt', remotePrompt(rpc, prompt));
       if (interrupted) active.interrupted = true;
       if (res?.disposition === 'handled' && active.imageRejection) throw invalid(active.imageRejection);
       if (res?.disposition === 'handled') { active.awaitingSteerUser = false; dropInitial(); }
