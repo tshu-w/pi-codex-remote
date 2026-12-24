@@ -98,7 +98,7 @@ test('git that would write, run a program, reach a remote, or read outside the r
     [[...app, 'status'], { env: { ...appEnv, GIT_EXTERNAL_DIFF: 'sh' } }], [[...app, 'status'], { env: { ...appEnv, GIT_CONFIG_PARAMETERS: "'core.pager=sh'" } }],
     [[...app, 'status'], { env: { ...appEnv, GIT_TRACE2_EVENT: '/tmp/trace' } }],
     [[...app, 'status'], { cwd: 'repo' }], [[...app, 'status'], { cwd: `${repo}/` }], [[...app, 'status'], { cwd: dir }], [[...app, 'status'], { cwd: join(base, '.ssh') }],
-    [[...app, 'status'], { tty: true }], [[...app, 'status'], { cwd: marks }], [[...app, 'status'], { cwd: join(repo, '..') }],
+    [[...app, 'status'], { tty: true }],
     // Abbreviations git would take for the options above, and other ways to run or read something.
     [[...app, 'diff', '--out=/tmp/codex-remote-git-out']], [[...app, 'diff', '--ext']], [[...app, 'diff', '--no-ind', '/etc/hosts', 'f.txt']],
     [[...app, 'blame', '--cont', '/etc/hosts', '--', 'f.txt']], [[...app, 'log', '--format=%G?']], [[...app, 'log', '--pretty=%GS']],
@@ -141,9 +141,37 @@ test('a linked worktree reads its git folders only when they name each other bac
   git('worktree', 'add', '-q', '--detach', wt);
   const status = await spawn([...app, 'rev-parse', '--show-toplevel'], { cwd: wt });
   assert.deepEqual([status.exited.exitCode, status.stdout.trim().endsWith('/wt')], [0, true]);
-  // A .git file that names a folder that does not name it back gives no access.
+  // A .git file that names a folder that does not name it back gives no access: no git runs, and the answer is git's
+  // outside a repository.
   const other = join(base, 'other');
   await mkdir(other);
   await writeFile(join(other, '.git'), `gitdir: ${join(repo, '.git', 'worktrees', 'wt')}\n`);
-  assert.equal((await spawn([...app, 'rev-parse', '--show-toplevel'], { cwd: other })).response.error?.code, -32000);
+  const refusedLink = await spawn([...app, 'rev-parse', '--show-toplevel'], { cwd: other });
+  assert.deepEqual([refusedLink.response.result, refusedLink.exited.exitCode, refusedLink.stdout], [{}, 128, '']);
+});
+
+test('the App finds a repository from any folder, as git does, and a folder of none gets git\'s own answer', async t => {
+  const { repo, marks, spawn } = await fixture(t);
+  await mkdir(join(repo, 'sub', 'deep'), { recursive: true });
+  // The App's discovery (worker.js `aN`), in a folder below the top and in one of no repository.
+  const discovery = [...app, 'rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', '--absolute-git-dir', '--is-inside-work-tree'];
+  const below = await spawn(discovery, { cwd: join(repo, 'sub', 'deep'), timeoutMs: 5000 });
+  assert.equal(below.exited.exitCode, 0);
+  assert.match(below.stdout, /\/repo\n.*\/repo\/\.git\n.*\/repo\/\.git\ntrue\n$/s);
+  assert.equal((await spawn([...app, 'worktree', 'list', '--porcelain', '-z'], { cwd: join(repo, 'sub') })).exited.exitCode, 0);
+  for (const command of [discovery, [...app, 'worktree', 'list', '--porcelain', '-z'], [...app, 'status'], [...app, 'diff', '--stat']]) {
+    const none = await spawn(command, { cwd: marks, timeoutMs: 5000 });
+    assert.deepEqual([none.response.result, none.exited.exitCode, none.stdout], [{}, 128, ''], JSON.stringify(command.slice(7)));
+  }
+});
+
+test('git works on the repository checked for it, also under a folder whose name has a colon', async t => {
+  const { base, spawn } = await fixture(t);
+  const odd = join(base, 'a:b', 'r');
+  await mkdir(odd, { recursive: true });
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: odd });
+  await mkdir(join(odd, 'sub'));
+  const top = await spawn([...app, 'rev-parse', '--show-toplevel', '--absolute-git-dir'], { cwd: join(odd, 'sub') });
+  assert.equal(top.exited.exitCode, 0);
+  assert.match(top.stdout, /\/a:b\/r\n.*\/a:b\/r\/\.git\n$/s);
 });

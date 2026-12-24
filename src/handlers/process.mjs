@@ -1,10 +1,10 @@
 import { execFile, spawn } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
 import { constants } from 'node:os';
-import { isAbsolute, posix } from 'node:path';
+import { isAbsolute, join, posix } from 'node:path';
 import { invalid } from '../codex.mjs';
 import { filesHandlers } from './files.mjs';
-import { FORCED, filterOverrides, GIT_PROBE, gitEnv, gitOf, gitProfile, locateGit, repositoryFolders } from './git.mjs';
+import { FORCED, filterOverrides, GIT_PROBE, gitEnv, gitOf, gitProfile, locateGit, repositoryFolders, repositoryTop } from './git.mjs';
 
 // Any other command: the App takes -32601 for "this connection cannot spawn" and then reads nothing more by `cat`.
 const refused = miss => Object.assign(new Error('Codex Remote does not run this command.'), { code: -32000, reason: `spawn-${miss}` });
@@ -101,18 +101,24 @@ async function startChild(ask, p, emit, handles, handle) {
     const real = await folder(ask.cwd) ? await realpath(ask.cwd).catch(() => undefined) : undefined;
     if (!real || !(await folder(real))) throw refused('cwd');
     if (real === state || real.startsWith(`${state}/`)) throw refused('cwd');
-    // The top of a repository, which with its git folders is all of the user's that git reads.
-    const folders = repositoryFolders(real);
-    if (!folders || folders.some(f => f === state || f.startsWith(`${state}/`))) throw refused('cwd');
-    // Each a folder the file layer answers for, as the cwd is.
-    for (const f of folders.slice(1)) if (!(await folder(f))) throw refused('cwd');
+    // The repository git finds from there, the nearest folder up that holds `.git`: it and its git folders are all of the
+    // user's that git reads, each a folder the file layer answers for, outside the state directory. Where there is none,
+    // or it is not one of those, no git runs.
+    const outside = f => f !== state && !f.startsWith(`${state}/`);
+    const top = repositoryTop(real), found = top && await repositoryFolders(top, async f => outside(f) && (f === real || await folder(f)));
+    // Without one, every request is answered as git answers it outside a repository; git does not look on its own.
+    if (!found) return { synthetic: true };
+    const folders = found;
+    // Git is given this repository, checked above, rather than looking for one again.
+    const gitDir = folders.length === 1 ? join(top, '.git') : folders[1];
+    const bound = { ...ask.env, GIT_DIR: gitDir, GIT_COMMON_DIR: folders.length === 1 ? gitDir : folders[2], GIT_WORK_TREE: top };
     profile = gitProfile(located, state, folders);
     // The filter drivers its config names get no program, so that git reads files as they are; in the sandbox one would
     // not start, and git would fail. A read that fails, other than finding none, starts nothing.
-    const listing = await new Promise(resolve => execFile('/usr/bin/sandbox-exec', jail(...FORCED, 'config', '--null', '--name-only', '--get-regexp', '^filter[.]'), { cwd: real, env: ask.env, timeout: 10_000, maxBuffer: 1024 * 1024 }, (e, out) => resolve(!e ? String(out) : e.code === 1 && !String(out ?? '') ? '' : undefined)));
+    const listing = await new Promise(resolve => execFile('/usr/bin/sandbox-exec', jail(...FORCED, 'config', '--null', '--name-only', '--get-regexp', '^filter[.]'), { cwd: real, env: bound, timeout: 10_000, maxBuffer: 1024 * 1024 }, (e, out) => resolve(!e ? String(out) : e.code === 1 && !String(out ?? '') ? '' : undefined)));
     const filters = listing === undefined ? undefined : filterOverrides(listing);
     if (!filters) throw refused('filter');
-    args = [...filters, ...ask.git.args]; cwd = real; env = ask.env; label = `git ${ask.git.sub}`;
+    args = [...filters, ...ask.git.args]; cwd = real; env = bound; label = `git ${ask.git.sub}`;
   }
   // In its own process group, so that a stop ends it whole while it runs; never once it has closed.
   const child = spawn('/usr/bin/sandbox-exec', jail(...args), { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -166,12 +172,15 @@ export const processHandlers = {
     const handles = running.get(emit) ?? new Map(), handle = p.processHandle;
     if (handles.has(handle)) throw invalid('processHandle is already in use.');
     handles.set(handle, {}); running.set(emit, handles);
-    if (ask.git || ask.probe) {
-      try { await startChild.call(this, ask, p, emit, handles, handle); } catch (e) { handles.delete(handle); throw e; }
-      return {};
-    }
     let result;
-    try { result = await run.call(this, ask, emit); } catch (e) { handles.delete(handle); throw e; }
+    if (ask.git || ask.probe) {
+      let started;
+      try { started = await startChild.call(this, ask, p, emit, handles, handle); } catch (e) { handles.delete(handle); throw e; }
+      if (!started?.synthetic) return {};
+      result = { err: Buffer.from('fatal: not a git repository (or any of the parent directories): .git\n'), exitCode: 128 };
+    } else {
+      try { result = await run.call(this, ask, emit); } catch (e) { handles.delete(handle); throw e; }
+    }
     const stream = p.streamStdoutStderr === true;
     // Output held for the exit notification fits in one message: at most 10 MiB, as fs/readFile reads outside attachments.
     const cap = Math.min(p.outputBytesCap ?? Infinity, stream ? Infinity : 10 * 1024 * 1024), take = b => b.subarray(0, Math.min(b.length, cap));
@@ -184,7 +193,7 @@ export const processHandlers = {
           if (bytes.length || capped) this.emitDirect(emit, 'process/outputDelta', { processHandle: handle, stream: name, deltaBase64: bytes.toString('base64'), capReached: capped });
         }
         this.emitDirect(emit, 'process/exited', {
-          processHandle: handle, exitCode: result.err ? 1 : 0,
+          processHandle: handle, exitCode: result.exitCode ?? (result.err ? 1 : 0),
           stdout: stream ? '' : out.toString('utf8'), stderr: stream ? '' : err.toString('utf8'),
           stdoutCapReached: outCapped, stderrCapReached: errCapped,
         });

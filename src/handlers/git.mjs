@@ -189,21 +189,33 @@ function small(path) {
 /**
  * The folders of a repository git reads: its working tree (the folder, which holds `.git`) and, for a linked worktree,
  * the git folder its `.git` names and the common one that names, when each names the other back: the git folder lies in
- * the common one's `worktrees`, and its `gitdir` names this `.git`. Undefined for a folder that is no repository's top.
+ * the common one's `worktrees`, and its `gitdir` names this `.git`. A folder is read from only once `allowed` takes it.
+ * Undefined for a folder that is no repository's top, or one that names folders `allowed` does not take.
  */
-export function repositoryFolders(top) {
+export async function repositoryFolders(top, allowed = async () => true) {
+  if (!(await allowed(top))) return;
   let info;
   try { info = lstatSync(join(top, '.git')); } catch { return; }
   if (info.isDirectory()) return [top];
   const gitdir = /^gitdir: (.+)$/m.exec(small(join(top, '.git')) ?? '')?.[1]?.trim();
   if (!gitdir) return;
   try {
-    const dir = realpathSync(resolve(top, gitdir)), named = small(join(dir, 'commondir'))?.trim(), back = small(join(dir, 'gitdir'))?.trim();
+    const dir = realpathSync(resolve(top, gitdir));
+    if (!(await allowed(dir))) return;
+    const named = small(join(dir, 'commondir'))?.trim(), back = small(join(dir, 'gitdir'))?.trim();
     if (!named || !back) return;
     const common = realpathSync(isAbsolute(named) ? named : resolve(dir, named));
-    if (dirname(dir) !== join(common, 'worktrees') || realpathSync(resolve(dir, back)) !== join(top, '.git')) return;
+    if (dirname(dir) !== join(common, 'worktrees') || realpathSync(resolve(dir, back)) !== join(top, '.git') || !(await allowed(common))) return;
     return [top, dir, common];
   } catch { return; }
+}
+
+/** The nearest folder at or above `start` that holds `.git`, as git finds its repository; undefined when there is none. */
+export function repositoryTop(start) {
+  for (let d = start; ; d = dirname(d)) {
+    try { lstatSync(join(d, '.git')); return d; } catch {}
+    if (d === '/') return;
+  }
 }
 
 // The user's own git settings, where they really are: a file as itself, the git folder of XDG as a whole.
