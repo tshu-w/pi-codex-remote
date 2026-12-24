@@ -82,7 +82,11 @@ export function responseLine(req, err, res, places) {
   const file = req.method === 'fs/copy' ? req.params?.sourcePath : String(req.method).startsWith('fs/') ? req.params?.path
     : req.method === 'process/spawn' && req.params?.command?.[0] === 'cat' ? req.params.command[1] : undefined;
   const kind = places && file !== undefined ? pathKind(file, places) : undefined;
-  return `${new Date().toISOString()} ${req.method} ${outcome}${typeof tid === 'string' && /^[0-9a-f-]{36}$/i.test(tid) ? ` thread:${tid}` : ''}${err?.reason ? ` reason:${err.reason}` : ''}${kind ? ` path:${kind}` : ''}`;
+  // A git spawn, by its subcommand alone, when it is a plain word.
+  const c = req.method === 'process/spawn' && Array.isArray(req.params?.command) && req.params.command[0] === 'git' ? req.params.command : undefined;
+  let at = 1; while (c?.[at] === '-c') at += 2;
+  const git = c ? ` git:${/^[a-z][a-z-]{0,23}$/.test(c[at] ?? '') ? c[at] : 'other'}` : '';
+  return `${new Date().toISOString()} ${req.method} ${outcome}${typeof tid === 'string' && /^[0-9a-f-]{36}$/i.test(tid) ? ` thread:${tid}` : ''}${err?.reason ? ` reason:${err.reason}` : ''}${kind ? ` path:${kind}` : ''}${git}`;
 }
 
 export function createRetirement({ initial, current = codeVersion, runtimeExists = () => existsSync(process.execPath), idle, loads, handover, log = () => {}, intervalMs = 1000 }) {

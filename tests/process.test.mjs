@@ -153,8 +153,9 @@ test('a refused spawn is logged with the field that did not fit, never its value
   const lines = [], at = { stateDir: protocol.stateDir, home: '/h' };
   protocol.onResponse = (req, err, res) => lines.push(responseLine(req, err, res, at).replace(/^\S+ /, ''));
   const send = params => protocol.handle({ id: 1, method: 'process/spawn', params: { processHandle: 'p', ...params } }, () => {});
-  await send({ command: ['git', 'status', '--secret'], cwd: '/work/secret' });
+  await send({ command: ['rm', '-rf', '/work/secret'], cwd: '/work/secret' });
+  await send({ command: ['git', 'commit', '-m', 'secret'], cwd: '/work/secret' });
   await send({ command: ['cat', '/x/secret.html'], cwd: '/elsewhere' });
   await send({ command: ['cat', '/x/secret.html'], cwd: '/', mystery: 1 });
-  assert.deepEqual(lines, ['process/spawn error:-32000 reason:spawn-command:other', 'process/spawn error:-32000 reason:spawn-cwd path:other', 'process/spawn error:-32000 reason:spawn-key:mystery path:other']);
+  assert.deepEqual(lines, ['process/spawn error:-32000 reason:spawn-command:other', 'process/spawn error:-32000 reason:spawn-git-subcommand git:commit', 'process/spawn error:-32000 reason:spawn-cwd path:other', 'process/spawn error:-32000 reason:spawn-key:mystery path:other']);
 });

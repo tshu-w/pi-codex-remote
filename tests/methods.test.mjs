@@ -33,7 +33,7 @@ test('unrouted methods fail with the JSON-RPC method-not-found wording the App f
   const { client } = await stubProtocol(t, { prefix: 'remote-missing-' });
   // ChatGPT.app treats a method as unsupported when the code is -32601 or the message says "method not found".
   const appFallback = error => error.code === -32601 && error.message.toLowerCase().includes('method not found');
-  for (const method of ['process/kill', 'unknownAuthMethod']) {
+  for (const method of ['process/resizePty', 'unknownAuthMethod']) {
     const { error } = await client.raw(method, {});
     assert.deepEqual({ code: error.code, message: error.message }, { code: -32601, message: `Method not found: ${method}` });
     assert.ok(appFallback(error), method);

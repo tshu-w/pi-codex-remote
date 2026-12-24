@@ -1,6 +1,6 @@
 # Codex app-server methods
 
-Generated from the Codex 0.179.0 schema and `src/methods.mjs`. 56 implemented, 10 empty, 131 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
+Generated from the Codex 0.179.0 schema and `src/methods.mjs`. 58 implemented, 10 empty, 129 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
 Empty methods return no resources; unimplemented requests return -32601. Wildcards cover methods not already listed above them.
 
 ## Sessions and history
@@ -41,8 +41,8 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | `thread/shellCommand` | implemented | Pi `!` command: runs Pi user_bash hooks without a sandbox and adds the output to the session context |
 | `command/exec`, `command/exec/write`, `command/exec/terminate` | implemented | Official Codex Seatbelt sandbox via `codex sandbox`; readOnly or workspaceWrite only, no network, no PTY |
 | `thread/backgroundTerminals/list` | empty | Pi has no background terminal registry |
-| `process/spawn` | implemented | Only `cat <file>` of a file `fs/readFile` would read, `pwd -P` in a folder `fs/getMetadata` answers, and `printf "$HOME"`, answered without running a process; other commands fail as a spawn that did not start |
-| `thread/backgroundTerminals/*`, `command/exec/resize`, `process/writeStdin`, `process/kill`, `process/resizePty` | unimplemented |  |
+| `process/spawn`, `process/writeStdin`, `process/kill` | implemented | Read-only git subcommands and the App's git probe, run with our settings in a folder `fs/getMetadata` answers; `cat <file>` of a file `fs/readFile` would read, `pwd -P`, and `printf "$HOME"`, answered without running a process; other commands fail as a spawn that did not start; For git that Codex Remote runs |
+| `thread/backgroundTerminals/*`, `command/exec/resize`, `process/resizePty` | unimplemented |  |
 | `fs/watch`, `fs/unwatch`, `fs/createUniqueDirectory` | unimplemented |  |
 | `fs/*` | implemented | Private attachment cache, image previews, and read-only regular files at normalized absolute paths, except blocked credential paths; Optional visualization setup returns EACCES; Metadata of regular files and folders at normalized absolute paths, except blocked credential paths and Codex Remote's own state directory, where only the folders and files of thread visualizations answer |
 | `thread/attachment/list` | empty |  |
