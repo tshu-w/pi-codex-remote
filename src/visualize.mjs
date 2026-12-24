@@ -7,7 +7,7 @@ import * as files from './handlers/files.mjs';
 const { dateOf, htmlName, uuidV7, visualization } = files;
 
 export const VISUALIZE_TOOL = 'visualize';
-export const VISUALIZE_DESCRIPTION = "Saves an HTML fragment as <name>.html in this conversation's visualization folder; where the conversation is viewed in the ChatGPT app, it is shown at this point of the conversation. `name` is lowercase letters, digits, and hyphens; the same name replaces that visual, also where it was shown earlier. The fragment has no <html>, <head>, or <body>, makes no network requests, and is at most 5 MB. The result gives the file's path.";
+export const VISUALIZE_DESCRIPTION = "Saves an HTML fragment as <name>.html in this conversation's visualization folder; where the conversation is viewed in the ChatGPT app, it is shown at this point of the conversation. `name` is lowercase letters, digits, and hyphens; the same name replaces that visual, also where it was shown earlier. The fragment has no <html>, <head>, or <body>, loads scripts, styles, and fonts only from cdnjs.cloudflare.com, cdn.jsdelivr.net, esm.sh, unpkg.com, fonts.googleapis.com, fonts.gstatic.com, and fonts.bunny.net, as no other request goes through, and is at most 5 MB. The result gives the file's path.";
 // As the daemon serves them (src/handlers/files.mjs).
 const maxBytes = 5 * 1000 * 1000;
 

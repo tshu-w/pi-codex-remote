@@ -17,7 +17,7 @@ Run in Pi:
 - `/codex-remote start`: start the daemon with the existing pairing, from a Pi terminal
 - `/codex-remote stop`: stop the daemon
 
-Pi sessions started while Codex Remote is on have a `visualize` tool: a visual it saves shows in the ChatGPT app at that point of the conversation.
+Pi sessions started while Codex Remote is on have a `visualize` tool: a visual it saves shows in the ChatGPT app at that point of the conversation. The plugin's `codex-remote` skill teaches the model to show local images, file links, and visuals there, and to read what a visual sends back.
 
 After `pair` or `start`, the daemon starts with Pi and restarts after plugin updates, until `stop`.
 
