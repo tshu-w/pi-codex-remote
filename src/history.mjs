@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { marked } from 'marked';
 import { decodeHTML } from 'entities';
 import { noticeItems, toolItem, updateToolItem } from './items.mjs';
-import { agentItem, boundedCache, completedTextPhase, messageUserLoadout, toUserText } from './codex.mjs';
+import { agentItem, answerText, boundedCache, completedTextPhase, messageUserLoadout, toUserText } from './codex.mjs';
 
 const histories = boundedCache(128, 64 * 1024 * 1024);
 const summaries = boundedCache(16384, 32 * 1024 * 1024);
@@ -351,6 +351,8 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
   // Turns whose run answered with a stop while the session spoke through message_user, which Protocol.turns may fold.
   // `answerItems` holds each item message_user answers built, which later answers before the next user message extend.
   const quiet = resume ? previous.quiet : new WeakMap(), answerItems = resume ? previous.answerItems : new WeakSet();
+  // The answer items message_user spoke in, which answer the turn; a visual alone does not.
+  const toldItems = (resume ? previous.toldItems : undefined) ?? new WeakSet();
   const turnOf = id => entryMappings[id]?.turnId ?? id;
   // A turn shows when it has items, failed or was interrupted, as one whose plain text stays hidden may, or ran (`quiet` has
   // each turn with an assistant message) having started outside message_user, as such a run shows live at once.
@@ -401,15 +403,17 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
       ended = answered = !['toolUse', 'pending'].includes(msg.stopReason); notices = false;
       quiet.set(turn, msg.stopReason === 'stop' && startLoadout.capable && loadout.capable);
     } else if (role === 'toolResult') {
-      const toUser = toUserText(msg.toolName, msg.details, msg.isError);
+      const toUser = answerText(msg.toolName, msg.details, msg.isError);
       if (toUser !== undefined) {
-        hasAnswer = true;
+        // A visual joins the answer without being one: a steer after it still continues the turn.
+        if (msg.toolName === 'message_user') hasAnswer = true;
         if (answerItem) answerItem.text = `${answerItem.text}\n\n${toUser}`;
         else {
           answerItem = agentItem(msg.toolCallId, toUser, 'final_answer');
           turn.items.push(answerItem);
           answerItems.add(answerItem);
         }
+        if (msg.toolName === 'message_user') toldItems.add(answerItem);
         loadout.see(msg);
       } else {
         const call = inputs.get(msg.toolCallId);
@@ -426,5 +430,5 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
   }
   const frozen = turns.length;
   if (shown(turn)) turns.push(turn);
-  return { turns, branch, start, frozen, inputs, answers, agents: agents.length, agentsList: agents, loadout: startLoadout, linear, quiet, answerItems, startHasAnswer };
+  return { turns, branch, start, frozen, inputs, answers, agents: agents.length, agentsList: agents, loadout: startLoadout, linear, quiet, answerItems, toldItems, startHasAnswer };
 }

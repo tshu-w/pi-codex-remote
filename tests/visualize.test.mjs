@@ -8,7 +8,8 @@ import { model, setup, waitFor } from './harness.mjs';
 import { dateOf } from '../src/handlers/files.mjs';
 import { saveVisualization } from '../src/visualize.mjs';
 
-const itemsOf = (client, turn) => client.records.filter(r => r.method === 'item/completed' && r.params.turnId === turn.id).map(r => r.params.item);
+// The items of a turn as the App ends up with them: an item completed again, as an answer that grows, counts once.
+const itemsOf = (client, turn) => [...new Map(client.records.filter(r => r.method === 'item/completed' && r.params.turnId === turn.id).map(r => [r.params.item.id, r.params.item])).values()];
 const shown = items => items.flatMap(i => i.type === 'agentMessage' ? [[i.text, i.phase]] : i.type === 'userMessage' ? [] : [[i.type]]);
 
 test('a visualization is saved in the thread\'s folder and shown where it was made, live and from history, and replaced by name', { timeout: 120000 }, async t => {
@@ -47,7 +48,7 @@ test('a visualization made beside a message or a file change shows in the same o
     const turn = await client.turn(thread.id, `calls ${JSON.stringify(calls)}`);
     live.push(shown(itemsOf(client, turn)));
   }
-  assert.ok(live.every(items => items.some(([text]) => text?.startsWith?.('::codex-inline-vis'))), JSON.stringify(live));
+  assert.ok(live.every(items => items.some(([text]) => text?.includes?.('::codex-inline-vis'))), JSON.stringify(live));
   const { thread: read } = await f.start().client.request('thread/read', { threadId: thread.id, includeTurns: true });
   assert.deepEqual(read.turns.map(turn => shown(turn.items)), live);
 });
@@ -104,4 +105,31 @@ test('saving writes only into the thread\'s own private folder', async t => {
   await mkdir(join(state, 'visualizations'), { mode: 0o777 });
   await chmod(join(state, 'visualizations'), 0o777);
   await assert.rejects(saveVisualization(state, id2, 'a', 'x'), /not a private folder/);
+});
+
+test('a visualization shows in the answer, which the App shows unfolded: with message_user, in the same item as what it says', { timeout: 120000 }, async t => {
+  const f = await setup(t, { visualize: true, messageUser: true });
+  const { client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  const turn = await client.turn(thread.id, `calls ${JSON.stringify([['message_user', { text: 'look' }], ['visualize', { name: 'pic', html: '<b>x</b>' }]])}`);
+  const answers = itemsOf(client, turn).filter(i => i.type === 'agentMessage' && i.phase === 'final_answer');
+  assert.deepEqual(answers.map(i => i.text), ['look\n\n::codex-inline-vis{file="pic.html"}']);
+  const { thread: read } = await f.start().client.request('thread/read', { threadId: thread.id, includeTurns: true });
+  assert.deepEqual(read.turns[0].items.filter(i => i.type === 'agentMessage' && i.phase === 'final_answer').map(i => i.text), ['look\n\n::codex-inline-vis{file="pic.html"}']);
+});
+
+test('search reads an answer without the lines that show its visualizations', { timeout: 120000 }, async t => {
+  const f = await setup(t, { visualize: true, messageUser: true });
+  const { client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  await client.turn(thread.id, `calls ${JSON.stringify([['message_user', { text: 'look' }], ['visualize', { name: 'pic', html: '<b>x</b>' }], ['message_user', { text: 'here' }], ['message_user', { text: '```\n::codex-inline-vis{file="example.html"}\n```' }], ['message_user', { text: 'a\r\n::codex-inline-vis{file="crlf.html"}\r\nb ::codex-inline-vis{plain.html}' }]])}`);
+  // In the answer, not in the prompt that asked for it.
+  const found = async searchTerm => (await client.request('thread/searchOccurrences', { threadId: thread.id, searchTerm, limit: 10 })).data.filter(o => o.itemId.startsWith('fixture-'));
+  assert.equal((await found('look here')).length, 1);
+  assert.equal((await found('pic.html')).length, 0);
+  // One written out in a code block is text.
+  assert.equal((await found('example.html')).length, 1);
+  // Lines read as the App reads them: one ending in CR shows a visual; one without `file=` is text.
+  assert.equal((await found('crlf.html')).length, 0);
+  assert.equal((await found('plain.html')).length, 1);
 });

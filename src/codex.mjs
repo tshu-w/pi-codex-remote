@@ -149,6 +149,13 @@ export function textPhase(block) {
 
 export const completedTextPhase = (msg, i, last) => textPhase(msg.content[i]) ?? (msg.stopReason === 'toolUse' || i < last ? 'commentary' : 'final_answer');
 export const toUserText = (name, details, isError) => name === 'message_user' && !isError && typeof details?.toUser?.text === 'string' && details.toUser.text.trim() ? details.toUser.text : undefined;
+/**
+ * What a tool result adds to the turn's answer: what message_user said, or the line by which the App shows a saved
+ * visualization, which it shows in the answer and folds away elsewhere. Only message_user marks a session as one that
+ * answers through it.
+ */
+export const answerText = (name, details, isError) => toUserText(name, details, isError)
+  ?? (name === 'visualize' && !isError && typeof details?.name === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(details.name) ? `::codex-inline-vis{file="${details.name}.html"}` : undefined);
 export const agentItem = (id, text = '', phase = null) => ({ type: 'agentMessage', id, text, phase, delivery: null, memoryCitation: null });
 
 export function messageUserLoadout(messages = [], init) {

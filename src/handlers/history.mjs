@@ -44,6 +44,22 @@ export function sliceScalars(text, start, end, beforeCount, afterCount) {
   return { before: text.slice(b, start), match: text.slice(start, end), after: text.slice(end, a) };
 }
 
+// The lines by which the App shows a visualization in an answer are not its text; inside a fenced code block, where
+// the App shows them as written, they are. Lines are read as the App's inline-visualization scan reads them.
+const withoutVisuals = text => {
+  let fence;
+  return text.split('\n').filter(raw => {
+    const line = raw.replace(/\r$/, '');
+    if (fence) {
+      if (fence.test(line)) fence = undefined;
+      return true;
+    }
+    const open = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (open) { fence = new RegExp(`^ {0,3}${open[0]}{${open.length},}[ \\t]*$`); return true; }
+    return !/^ {0,3}::codex-inline-vis\{file="[^"]+"(?:[ \t]+threadId="[^"]+")?\}[ \t]*$/.test(line);
+  }).join('\n');
+};
+
 export const historyHandlers = {
   async 'thread/searchOccurrences'(params) {
     if (typeof params.searchTerm !== 'string' || !params.searchTerm.trim()) throw invalid('searchTerm must be a non-empty string.');
@@ -53,7 +69,7 @@ export const historyHandlers = {
     for (const turn of turns) {
       const answers = new Set(summaryAnswers(turn.items));
       for (const item of turn.items) {
-        const text = item.type === 'userMessage' ? item.content.filter(b => b.type === 'text').map(b => b.text).join('') : answers.has(item) ? markdownText(item.text) : '';
+        const text = item.type === 'userMessage' ? item.content.filter(b => b.type === 'text').map(b => b.text).join('') : answers.has(item) ? markdownText(withoutVisuals(item.text)) : '';
         for (const [idx, [s, e]] of matches(text, needle).entries()) {
           const { before, match, after } = sliceScalars(text, s, e, 49, 96);
           const pre = before.length < s ? '... ' : '', suf = e + after.length < text.length ? ' ...' : '', ms = pre.length + before.length;

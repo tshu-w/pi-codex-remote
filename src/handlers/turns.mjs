@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { commandOutputDelta, noticeItems, toolItem, updateToolItem } from '../items.mjs';
-import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, messageUserLoadout, toUserText } from '../codex.mjs';
+import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, agentItem, textPhase, completedTextPhase, messageUserLoadout, answerText } from '../codex.mjs';
 import { answered, canFoldQuietTurn, quietHost, summaryAnswers, turnView } from '../pages.mjs';
 import { activeBranch, runningAgents, sessionAgents } from '../history.mjs';
 
@@ -562,7 +562,7 @@ export const turnsMethods = {
             if (raw.type !== 'agentMessage' || raw.phase !== 'final_answer' || !raw.text.trim()) continue;
             const item = { ...remap(raw) };
             if (history.answerItems?.has(raw)) {
-              active.hasAnswer = true;
+              if (history.toldItems?.has(raw)) active.hasAnswer = true;
               if (active.answerItem) active.answerItem.text = `${active.answerItem.text}\n\n${item.text}`;
               else { active.answerItem = item; active.started.add(item.id); active.turn.items.push(item); active.completed.add(item.id); }
             } else {
@@ -777,7 +777,7 @@ export const turnsMethods = {
           return;
         }
         if (msg?.role !== 'toolResult' || !['message_user', 'visualize'].includes(msg.toolName)) return;
-        const text = toUserText(msg.toolName, msg.details, msg.isError);
+        const text = answerText(msg.toolName, msg.details, msg.isError);
         if (text !== undefined) {
           seeLoadout(msg);
           if (split.answerItem) split.answerItem.text = `${split.answerItem.text}\n\n${text}`;
@@ -958,11 +958,11 @@ export const turnsMethods = {
         active.modelError = msg.stopReason === 'error';
         if (active.answered) active.interrupted = msg.stopReason === 'aborted';
       } else if (msg.role === 'toolResult' && ['message_user', 'visualize'].includes(msg.toolName)) {
-        const text = toUserText(msg.toolName, msg.details, msg.isError);
+        const text = answerText(msg.toolName, msg.details, msg.isError);
         const durationMs = msg.durationMs ?? active.toolDurations?.get(msg.toolCallId) ?? (active.toolStartedAt?.has(msg.toolCallId) ? Date.now() - active.toolStartedAt.get(msg.toolCallId) : null);
         if (text !== undefined) {
           if (active.startCapable !== undefined) this.showTurn(active);
-          active.hasAnswer = true;
+          if (msg.toolName === 'message_user') active.hasAnswer = true;
           if (active.answerItem) {
             active.answerItem.text = `${active.answerItem.text}\n\n${text}`;
             this.notify(rpc.id, 'item/completed', { threadId: rpc.id, turnId: active.turn.id, item: active.answerItem, completedAtMs: Date.now() });
