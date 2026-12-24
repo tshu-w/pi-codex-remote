@@ -29,7 +29,25 @@ export function toolItem(id, name, args, { cwd = '', namespace = null } = {}) {
       : name === 'grep' ? { type: 'search', command, query: args.pattern ?? null, path } : { type: 'listFiles', command, path };
     return cmdItem(id, command, cwd, { commandActions: fileQuery ? [action] : [] });
   }
-  return { type: 'dynamicToolCall', id, tool: name, arguments: args ?? null, namespace, contentItems: null, durationMs: null, status: 'inProgress', success: null };
+  return webSearchItem(id, name, args) ?? { type: 'dynamicToolCall', id, tool: name, arguments: args ?? null, namespace, contentItems: null, durationMs: null, status: 'inProgress', success: null };
+}
+
+// The web plugin's tools, as the App shows its own web searches; the query is the line the App shows for the action.
+function webSearchItem(id, name, args) {
+  if (name === 'web_search' && typeof args?.query === 'string' && args.query.trim()) {
+    return { type: 'webSearch', id, query: args.query, action: { type: 'search', query: args.query, queries: null }, results: null };
+  }
+  if (name !== 'web_fetch' || typeof args?.url !== 'string' || !args.url.trim()) return null;
+  const action = typeof args.pattern === 'string' && args.pattern ? { type: 'findInPage', url: args.url, pattern: args.pattern } : { type: 'openPage', url: args.url };
+  return { type: 'webSearch', id, query: action.pattern ? `'${action.pattern}' in ${args.url}` : args.url, action, results: null };
+}
+
+/** Marks a tool Pi did not finish as failed; a web search has no outcome to mark, as history has none. */
+export function failToolItem(item, durationMs) {
+  if (item.type === 'webSearch') return;
+  item.status = 'failed';
+  if (item.type === 'dynamicToolCall') item.success = false;
+  if (item.type !== 'fileChange') item.durationMs = durationMs;
 }
 
 function collabToolItem(id, name, args, result, senderThreadId) {
@@ -66,6 +84,11 @@ function collabToolItem(id, name, args, result, senderThreadId) {
 
 export function updateToolItem(item, result, { complete = false, isError = false, durationMs, name, args, cwd = '', senderThreadId } = {}) {
   const d = result?.details;
+  // A web search has no outcome; one that failed shows as the failed tool it was.
+  if (item.type === 'webSearch') {
+    if (!complete || !isError) return;
+    replace(item, { type: 'dynamicToolCall', id: item.id, tool: name, arguments: args ?? null, namespace: null, contentItems: null, durationMs: null, status: 'inProgress', success: null });
+  }
   if (item.type === 'commandExecution' && item.commandActions[0]?.type === 'read' && result?.content?.some(b => b.type === 'image')) {
     replace(item, { type: 'dynamicToolCall', id: item.id, tool: 'read', arguments: args ?? null, namespace: null, contentItems: null, durationMs: null, status: 'inProgress', success: null });
   }

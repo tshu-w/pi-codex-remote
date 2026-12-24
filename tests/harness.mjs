@@ -101,7 +101,8 @@ export async function stubProtocol(t, { prefix = 'codex-remote-proto-', real = f
 // One isolated Pi home per test file. `start()` creates a fresh Protocol, like a daemon restart.
 // `hosted` is the pi-agents package directory: saved sessions then run in its hosts.
 // `visualize` turns Codex Remote on for Pi, which then has the tool, with the daemon's state where Pi writes it.
-export async function setup(t, { hosted, messageUser, visualize, skill } = {}) {
+// `web` gives Pi the web plugin's tools.
+export async function setup(t, { hosted, messageUser, visualize, skill, web } = {}) {
   // Host sockets live under the state directory and must fit macOS's socket path limit.
   const root = await realpath(await mkdtemp(join(hosted ? '/tmp' : tmpdir(), 'codex-remote-e2e-')));
   const dirs = { cwd: join(root, 'workspace'), config: join(root, 'config'), sessions: join(root, 'sessions'),
@@ -141,7 +142,7 @@ export async function setup(t, { hosted, messageUser, visualize, skill } = {}) {
     'PI_OFFLINE=1', 'PI_SKIP_VERSION_CHECK=1', 'PI_TELEMETRY=0',
     // The network gate and its log, which a Pi started with an environment of its own keeps.
     `NODE_OPTIONS=${process.env.NODE_OPTIONS}`, `PI_TEST_NET_LOG=${process.env.PI_TEST_NET_LOG}`];
-  const options = ['--tools', 'read,bash,edit,write,grep,find,ls,mcp__fixture__lookup,program,agent' + (messageUser ? ',message_user' : '') + (visualize ? ',visualize' : ''), '--no-extensions', '-e', remoteExtension, '-e', extension, '--no-skills', ...(skill ? ['--skill', skill] : []), '--no-prompt-templates',
+  const options = ['--tools', 'read,bash,edit,write,grep,find,ls,mcp__fixture__lookup,program,agent' + (messageUser ? ',message_user' : '') + (visualize ? ',visualize' : '') + (web ? ',web_search,web_fetch' : ''), '--no-extensions', '-e', remoteExtension, '-e', extension, '--no-skills', ...(skill ? ['--skill', skill] : []), '--no-prompt-templates',
     '--no-themes', '--no-context-files', '--session-dir', dirs.sessions];
   const start = ({ releaseDelayMs } = {}) => {
     const sessions = new Sessions({

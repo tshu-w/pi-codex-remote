@@ -51,6 +51,22 @@ export default function (pi) {
       return { content: [{ type: 'text', text: 'nested done' }] };
     },
   });
+  // As the web plugin's tools, offline: a fetch from fail.example fails, as theirs throw.
+  pi.registerTool({ name: 'web_search', label: 'Web Search', description: 'Fixture web search',
+    parameters: { type: 'object', properties: { query: { type: 'string' }, numResults: { type: 'integer' } }, required: ['query'] },
+    async execute(_id, args, _signal, update) {
+      update?.({ content: [{ type: 'text', text: `Searching: ${args.query}` }], details: { phase: 'searching' } });
+      return { content: [{ type: 'text', text: `- Result — https://example.com/${encodeURIComponent(args.query)}` }], details: { count: 1 } };
+    },
+  });
+  pi.registerTool({ name: 'web_fetch', label: 'Web Fetch', description: 'Fixture web fetch',
+    parameters: { type: 'object', properties: { url: { type: 'string' }, pattern: { type: 'string' }, limit: { type: 'integer' }, offset: { type: 'integer' } }, required: ['url'] },
+    async execute(_id, args, _signal, update) {
+      update?.({ content: [{ type: 'text', text: `Fetching: ${args.url}` }], details: { phase: 'fetching' } });
+      if (new URL(args.url).hostname === 'fail.example') throw new Error('Web fetch failed: 404');
+      return { content: [{ type: 'text', text: 'Title: Page\n\ncontent' }], details: args.pattern ? { title: 'Page', chars: 7, total: 1, count: 1 } : { title: 'Page', chars: 7 } };
+    },
+  });
   // As pi-agents' main Agent speaks to the user.
   pi.registerTool({ name: 'message_user', label: 'Message user', description: 'Fixture message_user',
     parameters: { type: 'object', properties: { text: { type: 'string' } } },

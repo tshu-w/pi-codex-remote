@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { commandOutputDelta, noticeItems, toolItem, updateToolItem } from '../items.mjs';
+import { commandOutputDelta, failToolItem, noticeItems, toolItem, updateToolItem } from '../items.mjs';
 import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, textElementsOf, agentItem, textPhase, completedTextPhase, messageUserLoadout, answerText } from '../codex.mjs';
 import { answered, canFoldQuietTurn, quietHost, summaryAnswers, turnView } from '../pages.mjs';
 import { remotePrompt } from '../via.mjs';
@@ -579,7 +579,8 @@ export const turnsMethods = {
         for (const raw of native?.items ?? []) {
           const item = remap(raw);
           if (history.answerItems?.has(raw) || active.started.has(item.id)) continue;
-          if (item.status !== 'inProgress') {
+          // A web search has no status: it runs until its result.
+          if (item.type === 'webSearch' ? completedTools.has(item.id) : item.status !== 'inProgress') {
             if (active.deferred) this.emitItem(active, item);
             else { active.started.add(item.id); active.completed.add(item.id); }
             continue;
@@ -744,9 +745,7 @@ export const turnsMethods = {
       if (!split?.tools) return;
       for (const item of split.tools.values()) {
         if (!split.started.has(item.id)) continue;
-        item.status = 'failed';
-        if (item.type === 'dynamicToolCall') item.success = false;
-        if (item.type !== 'fileChange') item.durationMs = Date.now() - (split.toolStartedAt?.get(item.id) ?? Date.now());
+        failToolItem(item, Date.now() - (split.toolStartedAt?.get(item.id) ?? Date.now()));
         this.notify(rpc.id, 'item/completed', { threadId: rpc.id, turnId: split.turnId, item, completedAtMs: Date.now() });
       }
       split.tools.clear();
@@ -1039,9 +1038,7 @@ export const turnsMethods = {
       active.error ||= 'Pi process exited before completing the turn.';
       for (const item of active.tools.values()) {
         if (active.completed.has(item.id)) continue;
-        item.status = 'failed';
-        if (item.type === 'dynamicToolCall') item.success = false;
-        if (item.type !== 'fileChange') item.durationMs = Date.now() - (active.toolStartedAt?.get(item.id) ?? Date.now());
+        failToolItem(item, Date.now() - (active.toolStartedAt?.get(item.id) ?? Date.now()));
         if (!active.started.has(item.id)) this.startItem(active, item);
         this.completeItem(active, item);
       }
