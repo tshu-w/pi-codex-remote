@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { lstat, open, readlink, realpath, rm } from 'node:fs/promises';
+import { lstat, open, readdir, readlink, realpath, rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import { invalid, invalidRequest } from '../codex.mjs';
 
@@ -120,7 +120,7 @@ async function withFile(filePath, stateDir, fn, dirFn) {
   if (isBlocked(filePath)) throw sensitive();
   let link, target, targetInfo;
   try { link = await lstat(filePath); target = await realpath(filePath); targetInfo = await lstat(target); }
-  catch (e) { if (e.code === 'ENOENT') throw because('missing', invalidRequest('File not found.')); return { skip: `stat-${e.code ?? 'error'}` }; }
+  catch (e) { if (e.code === 'ENOENT') throw because('missing', invalidRequest('No such file or directory (os error 2)')); return { skip: `stat-${e.code ?? 'error'}` }; }
   if (isBlocked(target) || isWithin(target, privateDir) || !(await outside(target, privateDir))) throw sensitive();
   // A folder answers as the one checked: still there after the checks.
   if (dirFn && targetInfo.isDirectory()) {
@@ -131,7 +131,7 @@ async function withFile(filePath, stateDir, fn, dirFn) {
   if (!targetInfo.isFile()) throw because('not-file', invalid('Only regular files are accessible through Codex Remote.'));
   let handle;
   try { handle = await open(target, openFlags); }
-  catch (e) { if (e.code === 'ENOENT') throw because('missing', invalidRequest('File not found.')); if (e.code === 'ELOOP') throw because('changed', invalid('File changed while opening.')); throw because(`open-${e.code ?? 'error'}`, e); }
+  catch (e) { if (e.code === 'ENOENT') throw because('missing', invalidRequest('No such file or directory (os error 2)')); if (e.code === 'ELOOP') throw because('changed', invalid('File changed while opening.')); throw because(`open-${e.code ?? 'error'}`, e); }
   try {
     const info = await handle.stat();
     if (!info.isFile()) throw because('not-file', invalid('Only regular files are accessible through Codex Remote.'));
@@ -152,7 +152,7 @@ const metadataOnly = () => (invalid('Codex Remote reads metadata only for normal
 async function withVisualization(path, real, checked, fn) {
   let handle;
   try { handle = await open(path, openFlags); }
-  catch (e) { if (e.code === 'ENOENT') throw because('missing', invalidRequest('File not found.')); throw because('changed', invalid('File changed while opening.')); }
+  catch (e) { if (e.code === 'ENOENT') throw because('missing', invalidRequest('No such file or directory (os error 2)')); throw because('changed', invalid('File changed while opening.')); }
   try {
     // The file opened is the one checked, still there, and not a second name of another.
     const info = await handle.stat(), now = await lstat(path).catch(() => undefined), at = await realpath(path).catch(() => undefined);
@@ -167,23 +167,25 @@ async function withVisualization(path, real, checked, fn) {
 /** Whether the attachment cache takes a path at all; holding one beneath it is not enough. */
 const accepted = (attachments, path) => { try { attachments.path(path); return true; } catch { return false; } };
 
+/** Whether a thread is in the catalog: one not yet in it, as after a restart, is looked for again, at most once a minute for
+ * these reads, and a failed look finds nothing. */
+const knownThread = protocol => async id => {
+  if (protocol.catalog.has(id)) return true;
+  // A rescan under way serves this request too.
+  if (protocol.discovery) { await protocol.discovery.catch(() => {}); if (protocol.catalog.has(id)) return true; }
+  // A catalog the watcher keeps current needs no rescan; one that does counts against the limit only when it runs.
+  if (protocol.catalogReady && protocol.catalogWatcher && !protocol.catalogStale) return false;
+  if (Date.now() - (protocol.visualizationLookAt ?? 0) < 60_000) return false;
+  protocol.visualizationLookAt = Date.now();
+  await protocol.discover({ cached: true }).catch(() => {});
+  return protocol.catalog.has(id);
+};
+
 const dispatchFile = (method, fileFn, dirFn) => async function (params, emit) {
   const tagged = async (reason, read) => { try { return await read(); } catch (e) { e.reason ??= reason; throw e; } };
   if (this.previews.contains(params.path)) return tagged('preview', () => this.previews[method](params));
   if (this.attachments.owns(params.path, emit) && accepted(this.attachments, params.path)) return tagged('attachment', () => this.attachments[method](params, emit));
-  // A thread not yet in the catalog, as after a restart, is looked for again, at most once a minute for these reads,
-  // and a failed look finds nothing.
-  const known = async id => {
-    if (this.catalog.has(id)) return true;
-    // A rescan under way serves this request too.
-    if (this.discovery) { await this.discovery.catch(() => {}); if (this.catalog.has(id)) return true; }
-    // A catalog the watcher keeps current needs no rescan; one that does counts against the limit only when it runs.
-    if (this.catalogReady && this.catalogWatcher && !this.catalogStale) return false;
-    if (Date.now() - (this.visualizationLookAt ?? 0) < 60_000) return false;
-    this.visualizationLookAt = Date.now();
-    await this.discover({ cached: true }).catch(() => {});
-    return this.catalog.has(id);
-  };
+  const known = knownThread(this);
   const vis = await visualization(params.path, this.stateDir, known);
   if (vis?.kind === 'directory' && method === 'getMetadata') return directoryMetadata();
   if (vis?.kind === 'file') return tagged('visualization', () => withVisualization(vis.real, vis.real, vis.info, fileFn));
@@ -200,7 +202,21 @@ const dispatchFile = (method, fileFn, dirFn) => async function (params, emit) {
 const getMetadata = dispatchFile('getMetadata', async (_h, info, isSymlink) => metadata(info, isSymlink), async (info, isSymlink) => metadata(info, isSymlink));
 
 export const filesHandlers = {
-  ...Object.fromEntries(['writeFile', 'readDirectory', 'copy', 'remove'].map(m => [`fs/${m}`, async function (p, emit) { return this.attachments[m](p, emit); }])),
+  ...Object.fromEntries(['writeFile', 'copy', 'remove'].map(m => [`fs/${m}`, async function (p, emit) { return this.attachments[m](p, emit); }])),
+  // A thread's visualization folders list what a read there would answer, as the native server lists a folder; other
+  // folders are the attachment cache's.
+  async 'fs/readDirectory'(params, emit) {
+    const vis = await visualization(params.path, this.stateDir, knownThread(this));
+    if (vis?.kind !== 'directory') return this.attachments.readDirectory(params, emit);
+    const entries = [];
+    for (const e of await readdir(vis.real, { withFileTypes: true }).catch(() => [])) {
+      const child = await visualization(join(params.path, e.name), this.stateDir, knownThread(this));
+      // A file only when it opens as a read there opens it.
+      if (child?.kind === 'file' && !(await withVisualization(child.real, child.real, child.info, async () => ({})).then(() => true, () => false))) continue;
+      if (child?.kind) entries.push({ fileName: e.name, isDirectory: child.kind === 'directory', isFile: child.kind === 'file' });
+    }
+    return { entries };
+  },
   async 'fs/createDirectory'(params, emit) {
     const root = `${join(this.stateDir, 'visualizations')}/`;
     const m = typeof params.path === 'string' && params.path.startsWith(root) ? /^\d{4}\/\d{2}\/\d{2}\/([0-9a-f-]{36})$/i.exec(params.path.slice(root.length)) : null;

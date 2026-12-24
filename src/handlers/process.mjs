@@ -76,7 +76,7 @@ async function run(ask, emit) {
     return { out: Buffer.from(`${real}\n`) };
   }
   try { return { out: Buffer.from((await filesHandlers['fs/readFile'].call(this, { path: ask.cat }, emit)).dataBase64, 'base64') }; }
-  catch (e) { return { err: Buffer.from(`cat: ${ask.cat}: ${e.message === 'File not found.' ? 'No such file or directory' : 'Permission denied'}\n`) }; }
+  catch (e) { return { err: Buffer.from(`cat: ${ask.cat}: ${e.reason === 'missing' ? 'No such file or directory' : 'Permission denied'}\n`) }; }
 }
 
 // A process's output: at most this much per stream, and no longer than this, whatever the App asks.

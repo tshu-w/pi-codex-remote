@@ -175,7 +175,7 @@ test('fs/readFile and fs/getMetadata expose read-only regular files at any path 
     assert.deepEqual(await client.request('fs/readFile', { path }), { dataBase64: Buffer.from(data).toString('base64') }, path);
     assert.equal((await client.request('fs/getMetadata', { path })).isFile, true, path);
   }
-  assert.deepEqual((await client.raw('fs/readFile', { path: join(dirname(shot), 'missing.png') })).error, { code: -32600, message: 'File not found.' });
+  assert.deepEqual((await client.raw('fs/readFile', { path: join(dirname(shot), 'missing.png') })).error, { code: -32600, message: 'No such file or directory (os error 2)' });
 
   const envFile = join(f.cwd, '.env');
   const envrcFile = join(f.cwd, '.envrc');
@@ -212,8 +212,8 @@ test('fs/readFile and fs/getMetadata expose read-only regular files at any path 
   await writeFile(huge, Buffer.alloc(10 * 1024 * 1024 + 1));
 
   // Missing file or missing nested directory inside workspace reports -32600.
-  assert.deepEqual((await client.raw('fs/readFile', { path: join(f.cwd, 'missing.txt') })).error, { code: -32600, message: 'File not found.' });
-  assert.deepEqual((await client.raw('fs/readFile', { path: join(f.cwd, 'no-such-dir', 'missing.txt') })).error, { code: -32600, message: 'File not found.' });
+  assert.deepEqual((await client.raw('fs/readFile', { path: join(f.cwd, 'missing.txt') })).error, { code: -32600, message: 'No such file or directory (os error 2)' });
+  assert.deepEqual((await client.raw('fs/readFile', { path: join(f.cwd, 'no-such-dir', 'missing.txt') })).error, { code: -32600, message: 'No such file or directory (os error 2)' });
 
   for (const denied of [`${f.cwd}/../outside.txt`, gitCredentials, ghHosts, authJson, stateFile, stateLink, envFile, envrcFile, keyFile, sshKey, rsaBackup, envLink, subdir, fifo, sshDir]) {
     for (const method of ['fs/readFile', 'fs/getMetadata']) {

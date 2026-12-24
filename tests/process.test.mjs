@@ -159,3 +159,18 @@ test('a refused spawn is logged with the field that did not fit, never its value
   await send({ command: ['cat', '/x/secret.html'], cwd: '/', mystery: 1 });
   assert.deepEqual(lines, ['process/spawn error:-32000 reason:spawn-command:other', 'process/spawn error:-32000 reason:spawn-git-subcommand git:commit', 'process/spawn error:-32000 reason:spawn-cwd path:other', 'process/spawn error:-32000 reason:spawn-key:mystery path:other']);
 });
+
+test('a visualization folder lists what a read there answers, and a missing file is not found as the App tells it', async t => {
+  const { dir, vis, spawn } = await fixture(t);
+  const { writeFile: write } = await import('node:fs/promises');
+  await write(join(vis, 'notes.txt'), 'x');
+  await write(join(vis, '.chart.tmp'), 'x');
+  // Root opens it anyway.
+  if (process.getuid?.() !== 0) await write(join(vis, 'unreadable.html'), 'x', { mode: 0o000 });
+  const list = async path => (await spawn.client.raw('fs/readDirectory', { path })).result?.entries;
+  assert.deepEqual(await list(vis), [{ fileName: 'chart.html', isDirectory: false, isFile: true }]);
+  assert.deepEqual(await list(join(dir, 'visualizations')), [{ fileName: dateOf(id)[0], isDirectory: true, isFile: false }]);
+  // As the App\'s check for a missing file reads it (ENOENT, "No such file or directory"), so that it tries the next place.
+  const gone = (await spawn.client.raw('fs/readFile', { path: join(dir, '..', `${dir.split('/').at(-1)}-outside`, 'none.html') })).error;
+  assert.match(gone.message, /No such file or directory/);
+});
