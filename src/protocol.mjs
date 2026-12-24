@@ -14,7 +14,7 @@ import { filesHandlers } from './handlers/files.mjs';
 import { processHandlers } from './handlers/process.mjs';
 import { historyHandlers } from './handlers/history.mjs';
 import { queueHandlers, queueMethods } from './handlers/queue.mjs';
-import { turnsHandlers, turnsMethods } from './handlers/turns.mjs';
+import { logTokenUsage, turnsHandlers, turnsMethods } from './handlers/turns.mjs';
 import { threadsHandlers, threadsMethods } from './handlers/threads.mjs';
 
 const checkSchema = (msg, method) => { const p = schemaViolation(msg, method); if (p) process.emitWarning(p, 'CodexSchemaWarning'); };
@@ -93,12 +93,17 @@ export class Protocol {
   notify(threadId, method, params, slot = params.turnId ?? params.turn?.id) {
     // A turn of a session that speaks through message_user, which no user started, waits to show until it answers.
     const waiting = this.waiting.get(params.turnId ?? params.turn?.id);
-    if (waiting?.deferred && waiting.rpc.id === threadId) return waiting.deferred.push([method, structuredClone(params)]);
+    const usage = method === 'thread/tokenUsage/updated';
+    if (waiting?.deferred && waiting.rpc.id === threadId) { if (usage) logTokenUsage('held: its turn waits to show'); return waiting.deferred.push([method, structuredClone(params)]); }
     const hold = this.turnHolds.get(threadId);
-    if (hold && (hold.turns.find(t => t.id === slot) ?? hold.turns.at(-1)) !== hold.turns[0]) return hold.pending.push([method, structuredClone(params)]);
+    if (hold && (hold.turns.find(t => t.id === slot) ?? hold.turns.at(-1)) !== hold.turns[0]) { if (usage) logTokenUsage('held: an earlier turn is still open'); return hold.pending.push([method, structuredClone(params)]); }
     const listeners = threadId == null ? new Set([...this.notificationFilters.keys(), ...[...this.subscribers.values()].flatMap(s => [...s])]) : this.subscribers.get(threadId) ?? [];
     const barrier = this.notificationBarriers.get(threadId);
     checkSchema({ method, params });
+    if (usage) {
+      const { last, modelContextWindow } = params.tokenUsage, sent = [...listeners].filter(emit => !this.notificationFilters.get(emit)?.has(method)).length;
+      logTokenUsage(`${modelContextWindow == null ? 'unknown' : `${last.totalTokens}/${modelContextWindow}`} to ${sent} client(s)${barrier ? ' after a response' : ''}`);
+    }
     for (const emit of listeners) {
       if (this.notificationFilters.get(emit)?.has(method)) continue;
       const msg = { method, params: structuredClone(params) };
@@ -426,7 +431,7 @@ export class Protocol {
       if ((message.method === 'thread/read' && message.params?.includeTurns) || (message.method === 'thread/resume' && !message.params?.excludeTurns)) {
         this.emitDirect(emit, 'deprecationNotice', { summary: 'Full-history reads of paginated threads are deprecated.', details: 'Use thread/turns/list and thread/items/list; resume with excludeTurns and initialTurnsPage.' });
       }
-      if (message.method === 'thread/resume') void this.resumeTokenUsage(threadId).catch(() => {});
+      if (message.method === 'thread/resume') void this.resumeTokenUsage(threadId).catch(() => logTokenUsage('skipped on resume: failed'));
       if (message.method === 'thread/settings/update') this.notifyThreadSettings(this.loaded.get(threadId));
       if (message.method === 'thread/revert') this.notify(threadId, 'thread/reverted', { threadId });
       if (message.method === 'thread/archive' || message.method === 'thread/unarchive') { this.subscribe(threadId, emit); this.notify(null, message.method === 'thread/archive' ? 'thread/archived' : 'thread/unarchived', { threadId }); }

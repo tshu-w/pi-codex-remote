@@ -8,6 +8,8 @@ import { activeBranch, runningAgents, sessionAgents, sessionSettings } from '../
 
 // As Pi counts a model answer's context, and Codex an answer's tokens, with the cached input in the input.
 const contextTokens = u => u ? u.totalTokens || u.input + u.output + u.cacheRead + u.cacheWrite : 0;
+// What became of a usage update, by labels of its own and counts alone: whether the App was sent one shows in the log.
+export const logTokenUsage = what => console.error(`${new Date().toISOString()} thread/tokenUsage/updated ${what}`);
 const tokenBreakdown = t => ({ inputTokens: t.input + t.cacheRead + t.cacheWrite, cachedInputTokens: t.cacheRead, cacheWriteInputTokens: t.cacheWrite, outputTokens: t.output, reasoningOutputTokens: 0, totalTokens: t.total });
 
 
@@ -328,11 +330,12 @@ export const turnsMethods = {
 
   /** How much of its model's context window Pi uses, for the App's usage ring; Pi knows it from a model answer after the latest compaction on. */
   notifyTokenUsage(rpc, turnId) {
-    return rpc.request('get_session_stats').then(s => this.tokenUsage(rpc.id, turnId, s?.contextUsage, s?.tokens)).catch(() => {});
+    return rpc.request('get_session_stats').then(s => this.tokenUsage(rpc.id, turnId, s?.contextUsage, s?.tokens)).catch(() => logTokenUsage('skipped: failed'));
   },
 
   tokenUsage(threadId, turnId, { tokens, contextWindow } = {}, t) {
-    if (!(tokens === null || Number.isFinite(tokens)) || !(contextWindow > 0) || !t) return;
+    if (!(tokens === null || Number.isFinite(tokens)) || !Number.isFinite(contextWindow) || !(contextWindow > 0)) return logTokenUsage('skipped: no context usage');
+    if (!t) return logTokenUsage('skipped: no totals');
     // Pi knows the context it uses as one count. Not knowing it, as after a compaction, the App shows none.
     const used = Math.round(tokens ?? 0);
     this.notify(threadId, 'thread/tokenUsage/updated', { threadId, turnId, tokenUsage: {
@@ -348,16 +351,16 @@ export const turnsMethods = {
    */
   async resumeTokenUsage(threadId) {
     const turnId = (await this.turns(threadId)).at(-1)?.id, rpc = this.loaded.get(threadId);
-    if (!turnId) return;
+    if (!turnId) return logTokenUsage('skipped on resume: no turn');
     if (rpc) return this.notifyTokenUsage(rpc, turnId);
     const { entries, leafId } = await this.entries(threadId);
     const answer = e => e.type === 'message' && e.message.role === 'assistant' && !['error', 'aborted'].includes(e.message.stopReason) && contextTokens(e.message.usage) > 0;
     const last = activeBranch(entries, leafId).findLast(e => answer(e) || e.type === 'compaction' || e.type === 'context_edit');
-    if (!last || !answer(last)) return;
+    if (!last || !answer(last)) return logTokenUsage('skipped on resume: no answer since the latest compaction');
     const probe = await this.settingsProbe(this.catalog.get(threadId)?.cwd), model = sessionSettings(entries).model ?? probe.state.model;
     const window = (await probe.request('get_available_models')).models.find(m => m.provider === model?.provider && m.id === model.id)?.contextWindow;
     // A Pi started meanwhile gives its own.
-    if (this.loaded.has(threadId)) return;
+    if (this.loaded.has(threadId)) return logTokenUsage('skipped on resume: Pi started meanwhile');
     const total = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
     for (const e of entries) if (e.type === 'message' && e.message.role === 'assistant' && e.message.usage) for (const k of Object.keys(total)) total[k] += (k === 'total' ? contextTokens(e.message.usage) : e.message.usage[k]) || 0;
     this.tokenUsage(threadId, turnId, { tokens: contextTokens(last.message.usage), contextWindow: window }, total);
