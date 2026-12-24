@@ -44,7 +44,9 @@ test('exactly the requests in the method table are routed', async t => {
   const { protocol } = await stubProtocol(t, { prefix: 'remote-methods-', trash: { assertSessionNotOpen: async () => {} } });
   for (const method of new Set([...Object.keys(protocolMethods.requests), ...Object.keys(methodStatus)])) {
     const output = [];
-    await protocol.handle({ id: 1, method, params: { threadId: 'missing' } }, message => output.push(message));
+    // process/spawn answers only `cat <file>`; any other request is unknown to it.
+    const params = method === 'process/spawn' ? { command: ['cat', '/nonexistent'], cwd: '/', processHandle: 'p' } : { threadId: 'missing' };
+    await protocol.handle({ id: 1, method, params }, message => output.push(message));
     assert.equal(output[0].error?.code === -32601, !methodStatus[method], method);
   }
 });

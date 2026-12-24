@@ -1,0 +1,111 @@
+import "./isolated.mjs";
+import assert from 'node:assert/strict';
+import { mkdir, symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { stubProtocol } from './harness.mjs';
+import { responseLine } from '../src/daemon.mjs';
+import { dateOf } from '../src/handlers/files.mjs';
+
+const id = '019b5c2a-0000-7000-8000-000000000000';
+
+async function fixture(t) {
+  const { dir, protocol, client } = await stubProtocol(t, { prefix: 'codex-remote-spawn-', real: true });
+  protocol.catalog.set(id, { id });
+  const vis = join(dir, 'visualizations', ...dateOf(id), id);
+  await mkdir(vis, { recursive: true, mode: 0o700 });
+  await writeFile(join(vis, 'chart.html'), '<div>chart</div>');
+  const outside = join(dir, '..', `${dir.split('/').at(-1)}-outside`);
+  await mkdir(outside, { recursive: true });
+  t.after(async () => { const { rm } = await import('node:fs/promises'); await rm(outside, { recursive: true, force: true }); });
+  await writeFile(join(outside, 'plain.txt'), 'plain words');
+  await writeFile(join(dir, 'remote.json'), 'state secret');
+  await mkdir(join(outside, '.ssh'), { recursive: true });
+  await writeFile(join(outside, '.ssh', 'id_ed25519'), 'key secret');
+  await symlink(join(vis, 'chart.html'), join(outside, 'link.html'));
+  let n = 0;
+  // A spawn as the App sends it, and what the process reports.
+  const spawn = async (command, extra = {}) => {
+    const processHandle = `process:${++n}`;
+    const response = await client.raw('process/spawn', { command, cwd: '/', env: { PATH: '/usr/bin:/bin' }, processHandle, outputBytesCap: null, ...extra });
+    await delay(20);
+    const notes = client.records.filter(r => r.params?.processHandle === processHandle);
+    // The response comes first, then what the process wrote, then its exit.
+    const at = client.records.indexOf(client.records.find(r => r.id !== undefined && (r.result === response.result && r.error === response.error) && r.result !== undefined)), order = notes.map(r => client.records.indexOf(r));
+    if (response.result) assert.ok(order.every((i, k) => i > at && (k === 0 || i > order[k - 1])) && notes.at(-1)?.method === 'process/exited', JSON.stringify(notes.map(r => r.method)));
+    return { response, deltas: notes.filter(r => r.method === 'process/outputDelta').map(r => r.params), exited: notes.find(r => r.method === 'process/exited')?.params };
+  };
+  spawn.client = client;
+  return { dir, vis, outside, spawn, protocol };
+}
+
+test('process/spawn answers `cat <file>` as fs/readFile reads the file, without a process', async t => {
+  const { vis, outside, spawn } = await fixture(t);
+  const buffered = await spawn(['cat', join(vis, 'chart.html')]);
+  assert.deepEqual(buffered.response.result, {});
+  assert.deepEqual(buffered.exited, { processHandle: 'process:1', exitCode: 0, stdout: '<div>chart</div>', stderr: '', stdoutCapReached: false, stderrCapReached: false });
+  const streamed = await spawn(['cat', join(outside, 'plain.txt')], { streamStdoutStderr: true, outputBytesCap: 5 });
+  assert.deepEqual(streamed.deltas.map(d => [d.stream, Buffer.from(d.deltaBase64, 'base64').toString(), d.capReached]), [['stdout', 'plain', true]]);
+  assert.deepEqual([streamed.exited.exitCode, streamed.exited.stdout, streamed.exited.stdoutCapReached], [0, '', true]);
+  // A cap of nothing still says it was reached; stderr is capped as stdout is.
+  const none = await spawn(['cat', join(outside, 'plain.txt')], { streamStdoutStderr: true, outputBytesCap: 0 });
+  assert.deepEqual(none.deltas.map(d => [d.stream, d.deltaBase64, d.capReached]), [['stdout', '', true]]);
+  const err = await spawn(['cat', join(outside, 'none.txt')], { outputBytesCap: 4 });
+  assert.deepEqual([err.exited.stderr, err.exited.stderrCapReached], ['cat:', true]);
+});
+
+test('anything but `cat <normalized absolute path>` from / is unknown, and what fs/readFile refuses is not read', async t => {
+  const { dir, vis, outside, spawn } = await fixture(t);
+  const file = join(vis, 'chart.html');
+  for (const [command, extra] of [
+    [['cat', `${vis}/../${id}/chart.html`]], [['cat', 'chart.html']], [['cat', file, file]], [['cat']], [['/bin/cat', file]],
+    [['cat', file], { cwd: vis }], [['cat', file], { tty: true }], [['cat', file], { streamStdin: true }], [['cat', file], { env: { PATH: '/bin', X: '1' } }],
+    [['/bin/sh', '-c', 'printf "%s" "$HOME"']], [['cat', file], { threadId: id }], [['cat', file], { outputBytesCap: -1 }], [['cat', file], { timeoutMs: 1000 }], [['cat', `/${'a'.repeat(4096)}`]], [['cat', file], { processHandle: 'p'.repeat(257) }],
+  ]) {
+    const { response, deltas, exited } = await spawn(command, extra);
+    assert.equal(response.error?.code, -32601, JSON.stringify(command));
+    assert.deepEqual([deltas, exited], [[], undefined]);
+  }
+  // A link, a credential file, and a file of the state directory other than a visualization: refused as by fs/readFile.
+  for (const path of [join(outside, 'link.html'), join(outside, '.ssh', 'id_ed25519'), join(dir, 'remote.json')]) {
+    const { response, exited } = await spawn(['cat', path], { streamStdoutStderr: true });
+    assert.deepEqual(response.result, {}, path);
+    assert.equal(exited.exitCode, 1, path);
+    const { deltas } = await spawn(['cat', path], { streamStdoutStderr: true });
+    assert.deepEqual(deltas.map(d => [d.stream, Buffer.from(d.deltaBase64, 'base64').toString()]), [['stderr', `cat: ${path}: Permission denied\n`]], path);
+  }
+  const missing = await spawn(['cat', join(outside, 'none.txt')]);
+  assert.deepEqual([missing.exited.exitCode, missing.exited.stdout, missing.exited.stderr], [1, '', `cat: ${join(outside, 'none.txt')}: No such file or directory\n`]);
+});
+
+test('a cat spawn is logged with the kind of path it read', () => {
+  const at = { stateDir: '/s/codex-remote', home: '/h' };
+  assert.match(responseLine({ method: 'process/spawn', params: { command: ['cat', `/s/codex-remote/visualizations/2026/11/04/${id}/a.html`] } }, null, {}, at), / process\/spawn ok path:vis\/6$/);
+  assert.match(responseLine({ method: 'process/spawn', params: { command: ['/bin/sh', '-c', 'x'] } }, { code: -32601 }, undefined, at), /error:-32601[^]*$/);
+});
+
+test('a processHandle in use is refused until its process has reported its exit', async t => {
+  const { vis, protocol } = await fixture(t);
+  const out = [], emit = m => out.push(m), params = { command: ['cat', join(vis, 'chart.html')], cwd: '/', processHandle: 'same' };
+  await Promise.all([protocol.handle({ id: 1, method: 'process/spawn', params }, emit), protocol.handle({ id: 2, method: 'process/spawn', params }, emit)]);
+  await delay(20);
+  assert.deepEqual(out.filter(m => m.id !== undefined).map(m => m.error?.message ?? 'ok').sort(), ['ok', 'processHandle is already in use.']);
+  assert.equal(out.filter(m => m.method === 'process/exited').length, 1);
+  await protocol.handle({ id: 3, method: 'process/spawn', params }, emit);
+  assert.equal(out.find(m => m.id === 3).error, undefined);
+});
+
+test('output held for the exit stops at 10 MiB; streamed output is whole, as fs/readFile reads an attachment', { timeout: 60000 }, async t => {
+  const { spawn, protocol } = await fixture(t);
+  const { randomUUID } = await import('node:crypto');
+  const path = `/tmp/codex-remote-attachments/${id}/${randomUUID()}/big.png`;
+  const bytes = Buffer.alloc(11 * 1024 * 1024, 0x41);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes);
+  await spawn.client.request('fs/createDirectory', { path: join(path, '..'), recursive: true });
+  await spawn.client.request('fs/writeFile', { path, dataBase64: bytes.toString('base64') });
+  const held = await spawn(['cat', path]);
+  assert.deepEqual([held.exited.exitCode, held.exited.stdout.length, held.exited.stdoutCapReached], [0, 10 * 1024 * 1024, true]);
+  const streamed = await spawn(['cat', path], { streamStdoutStderr: true });
+  assert.deepEqual([streamed.deltas.reduce((n, d) => n + Buffer.from(d.deltaBase64, 'base64').length, 0), streamed.exited.stdoutCapReached], [bytes.length, false]);
+});

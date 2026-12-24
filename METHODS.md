@@ -1,6 +1,6 @@
 # Codex app-server methods
 
-Generated from the Codex 0.179.0 schema and `src/methods.mjs`. 54 implemented, 11 empty, 132 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
+Generated from the Codex 0.179.0 schema and `src/methods.mjs`. 55 implemented, 11 empty, 131 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
 Empty methods return no resources; unimplemented requests return -32601. Wildcards cover methods not already listed above them.
 
 ## Sessions and history
@@ -40,7 +40,8 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | `thread/shellCommand` | implemented | Pi `!` command: runs Pi user_bash hooks without a sandbox and adds the output to the session context |
 | `command/exec`, `command/exec/write`, `command/exec/terminate` | implemented | Official Codex Seatbelt sandbox via `codex sandbox`; readOnly or workspaceWrite only, no network, no PTY |
 | `thread/backgroundTerminals/list` | empty | Pi has no background terminal registry |
-| `thread/backgroundTerminals/*`, `command/exec/resize`, `process/*` | unimplemented |  |
+| `process/spawn` | implemented | Only `cat <file>` of a file `fs/readFile` would read, answered without running a process |
+| `thread/backgroundTerminals/*`, `command/exec/resize`, `process/writeStdin`, `process/kill`, `process/resizePty` | unimplemented |  |
 | `fs/watch`, `fs/unwatch`, `fs/createUniqueDirectory` | unimplemented |  |
 | `fs/*` | implemented | Private attachment cache, image previews, and read-only regular files at normalized absolute paths, except blocked credential paths; Optional visualization setup returns EACCES; Metadata of regular files and folders at normalized absolute paths, except blocked credential paths and Codex Remote's own state directory, where only the folders and files of thread visualizations answer |
 | `thread/attachment/list` | empty |  |

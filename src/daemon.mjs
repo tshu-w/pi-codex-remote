@@ -79,7 +79,9 @@ export function responseLine(req, err, res, places) {
   // A file request's message may name what it read; its kind of path stands in for it.
   const said = [-32601, -32602].includes(err?.code) && !(String(req.method).startsWith('fs/') && err.reason);
   const outcome = !err ? 'ok' : err.expected ? 'refused' : `error:${err.code ?? -32000}${said ? ` ${err.message}` : ''}`;
-  const kind = places && String(req.method).startsWith('fs/') ? pathKind(req.method === 'fs/copy' ? req.params?.sourcePath : req.params?.path, places) : undefined;
+  const file = req.method === 'fs/copy' ? req.params?.sourcePath : String(req.method).startsWith('fs/') ? req.params?.path
+    : req.method === 'process/spawn' && req.params?.command?.[0] === 'cat' ? req.params.command[1] : undefined;
+  const kind = places && file !== undefined ? pathKind(file, places) : undefined;
   return `${new Date().toISOString()} ${req.method} ${outcome}${typeof tid === 'string' && /^[0-9a-f-]{36}$/i.test(tid) ? ` thread:${tid}` : ''}${err?.reason ? ` reason:${err.reason}` : ''}${kind ? ` path:${kind}` : ''}`;
 }
 

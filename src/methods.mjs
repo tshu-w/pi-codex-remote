@@ -45,6 +45,7 @@ export const methodStatus = {
   'fs/readFile': ['implemented', 'Private attachment cache, image previews, and read-only regular files at normalized absolute paths, except blocked credential paths'],
   'fs/writeFile': ['implemented'],
   'fs/createDirectory': ['implemented', 'Optional visualization setup returns EACCES'],
+  'process/spawn': ['implemented', 'Only `cat <file>` of a file `fs/readFile` would read, answered without running a process'],
   'fs/getMetadata': ['implemented', "Metadata of regular files and folders at normalized absolute paths, except blocked credential paths and Codex Remote's own state directory, where only the folders and files of thread visualizations answer"],
   'fs/readDirectory': ['implemented'],
   'fs/remove': ['implemented'],

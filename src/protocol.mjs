@@ -10,13 +10,14 @@ import { foldQuietTurns, historyCursor } from './pages.mjs';
 import { configHandlers } from './handlers/config.mjs';
 import { execHandlers } from './handlers/exec.mjs';
 import { filesHandlers } from './handlers/files.mjs';
+import { processHandlers } from './handlers/process.mjs';
 import { historyHandlers } from './handlers/history.mjs';
 import { queueHandlers, queueMethods } from './handlers/queue.mjs';
 import { turnsHandlers, turnsMethods } from './handlers/turns.mjs';
 import { threadsHandlers, threadsMethods } from './handlers/threads.mjs';
 
 const checkSchema = (msg, method) => { const p = schemaViolation(msg, method); if (p) process.emitWarning(p, 'CodexSchemaWarning'); };
-const handlers = { ...configHandlers, ...execHandlers, ...filesHandlers, ...turnsHandlers, ...threadsHandlers, ...historyHandlers, ...queueHandlers };
+const handlers = { ...configHandlers, ...execHandlers, ...filesHandlers, ...processHandlers, ...turnsHandlers, ...threadsHandlers, ...historyHandlers, ...queueHandlers };
 const mutatingMethods = new Set([
   'thread/resume', 'thread/settings/update', 'thread/fork', 'thread/inject_items', 'thread/revert', 'thread/name/set', 'thread/compact/start',
   'thread/shellCommand', 'thread/delete', 'thread/archive', 'thread/unarchive', 'turn/start', 'turn/interrupt',
@@ -400,7 +401,8 @@ export class Protocol {
   async handle(message, emit) {
     if (message.id == null) return;
     let releaseMutation, barrier, responded = false;
-    const threadId = message.params?.threadId;
+    // A process reads no thread: a threadId it is given holds none.
+    const threadId = message.method === 'process/spawn' ? undefined : message.params?.threadId;
     try {
       await this.ready;
       if (threadId) { await this.releases.get(threadId); this.inUse.set(threadId, (this.inUse.get(threadId) ?? 0) + 1); }
