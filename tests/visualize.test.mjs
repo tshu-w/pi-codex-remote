@@ -173,3 +173,60 @@ test('a visual of a tool whose item shows joins the answer under an ID of its ow
   assert.deepEqual(items.filter(i => i.id === board[0].id).map(i => [i.type, i.status]), [[board[0].type, 'completed']]);
   assert.deepEqual(items.filter(i => i.type === 'agentMessage' && i.phase === 'final_answer').map(i => i.text), [answers[0].text]);
 });
+
+test('visualize takes the fragment from a file at an absolute path instead, as it takes html, and no other file', { timeout: 180000 }, async t => {
+  const f = await setup(t, { visualize: true });
+  const { client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  const { mkdir: md, writeFile: wf, symlink: ln, readdir: rd, readFile: rf, rm } = await import('node:fs/promises');
+  const dir = join(f.state, 'pi/codex-remote/visualizations', ...dateOf(thread.id), thread.id);
+  const fragment = join(f.cwd, 'board.html');
+  await wf(fragment, '<div id="board">from a file</div>');
+  // The result of the last visualize call, from the session file.
+  const lastResult = async () => {
+    const file = (await rd(f.sessions, { recursive: true })).find(p => p.endsWith('.jsonl'));
+    return (await rf(join(f.sessions, file), 'utf8')).split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(e => e.message?.role === 'toolResult' && e.message.toolName === 'visualize').at(-1).message;
+  };
+  const call = async args => { await client.turn(thread.id, `calls ${JSON.stringify([['visualize', args]])}`); return lastResult(); };
+  const ok = await call({ name: 'board', path: fragment });
+  assert.equal(ok.isError, false, JSON.stringify(ok.content));
+  assert.equal(await rf(join(dir, 'board.html'), 'utf8'), '<div id="board">from a file</div>');
+  assert.equal(ok.details.mcpApp.uri, 'ui://pi/visualize/board');
+  // Refused: both or neither, a relative path, a link, where credentials are kept, the bridge's state, over 5 MB, no file.
+  await md(join(f.cwd, '.ssh'));
+  await wf(join(f.cwd, '.ssh', 'board.html'), '<b>key</b>');
+  await wf(join(f.cwd, '.env.html'), '<b>env</b>');
+  await ln(fragment, join(f.cwd, 'link.html'));
+  await wf(join(f.state, 'pi/codex-remote', 'inner.html'), '<b>state</b>');
+  await wf(join(f.cwd, 'huge.html'), 'x'.repeat(5 * 1000 * 1000 + 1));
+  await md(join(f.cwd, 'folder.html'));
+  // Folders that are links lead nowhere, also to the workspace; a key folder or the state is refused for what it is.
+  const { link: hard } = await import('node:fs/promises');
+  await ln(f.cwd, join(f.root, 'alias'));
+  await ln(join(f.cwd, '.ssh'), join(f.cwd, 'keys'));
+  await ln(join(f.state, 'pi/codex-remote'), join(f.cwd, 'remote'));
+  await hard(fragment, join(f.cwd, 'second-name.html'));
+  assert.match((await call({ name: 'hard', path: fragment })).content[0].text, /one name/);
+  await rm(join(f.cwd, 'second-name.html'));
+  assert.match((await call({ name: 'alias', path: join(f.root, 'alias', 'board.html') })).content[0].text, /without links/);
+  // A folder others may change is not one to read through.
+  const { chmod: cm } = await import('node:fs/promises');
+  await md(join(f.cwd, 'open'));
+  await wf(join(f.cwd, 'open', 'x.html'), '<b>x</b>');
+  await cm(join(f.cwd, 'open'), 0o777);
+  assert.match((await call({ name: 'open', path: join(f.cwd, 'open', 'x.html') })).content[0].text, /folders of yours/);
+  const kept = /where credentials or Codex Remote's state are kept/;
+  for (const [args, error] of [
+    [{ name: 'x', html: '<b>a</b>', path: fragment }, /exactly one/], [{ name: 'x' }, /exactly one/], [{ name: 'x', path: 'board.html' }, /absolute path/],
+    [{ name: 'x', path: join(f.cwd, 'link.html') }, /not a link/], [{ name: 'x', path: join(f.cwd, '.ssh', 'board.html') }, kept], [{ name: 'x', path: join(f.cwd, '.env.html') }, kept],
+    [{ name: 'x', path: join(f.state, 'pi/codex-remote', 'inner.html') }, kept], [{ name: 'x', path: join(f.cwd, 'keys', 'board.html') }, /without links/], [{ name: 'x', path: join(f.cwd, 'remote', 'inner.html') }, /without links/],
+    [{ name: 'x', path: join(f.state, 'PI/codex-remote', 'inner.html') }, kept],
+    [{ name: 'x', path: join(f.cwd, 'huge.html') }, /over 5 MB/], [{ name: 'x', path: join(f.cwd, 'folder.html') }, /must name a file/], [{ name: 'x', path: join(f.cwd, 'missing.html') }, /No file/],
+    [{ name: 'X', path: fragment }, /lowercase/], [{ name: 'x', path: join(f.cwd, 'line\nbreak.html') }, /absolute path/],
+  ]) {
+    const r = await call(args);
+    assert.equal(r.isError, true, JSON.stringify(args));
+    assert.match(r.content[0].text, error, JSON.stringify(args));
+  }
+  assert.deepEqual((await rd(dir)).sort(), ['board.html']);
+});

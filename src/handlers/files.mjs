@@ -16,10 +16,11 @@ export const credentialNames = {
   paths: ['gh/hosts.yml', 'gh/hosts.yaml', 'git/credentials', '.docker/config.json', '.config/gcloud', '.cargo/credentials', '.cargo/credentials.toml', '.gem/credentials'],
 };
 const blockedDirs = new Set(credentialNames.folders);
-const blockedFile = new RegExp(`^(?:${credentialNames.files.map(f => f.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*')).join('|')})$`, 'i');
+const blockedFile = new RegExp(`^(?:${credentialNames.files.map(f => f.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*')).join('|')})$`, 'is');
 const blockedPaths = credentialNames.paths.map(p => `/${p.toLowerCase()}/`);
 const openFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
-const isBlocked = p => p.split(sep).some(part => blockedDirs.has(part.toLowerCase())) || blockedFile.test(basename(p))
+/** Whether a path is one where credentials are kept, by its names, as the file layer refuses it. */
+export const isBlocked = p => p.split(sep).some(part => blockedDirs.has(part.toLowerCase())) || blockedFile.test(basename(p))
   || blockedPaths.some(b => `${p.toLowerCase()}/`.includes(b));
 const isNormalized = v => typeof v === 'string' && v.length <= 4096 && isAbsolute(v) && !/[\x00-\x1f\x7f\\]/.test(v) && normalize(v) === v && !v.endsWith('/');
 
@@ -40,7 +41,7 @@ export const dateOf = id => {
 // A folder only this user, or the system, can change the entries of: owned by either, writable by no one else, unless
 // sticky, where others may add entries but not replace ours. Access lists are not read.
 const owned = info => info.uid === process.getuid?.() && !(info.mode & 0o022);
-async function privateTo(dir) {
+export async function privateTo(dir) {
   for (let d = dir; ; d = dirname(d)) {
     const info = await lstat(d).catch(() => undefined);
     // The one link allowed on the way is macOS's own alias of /var, /tmp, or /etc into /private, whose real path the caller

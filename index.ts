@@ -9,7 +9,9 @@ import { registerForkCommand } from "./src/fork-command.mjs";
 import { registerInjectCommand } from "./src/inject-command.mjs";
 import { registerRevertCommand } from "./src/revert-command.mjs";
 import * as files from "./src/handlers/files.mjs";
-import { saveVisualization, VISUALIZE_DESCRIPTION, VISUALIZE_TOOL } from "./src/visualize.mjs";
+// By namespace too: readFragment is newer than the rest (see below).
+import * as visualize from "./src/visualize.mjs";
+const { saveVisualization, VISUALIZE_DESCRIPTION, VISUALIZE_TOOL } = visualize;
 import { takeMark, unmarked, VIA, wrapForModel } from "./src/via.mjs";
 
 const version = codeVersion().then(value => ({ value }), error => ({ error }));
@@ -29,9 +31,17 @@ export default function codexRemote(pi: ExtensionAPI) {
   // that loaded files.mjs before it could check visualization folders keeps that module, and gets the tool when it restarts.
   if (existsSync(paths().enabled) && typeof (files as { visualization?: unknown }).visualization === "function") pi.registerTool({
     name: VISUALIZE_TOOL, label: "Visualize", description: VISUALIZE_DESCRIPTION,
-    parameters: { type: "object", properties: { name: { type: "string" }, html: { type: "string" } }, required: ["name", "html"], additionalProperties: false } as never,
-    async execute(_id, params: { name: string; html: string }, _signal, _update, ctx) {
-      const path = await saveVisualization(paths().state, ctx.sessionManager.getSessionId(), params.name, params.html);
+    parameters: { type: "object", properties: {
+      name: { type: "string" }, html: { type: "string" },
+      path: { type: "string", description: "Absolute path of a file that holds the fragment, instead of `html`." },
+    }, required: ["name"], additionalProperties: false } as never,
+    async execute(_id, params: { name: string; html?: string; path?: string }, _signal, _update, ctx) {
+      if ((params.html === undefined) === (params.path === undefined)) throw new Error("Give exactly one of `html` and `path`.");
+      // A Pi that loaded visualize.mjs before it read files keeps that module until it restarts.
+      const read = (visualize as { readFragment?: (stateDir: string, path: string) => Promise<string> }).readFragment;
+      if (params.path !== undefined && typeof read !== "function") throw new Error("Reading a fragment from a file needs Pi restarted.");
+      const html = params.path === undefined ? params.html : await read!(paths().state, params.path);
+      const path = await saveVisualization(paths().state, ctx.sessionManager.getSessionId(), params.name, html);
       // As any tool's result shows an interface (README, "Interfaces in tool results").
       return { content: [{ type: "text", text: path }], details: { name: params.name, path, mcpApp: { v: 1, uri: `ui://pi/${VISUALIZE_TOOL}/${params.name}`, format: "fragment", path } } };
     },

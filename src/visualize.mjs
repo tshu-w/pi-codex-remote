@@ -1,13 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, open, readdir, readFile, rename, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
+import { dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 // By namespace: a running Pi may hold an older files.mjs, against which named imports would fail to link (see index.ts).
 import * as files from './handlers/files.mjs';
 
 const { dateOf, htmlName, uuidV7, visualization } = files;
 
 export const VISUALIZE_TOOL = 'visualize';
-export const VISUALIZE_DESCRIPTION = "Saves an HTML fragment as <name>.html in this conversation's visualization folder; where the conversation is viewed in the ChatGPT app, it is shown at this point of the conversation. `name` is lowercase letters, digits, and hyphens; the same name replaces that visual, also where it was shown earlier. The fragment has no <html>, <head>, or <body>, loads scripts, styles, and fonts only from cdnjs.cloudflare.com, cdn.jsdelivr.net, esm.sh, unpkg.com, fonts.googleapis.com, fonts.gstatic.com, and fonts.bunny.net, as no other request goes through, and is at most 5 MB. The result gives the file's path.";
+export const VISUALIZE_DESCRIPTION = "Saves an HTML fragment, given as `html` or in the file at `path`, as <name>.html in this conversation's visualization folder; where the conversation is viewed in the ChatGPT app, it is shown at this point of the conversation. `name` is lowercase letters, digits, and hyphens; the same name replaces that visual, also where it was shown earlier. The fragment has no <html>, <head>, or <body>, loads scripts, styles, and fonts only from cdnjs.cloudflare.com, cdn.jsdelivr.net, esm.sh, unpkg.com, fonts.googleapis.com, fonts.gstatic.com, and fonts.bunny.net, as no other request goes through, and is at most 5 MB. The result gives the file's path.";
 // As the daemon serves them (src/handlers/files.mjs).
 const maxBytes = 5 * 1000 * 1000;
 
@@ -46,6 +47,60 @@ export async function saveVisualization(stateDir, threadId, name, html) {
     throw e;
   }
   return path;
+}
+
+const within = (p, dir) => p === dir || p.startsWith(`${dir}/`);
+const kept = () => new Error("`path` is where credentials or Codex Remote's state are kept.");
+// Whether a real path is in the state directory, by the identity of its folders, whatever names lead to it.
+async function inState(real, stateDir) {
+  const state = await stat(stateDir).catch(() => undefined);
+  if (!state) return true;
+  for (let d = dirname(real); ; d = dirname(d)) {
+    const at = await stat(d).catch(() => undefined);
+    if (!at || (at.dev === state.dev && at.ino === state.ino)) return true;
+    if (d === dirname(d)) return false;
+  }
+}
+
+/**
+ * The fragment a file holds, as a script wrote it: `path` absolute, naming a plain file of one name, reached through folders
+ * only this user or the system can change, none a link but macOS's aliases into /private, not
+ * where credentials are kept (as the file layer refuses them) nor in Codex Remote's state, by its name and by the real
+ * place of the file opened; at most 5 MB.
+ */
+export async function readFragment(stateDir, path) {
+  if (typeof files.isBlocked !== 'function' || typeof files.privateTo !== 'function') throw new Error('Reading a fragment from a file needs Pi restarted.');
+  if (typeof path !== 'string' || !isAbsolute(path) || normalize(path) !== path || path.endsWith('/') || /[\x00-\x1f\x7f]/.test(path)) throw new Error('`path` must be an absolute path.');
+  // Before anything of the file is told.
+  // The state's name in any case, as a volume may not tell cases apart.
+  if (files.isBlocked(path) || within(path.toLowerCase(), resolve(stateDir).toLowerCase())) throw kept();
+  // Through folders only this user or the system can change, none a link but macOS's own aliases, so that none is swapped.
+  if (!(await files.privateTo(dirname(path)))) throw new Error('`path` must lead through folders of yours, without links.');
+  let handle;
+  try { handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0)); }
+  catch (e) {
+    if (e.code === 'ENOENT') throw new Error(`No file at ${path}.`);
+    if (e.code === 'ELOOP') throw new Error('`path` must name the file itself, not a link to it.');
+    throw e;
+  }
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile()) throw new Error('`path` must name a file.');
+    if (opened.nlink !== 1) throw new Error('`path` must name a file of one name.');
+    // Of this user's, as a folder others may add to, as /tmp, holds theirs too.
+    if (opened.uid !== process.getuid?.()) throw new Error('`path` must name a file of yours.');
+    // Its real place, as the file opened: checked there too.
+    const real = await realpath(path), at = await lstat(real);
+    if (at.dev !== opened.dev || at.ino !== opened.ino) throw new Error('The file changed while it was opened.');
+    if (files.isBlocked(real) || await inState(real, stateDir)) throw kept();
+    if (!(await files.privateTo(dirname(real)))) throw new Error('`path` must lead through folders of yours, without links.');
+    if (opened.size > maxBytes) throw new Error('The fragment is over 5 MB.');
+    const buf = Buffer.alloc(maxBytes + 1);
+    let size = 0;
+    for (let n; size < buf.length && (n = (await handle.read(buf, size, buf.length - size, size)).bytesRead); size += n);
+    if (size > maxBytes) throw new Error('The fragment is over 5 MB.');
+    return buf.subarray(0, size).toString('utf8');
+  } finally { await handle.close(); }
 }
 
 /** Copies a thread's visualizations, those a read would answer, to another thread, as a copy of its history shows them. */

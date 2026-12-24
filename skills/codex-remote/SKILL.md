@@ -24,6 +24,7 @@ Use a visual for something the user needs to see or explore: a chart, a diagram,
 ### Fragment
 
 - Write literal markup, not a string escaped with `\"` or `\n`, and no `<!doctype>`, `<html>`, `<head>`, or `<body>`.
+- A script can write the fragment to a file instead; pass its absolute path to `visualize` as `path`.
 - At most 5 MB; aggregate data to stay under 1 MB.
 - Give the root element a unique `id` and select it with `document.getElementById`.
 - Fill the width, down to 320px. Let the content set the height: no internal scrolling, `position: fixed`, or viewport-height units.
