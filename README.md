@@ -12,9 +12,9 @@ pi install git:github.com/tshu-w/pi-codex-remote
 
 Run in Pi:
 
+- `/codex-remote`: show the daemon and connection state
 - `/codex-remote pair`: start the background daemon and show a pairing code: in a Pi terminal a QR code, which closes once the phone uses it; over RPC a link and a manual code
 - `/codex-remote start`: start the daemon with the existing pairing, from a Pi terminal
-- `/codex-remote status`: show the daemon and connection state
 - `/codex-remote stop`: stop the daemon
 
 Pi sessions started while Codex Remote is on have a `visualize` tool: a visual it saves shows in the ChatGPT app at that point of the conversation.

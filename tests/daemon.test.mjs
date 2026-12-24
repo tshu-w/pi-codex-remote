@@ -744,3 +744,14 @@ test('input typed in Pi, as an App message taken back from the queue and sent ag
   assert.deepEqual(await input({ type: 'input', text: `taken back ${SENTINEL} and edited`, source: 'interactive' }, {}), { action: 'transform', text: 'taken back and edited', images: undefined });
   assert.equal(await input({ type: 'input', text: 'plain', source: 'interactive' }, {}), undefined);
 });
+
+test('/codex-remote without an action shows the status; status is not an action of its own', async t => {
+  const codexRemote = await loadExtension(t, { control: `async action => action === 'status' ? { status: 'connected', log: 'log' } : {}` });
+  const { command } = register(codexRemote);
+  const notices = [];
+  const ui = { notify: (text, type) => notices.push([type, text]), setWidget: () => {} };
+  await command().handler('', { mode: 'rpc', hasUI: true, ui });
+  await command().handler('status', { mode: 'rpc', hasUI: true, ui });
+  assert.deepEqual(notices, [['info', 'Codex Remote: connected\nLog: log'], ['error', 'Usage: /codex-remote start|pair|stop']]);
+  assert.deepEqual(command().getArgumentCompletions('').map(a => a.value), ['start', 'pair', 'stop']);
+});

@@ -16,7 +16,6 @@ const version = codeVersion().then(value => ({ value }), error => ({ error }));
 const actions = [
   { value: "start", label: "start", description: "Start the background daemon" },
   { value: "pair", label: "pair", description: "Pair a device" },
-  { value: "status", label: "status", description: "Show daemon and connection status" },
   { value: "stop", label: "stop", description: "Stop the background daemon" },
 ];
 
@@ -80,11 +79,13 @@ export default function codexRemote(pi: ExtensionAPI) {
     }
   });
   pi.registerCommand("codex-remote", {
-    description: "Connect ChatGPT to Pi: start, pair, status, stop",
+    description: "Connect ChatGPT to Pi: start, pair, stop; without an action, show the status",
     getArgumentCompletions: prefix => { const items = actions.filter(a => a.value.startsWith(prefix.trim())); return items.length ? items : null; },
     handler: async (args, ctx) => {
-      const action = args.trim() || "status";
-      if (!actions.some(a => a.value === action)) return ctx.ui.notify("Usage: /codex-remote start|pair|status|stop", "error");
+      const arg = args.trim();
+      if (arg && !actions.some(a => a.value === arg)) return ctx.ui.notify("Usage: /codex-remote start|pair|stop", "error");
+      // Without an action, the status.
+      const action = arg || "status";
       if (ctx.mode !== "tui" && (action === "start" || (action === "pair" && !ctx.hasUI))) return ctx.ui.notify("Enable and pair Codex Remote from a Pi terminal.", "error");
       let loader: Loader | undefined;
       if (ctx.mode === "tui") {
