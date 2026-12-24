@@ -17,7 +17,7 @@ Run in Pi:
 - `/codex-remote status`: show the daemon and connection state
 - `/codex-remote stop`: stop the daemon
 
-After `pair` or `start`, Pi sessions started from then on have a `visualize` tool: a visual it saves shows in the ChatGPT app at that point of the conversation.
+Pi sessions started while Codex Remote is on have a `visualize` tool: a visual it saves shows in the ChatGPT app at that point of the conversation.
 
 After `pair` or `start`, the daemon starts with Pi and restarts after plugin updates, until `stop`.
 
