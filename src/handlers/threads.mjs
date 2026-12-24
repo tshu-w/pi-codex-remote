@@ -28,7 +28,8 @@ const ignorePidsOf = rpc => ({ ignorePids: rpc?.child?.pid ? [rpc.child.pid] : [
 export const threadsHandlers = {
   async 'thread/goal/get'(p) { await this.thread(p.threadId); return { goal: null }; },
   async 'thread/attachment/list'(p) { reqStr(p.threadId, 'threadId'); await this.thread(p.threadId); return { data: [], nextCursor: null }; },
-  async 'threadSection/list'() { return { data: [], nextCursor: null }; },
+  // The App asks after starting; Pi keeps no rollouts, so the request is only acknowledged, which it does not repeat.
+  async 'rollout/compress'() { return {}; },
   async 'thread/backgroundTerminals/list'() { return { data: [], nextCursor: null }; },
   async 'thread/loaded/list'(p) { return offsetPage([...this.loaded.keys()], p, Math.max(this.loaded.size, 1)); },
   async 'thread/unsubscribe'(p, emit) { this.unsubscribe(p.threadId, emit); return { status: 'unsubscribed' }; },

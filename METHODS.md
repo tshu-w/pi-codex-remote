@@ -1,6 +1,6 @@
 # Codex app-server methods
 
-Generated from the Codex 0.179.0 schema and `src/methods.mjs`. 55 implemented, 11 empty, 131 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
+Generated from the Codex 0.179.0 schema and `src/methods.mjs`. 56 implemented, 10 empty, 131 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
 Empty methods return no resources; unimplemented requests return -32601. Wildcards cover methods not already listed above them.
 
 ## Sessions and history
@@ -27,7 +27,8 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | `thread/inject_items` | implemented | User message items with input_text content only; the model sees them from the next turn on, and they do not show as turns |
 | `thread/compact/start`, `thread/revert` | implemented | Keeps the abandoned branch in the Pi session file |
 | `thread/queue/*` | implemented | Loaded Remote-owned threads automatically consume queued input; interrupt pauses consumption; Durable pending submissions; text and base64 data URL images only; Loaded Remote-owned threads only; resumes a paused queue. Uncertain dispatches are not retried: inspect history before deleting and resubmitting the entry |
-| `thread/goal/get`, `threadSection/list`, `collaborationMode/list` | empty |  |
+| `thread/goal/get`, `collaborationMode/list` | empty |  |
+| `threadSection/list` | unimplemented |  |
 | `thread/goal/*`, `threadSection/*`, `thread/section/move`, `project/*` | unimplemented |  |
 | `thread/realtime/*`, `thread/sample`, `thread/sample/cancel`, `thread/prediction/request` | unimplemented |  |
 | `turn/settings/update`, `review/start`, `thread/prepareApprovedPlan` | unimplemented |  |
@@ -40,7 +41,7 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | `thread/shellCommand` | implemented | Pi `!` command: runs Pi user_bash hooks without a sandbox and adds the output to the session context |
 | `command/exec`, `command/exec/write`, `command/exec/terminate` | implemented | Official Codex Seatbelt sandbox via `codex sandbox`; readOnly or workspaceWrite only, no network, no PTY |
 | `thread/backgroundTerminals/list` | empty | Pi has no background terminal registry |
-| `process/spawn` | implemented | Only `cat <file>` of a file `fs/readFile` would read, answered without running a process |
+| `process/spawn` | implemented | Only `cat <file>` of a file `fs/readFile` would read, `pwd -P` in a folder `fs/getMetadata` answers, and `printf "$HOME"`, answered without running a process; other commands fail as a spawn that did not start |
 | `thread/backgroundTerminals/*`, `command/exec/resize`, `process/writeStdin`, `process/kill`, `process/resizePty` | unimplemented |  |
 | `fs/watch`, `fs/unwatch`, `fs/createUniqueDirectory` | unimplemented |  |
 | `fs/*` | implemented | Private attachment cache, image previews, and read-only regular files at normalized absolute paths, except blocked credential paths; Optional visualization setup returns EACCES; Metadata of regular files and folders at normalized absolute paths, except blocked credential paths and Codex Remote's own state directory, where only the folders and files of thread visualizations answer |
@@ -70,6 +71,7 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | `account/read` | implemented | Returns no account information; Pi manages model authentication |
 | `getAuthStatus` | implemented | Legacy handshake; Pi manages authentication, no token is returned |
 | `remoteControl/*`, `account/*`, `accountSession/*`, `userVerification/*` | unimplemented |  |
-| `thread/memoryMode/set`, `thread/memory/read`, `memory/*`, `rollout/*` | unimplemented |  |
+| `rollout/*` | implemented | Acknowledged; Pi keeps no rollouts to compress |
+| `thread/memoryMode/set`, `thread/memory/read`, `memory/*` | unimplemented |  |
 | `environment/*`, `thread/environment/*`, `externalAgentConfig/*` | unimplemented |  |
 | `server/diagnostics`, `feedback/upload`, `feedback/save`, `mock/*` | unimplemented |  |

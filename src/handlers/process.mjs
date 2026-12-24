@@ -1,51 +1,67 @@
+import { realpath } from 'node:fs/promises';
 import { isAbsolute, posix } from 'node:path';
 import { invalid } from '../codex.mjs';
 import { filesHandlers } from './files.mjs';
 
-const notFound = () => Object.assign(new Error('Method not found: process/spawn'), { code: -32601 });
+// Any other command: the App takes -32601 for "this connection cannot spawn" and then reads nothing more by `cat`.
+const refused = () => Object.assign(new Error('Codex Remote does not run this command.'), { code: -32000 });
 const keys = new Set(['command', 'cwd', 'env', 'processHandle', 'outputBytesCap', 'streamStdoutStderr', 'timeoutMs']);
 const nullableInt = v => v == null || (Number.isSafeInteger(v) && v >= 0);
+const normal = path => typeof path === 'string' && path.length <= 4096 && isAbsolute(path) && posix.normalize(path) === path;
+const HOME = 'printf "%s" "$HOME"';
 
-/** The file a spawn request reads, when it is exactly `cat <file>` from `/`, as the App reads a visualization. */
-function catOf(p) {
+/**
+ * What a spawn request asks, when it is one of the App's fixed commands: `cat <file>` from `/` (a visualization),
+ * `pwd -P` in a folder, or `/bin/sh -c 'printf "%s" "$HOME"'` from `/` (its roots).
+ */
+function askOf(p) {
   if (!p || typeof p !== 'object' || Object.keys(p).some(k => !keys.has(k))) return;
-  const c = p.command;
-  if (!Array.isArray(c) || c.length !== 2 || c[0] !== 'cat' || typeof c[1] !== 'string') return;
-  const path = c[1];
-  // As long as a path the file layer takes at most, so that a refusal names it in a line of bounded size.
-  if (path.length > 4096 || !isAbsolute(path) || posix.normalize(path) !== path || path.endsWith('/')) return;
   // A handle the App makes (`process:<uuid>`) fits; no other size goes into the notifications.
-  if (p.cwd !== '/' || typeof p.processHandle !== 'string' || !p.processHandle || p.processHandle.length > 256) return;
-  // A read here does not run long enough for a time limit to apply, so none is taken.
-  if (!nullableInt(p.outputBytesCap) || p.timeoutMs != null || (p.streamStdoutStderr !== undefined && typeof p.streamStdoutStderr !== 'boolean')) return;
+  if (typeof p.processHandle !== 'string' || !p.processHandle || p.processHandle.length > 256) return;
+  if (!nullableInt(p.outputBytesCap) || !nullableInt(p.timeoutMs) || (p.streamStdoutStderr !== undefined && typeof p.streamStdoutStderr !== 'boolean')) return;
   if (p.env != null && (typeof p.env !== 'object' || Array.isArray(p.env) || Object.entries(p.env).some(([k, v]) => k !== 'PATH' || (v !== null && typeof v !== 'string')))) return;
-  return path;
+  const c = p.command;
+  if (!Array.isArray(c) || !c.every(a => typeof a === 'string')) return;
+  // The App's `cat` passes no time limit; a read here does not run long enough for one to apply.
+  if (c.length === 2 && c[0] === 'cat' && normal(c[1]) && !c[1].endsWith('/') && p.cwd === '/' && p.timeoutMs == null) return { cat: c[1] };
+  if (c.length === 2 && c[0] === 'pwd' && c[1] === '-P' && normal(p.cwd) && (p.cwd === '/' || !p.cwd.endsWith('/'))) return { pwd: p.cwd };
+  if (c.length === 3 && c[0] === '/bin/sh' && c[1] === '-c' && c[2] === HOME && p.cwd === '/') return { home: true };
+}
+
+/** What the command writes, read as fs/readFile and fs/getMetadata read with their checks; a failure as the tool says it. */
+async function run(ask, emit) {
+  if (ask.home) return { out: Buffer.from(process.env.HOME ?? '') };
+  if (ask.pwd) {
+    // A folder fs/getMetadata answers for, at its real place, which it answers for too.
+    // Not an entry of the attachment cache or the previews, which have no place on disk to tell.
+    const folder = async path => !this.attachments.owns(path, emit) && !this.previews.contains(path)
+      && (await filesHandlers['fs/getMetadata'].call(this, { path }, emit).catch(() => undefined))?.isDirectory === true;
+    const real = await folder(ask.pwd) ? await realpath(ask.pwd).catch(() => undefined) : undefined;
+    if (!real || !(await folder(real))) return { err: Buffer.from(`pwd: ${ask.pwd}: No such file or directory\n`) };
+    return { out: Buffer.from(`${real}\n`) };
+  }
+  try { return { out: Buffer.from((await filesHandlers['fs/readFile'].call(this, { path: ask.cat }, emit)).dataBase64, 'base64') }; }
+  catch (e) { return { err: Buffer.from(`cat: ${ask.cat}: ${e.message === 'File not found.' ? 'No such file or directory' : 'Permission denied'}\n`) }; }
 }
 
 // Handles of a connection that have not reported their exit yet.
 const running = new WeakMap();
 
 export const processHandlers = {
-  /**
-   * Only `cat <file>`: the file is read as fs/readFile reads it, with its checks and limit, and reported as the process
-   * would report it. No process runs; any other command is unknown here, as before.
-   */
+  /** Only the App's fixed commands, answered without running a process; any other is refused, as a failed spawn. */
   async 'process/spawn'(p, emit) {
-    const path = catOf(p);
-    if (!path) throw notFound();
+    const ask = askOf(p);
+    if (!ask) throw refused();
     const handles = running.get(emit) ?? new Set(), handle = p.processHandle;
     if (handles.has(handle)) throw invalid('processHandle is already in use.');
     handles.add(handle); running.set(emit, handles);
-    let data, failure;
-    try {
-      try { data = Buffer.from((await filesHandlers['fs/readFile'].call(this, { path }, emit)).dataBase64, 'base64'); }
-      catch (e) { failure = Buffer.from(`cat: ${path}: ${e.message === 'File not found.' ? 'No such file or directory' : 'Permission denied'}\n`); }
-    } catch (e) { handles.delete(handle); throw e; }
+    let result;
+    try { result = await run.call(this, ask, emit); } catch (e) { handles.delete(handle); throw e; }
     const stream = p.streamStdoutStderr === true;
     // Output held for the exit notification fits in one message: at most 10 MiB, as fs/readFile reads outside attachments.
     const cap = Math.min(p.outputBytesCap ?? Infinity, stream ? Infinity : 10 * 1024 * 1024), take = b => b.subarray(0, Math.min(b.length, cap));
-    const out = take(data ?? Buffer.alloc(0)), err = take(failure ?? Buffer.alloc(0));
-    const outCapped = !!data && data.length > out.length, errCapped = !!failure && failure.length > err.length;
+    const outAll = result.out ?? Buffer.alloc(0), errAll = result.err ?? Buffer.alloc(0), out = take(outAll), err = take(errAll);
+    const outCapped = outAll.length > out.length, errCapped = errAll.length > err.length;
     // After the response, as a process reports what it does once it has started.
     setImmediate(() => {
       try {
@@ -53,7 +69,7 @@ export const processHandlers = {
           if (bytes.length || capped) this.emitDirect(emit, 'process/outputDelta', { processHandle: handle, stream: name, deltaBase64: bytes.toString('base64'), capReached: capped });
         }
         this.emitDirect(emit, 'process/exited', {
-          processHandle: handle, exitCode: failure ? 1 : 0,
+          processHandle: handle, exitCode: result.err ? 1 : 0,
           stdout: stream ? '' : out.toString('utf8'), stderr: stream ? '' : err.toString('utf8'),
           stdoutCapReached: outCapped, stderrCapReached: errCapped,
         });

@@ -55,16 +55,16 @@ test('process/spawn answers `cat <file>` as fs/readFile reads the file, without 
   assert.deepEqual([err.exited.stderr, err.exited.stderrCapReached], ['cat:', true]);
 });
 
-test('anything but `cat <normalized absolute path>` from / is unknown, and what fs/readFile refuses is not read', async t => {
+test('anything but the fixed commands fails as a spawn that did not start (never -32601, which the App takes for no spawn at all), and what fs/readFile refuses is not read', async t => {
   const { dir, vis, outside, spawn } = await fixture(t);
   const file = join(vis, 'chart.html');
   for (const [command, extra] of [
     [['cat', `${vis}/../${id}/chart.html`]], [['cat', 'chart.html']], [['cat', file, file]], [['cat']], [['/bin/cat', file]],
     [['cat', file], { cwd: vis }], [['cat', file], { tty: true }], [['cat', file], { streamStdin: true }], [['cat', file], { env: { PATH: '/bin', X: '1' } }],
-    [['/bin/sh', '-c', 'printf "%s" "$HOME"']], [['cat', file], { threadId: id }], [['cat', file], { outputBytesCap: -1 }], [['cat', file], { timeoutMs: 1000 }], [['cat', `/${'a'.repeat(4096)}`]], [['cat', file], { processHandle: 'p'.repeat(257) }],
+    [['/bin/sh', '-c', 'printf "%s" "$HOME"; id']], [['/bin/sh', '-c', 'printf "%s" "$HOME"'], { cwd: vis }], [['pwd']], [['pwd', '-P'], { cwd: 'relative' }], [['pwd', '-P'], { cwd: `${vis}/` }], [['cat', file], { threadId: id }], [['cat', file], { outputBytesCap: -1 }], [['cat', file], { timeoutMs: 1000 }], [['cat', `/${'a'.repeat(4096)}`]], [['cat', file], { processHandle: 'p'.repeat(257) }],
   ]) {
     const { response, deltas, exited } = await spawn(command, extra);
-    assert.equal(response.error?.code, -32601, JSON.stringify(command));
+    assert.deepEqual(response.error && { code: response.error.code, message: response.error.message }, { code: -32000, message: 'Codex Remote does not run this command.' }, JSON.stringify([command, extra]));
     assert.deepEqual([deltas, exited], [[], undefined]);
   }
   // A link, a credential file, and a file of the state directory other than a visualization: refused as by fs/readFile.
@@ -108,4 +108,28 @@ test('output held for the exit stops at 10 MiB; streamed output is whole, as fs/
   assert.deepEqual([held.exited.exitCode, held.exited.stdout.length, held.exited.stdoutCapReached], [0, 10 * 1024 * 1024, true]);
   const streamed = await spawn(['cat', path], { streamStdoutStderr: true });
   assert.deepEqual([streamed.deltas.reduce((n, d) => n + Buffer.from(d.deltaBase64, 'base64').length, 0), streamed.exited.stdoutCapReached], [bytes.length, false]);
+});
+
+test('pwd -P answers the real place of a folder fs/getMetadata answers for, and printf $HOME the home folder', async t => {
+  const { outside, spawn } = await fixture(t);
+  const { realpath } = await import('node:fs/promises');
+  const pwd = await spawn(['pwd', '-P'], { cwd: outside, timeoutMs: 5000, outputBytesCap: 16384 });
+  assert.deepEqual([pwd.exited.exitCode, pwd.exited.stdout], [0, `${await realpath(outside)}\n`]);
+  const ssh = await spawn(['pwd', '-P'], { cwd: join(outside, '.ssh') });
+  assert.deepEqual([ssh.exited.exitCode, ssh.exited.stdout], [1, '']);
+  // A folder of the attachment cache, which exists only for the App, has no real place.
+  const { randomUUID } = await import('node:crypto');
+  const virtual = `/tmp/codex-remote-attachments/${id}/${randomUUID()}`;
+  await spawn.client.request('fs/createDirectory', { path: virtual, recursive: true });
+  assert.equal((await spawn.client.request('fs/getMetadata', { path: virtual })).isDirectory, true);
+  const cached = await spawn(['pwd', '-P'], { cwd: virtual });
+  assert.deepEqual([cached.response.result, cached.exited.exitCode, cached.exited.stdout], [{}, 1, '']);
+  const home = await spawn(['/bin/sh', '-c', 'printf "%s" "$HOME"'], { timeoutMs: 10000 });
+  assert.deepEqual([home.exited.exitCode, home.exited.stdout], [0, process.env.HOME]);
+});
+
+test('rollout/compress is acknowledged and threadSection/list is unknown, as the App then shows no sections', async t => {
+  const { client } = await stubProtocol(t, { prefix: 'codex-remote-misc-' });
+  assert.deepEqual((await client.raw('rollout/compress')).result, {});
+  assert.equal((await client.raw('threadSection/list', {})).error.code, -32601);
 });
