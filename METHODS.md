@@ -24,7 +24,7 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | --- | --- | --- |
 | `turn/start`, `turn/steer`, `turn/interrupt` | implemented | additionalContext is ignored; include needed context in the message. Default collaborationMode maps model and effort; conflicts, plan mode, custom instructions and nonempty disabledPluginIds are unsupported |
 | `thread/settings/update` | implemented | Model and thinking level only |
-| `thread/inject_items` | implemented | User message items with input_text content, and a visualization's follow-up (`untrusted_input` call and output), which the model gets as untrusted input; the model sees them from the next turn on, and they do not show as turns |
+| `thread/inject_items` | implemented | User message items with input_text content, and what a visualization sends, its follow-up or saved state (`untrusted_input` call and output), which the model gets as untrusted input; the model sees them from the next turn on, and they do not show as turns |
 | `thread/compact/start`, `thread/revert` | implemented | Keeps the abandoned branch in the Pi session file |
 | `thread/queue/*` | implemented | Loaded Remote-owned threads automatically consume queued input; interrupt pauses consumption; Durable pending submissions; text and base64 data URL images only; Loaded Remote-owned threads only; resumes a paused queue. Uncertain dispatches are not retried: inspect history before deleting and resubmitting the entry |
 | `thread/goal/get`, `collaborationMode/list` | empty |  |

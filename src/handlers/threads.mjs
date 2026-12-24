@@ -16,7 +16,8 @@ const imageUrl = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/]+={0
 /**
  * What thread/inject_items adds, as Pi message content, or undefined: user messages of text, or the App's report of what a
  * visualization sent (a call of `untrusted_input` and its output), which the model gets marked as untrusted input from it,
- * as the App frames it, with its images.
+ * as the App frames it, with its images. What it sent is any JSON object: a follow-up (`kind` "message") or the state a
+ * visualization saved (`path` and `state` or `interaction`), and kinds to come; one that names another source is not taken.
  */
 export function injectedContent(items) {
   if (!Array.isArray(items) || !items.length) return;
@@ -38,8 +39,7 @@ export function injectedContent(items) {
         if ((textLeft -= Buffer.byteLength(part.text)) < 0) return;
         let payload;
         try { payload = JSON.parse(part.text); } catch { return; }
-        // From a visualization only: what other apps send is not taken.
-        if (!payload || typeof payload !== 'object' || (payload.kind === 'message' ? payload.source !== 'visualization' : payload.kind !== 'context')) return;
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload) || (payload.kind === 'message' || 'source' in payload) && payload.source !== 'visualization') return;
         // No `<` of its own, so that only the tags around it are tags.
         payloads.push(part.text.replace(/</g, '\\u003c'));
       } else if (part?.type === 'input_image' && typeof part.image_url === 'string') {
@@ -58,6 +58,28 @@ export function injectedContent(items) {
   // And what the model gets, escapes, separators, and tags included: at most 2 MiB of text.
   if (out.reduce((n, c) => n + (c.type === 'text' ? Buffer.byteLength(c.text) : 0), 0) > 2 * 1024 * 1024) return;
   return out;
+}
+
+// Names the log may show: the App's own, so that no value of the user's gets there.
+const known = new Set(['message', 'function_call', 'function_call_output', 'input_text', 'input_image', 'untrusted_input', 'user', 'developer', 'system', 'assistant',
+  'context', 'visualization', 'mcp_app', 'kind', 'source', 'sourceId', 'sessionId', 'text', 'structuredContent', 'imageUrls', 'path', 'state', 'interaction', 'untrusted', 'id', 'server']);
+const word = v => known.has(v) ? v : '?';
+/**
+ * What items were, for the log: types, names, and roles, and a payload's top-level keys, kind, and source, each only if
+ * it is one of the App's names, never content; at most 12 items of 12 parts, payloads of 64 KiB, and 2000 characters.
+ */
+export function injectedShape(items) {
+  const payload = text => {
+    if (text.length > 64 * 1024) return '(large)';
+    let p;
+    try { p = JSON.parse(text); } catch { return '(not JSON)'; }
+    if (!p || typeof p !== 'object' || Array.isArray(p)) return '(not an object)';
+    return `{${Object.keys(p).slice(0, 12).map(word).join(',')}${'kind' in p ? ` kind=${word(p.kind)}` : ''}${'source' in p ? ` source=${word(p.source)}` : ''}}`;
+  };
+  const part = c => `${word(c?.type)}${c?.type === 'input_text' && typeof c.text === 'string' ? payload(c.text) : ''}`;
+  const item = i => !i || typeof i !== 'object' ? typeof i
+    : `${word(i.type)}${i.name !== undefined ? `:${word(i.name)}` : ''}${i.role !== undefined ? `:${word(i.role)}` : ''}${i.type === 'function_call_output' && Array.isArray(i.output) ? `[${i.output.slice(0, 12).map(part).join(',')}]` : ''}`;
+  return (Array.isArray(items) ? `${items.length} items: ${items.slice(0, 12).map(item).join(' ')}` : typeof items).slice(0, 2000);
 }
 
 // A time-ordered ID, as Pi gives its sessions: the App dates a thread's visualizations by it.
@@ -338,7 +360,10 @@ export const threadsHandlers = {
   async 'thread/inject_items'(p) {
     reqStr(p.threadId, 'threadId');
     const content = injectedContent(p.items);
-    if (!content) throw invalid('Codex Remote adds only user message items with input_text content.');
+    if (!content) {
+      console.error(`${new Date().toISOString()} thread/inject_items refused: ${injectedShape(p.items)}`);
+      throw invalid('Codex Remote adds only user message items with input_text content, and what a visualization sends.');
+    }
     const texts = content.filter(c => c.type === 'text').map(c => c.text);
     if (!this.meta.owned?.[p.threadId]) throw invalid('Externally created Pi sessions are read-only in Codex Remote. Fork before adding items.');
     // Pi writes a session file with its first message; items before it would not be kept.

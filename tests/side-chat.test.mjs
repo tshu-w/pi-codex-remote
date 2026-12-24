@@ -225,7 +225,7 @@ test('a Side Chat rejects settings it cannot honour', { timeout: 60000 }, async 
   assert.equal(await error(sideChat(side.id, { ephemeral: true })), 'A Side Chat cannot be forked; fork its source thread instead.');
   // Only text message items go in.
   const inject = async items => (await client.raw('thread/inject_items', { threadId: side.id, items })).error?.message;
-  assert.equal(await inject([{ type: 'function_call', name: 'x', arguments: '{}', call_id: 'c' }]), 'Codex Remote adds only user message items with input_text content.');
+  assert.equal(await inject([{ type: 'function_call', name: 'x', arguments: '{}', call_id: 'c' }]), 'Codex Remote adds only user message items with input_text content, and what a visualization sends.');
   // A plain fork still takes no instructions.
   assert.equal(await error({ threadId: parent.id, developerInstructions: 'x' }), 'developerInstructions overrides are not supported by Codex Remote.');
 });
