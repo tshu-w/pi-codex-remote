@@ -28,7 +28,7 @@ async function fixture(t) {
   // A spawn as the App sends it, and what the process reports.
   const spawn = async (command, extra = {}) => {
     const processHandle = `process:${++n}`;
-    const response = await client.raw('process/spawn', { command, cwd: '/', env: { PATH: '/usr/bin:/bin' }, processHandle, outputBytesCap: null, ...extra });
+    const response = await client.raw('process/spawn', extra.streamStdin ? { ...extra, processHandle } : { command, cwd: '/', env: { PATH: '/usr/bin:/bin' }, processHandle, outputBytesCap: null, ...extra });
     await delay(20);
     const notes = client.records.filter(r => r.params?.processHandle === processHandle);
     // The response comes first, then what the process wrote, then its exit.
@@ -60,7 +60,7 @@ test('anything but the fixed commands fails as a spawn that did not start (never
   const file = join(vis, 'chart.html');
   for (const [command, extra] of [
     [['cat', `${vis}/../${id}/chart.html`]], [['cat', 'chart.html']], [['cat', file, file]], [['cat']], [['/bin/cat', file]],
-    [['cat', file], { cwd: vis }], [['cat', file], { tty: true }], [['cat', file], { streamStdin: true }], [['cat', file], { env: { PATH: '/bin', X: '1' } }],
+    [['cat', file], { cwd: vis }], [['cat', file], { tty: true }], [['cat', file], { env: { PATH: '/bin', X: '1' } }],
     [['/bin/sh', '-c', 'printf "%s" "$HOME"; id']], [['/bin/sh', '-c', 'printf "%s" "$HOME"'], { cwd: vis }], [['pwd']], [['pwd', '-P'], { cwd: 'relative' }], [['pwd', '-P'], { cwd: `${vis}/` }], [['cat', file], { threadId: id }], [['cat', file], { outputBytesCap: -1 }], [['cat', file], { timeoutMs: 1000 }], [['cat', `/${'a'.repeat(4096)}`]], [['cat', file], { processHandle: 'p'.repeat(257) }],
   ]) {
     const { response, deltas, exited } = await spawn(command, extra);
@@ -132,4 +132,29 @@ test('rollout/compress is acknowledged and threadSection/list is unknown, as the
   const { client } = await stubProtocol(t, { prefix: 'codex-remote-misc-' });
   assert.deepEqual((await client.raw('rollout/compress')).result, {});
   assert.equal((await client.raw('threadSection/list', {})).error.code, -32601);
+});
+
+// As ChatGPT.app builds them (app-server-host.js `spawn`): every field, streaming both ways.
+const appParams = (command, cwd, { timeoutMs = null, outputBytesCap = null, env } = {}) => ({ command, cwd, streamStdoutStderr: true, streamStdin: true, timeoutMs, env, outputBytesCap });
+
+test('the App\'s own spawn requests are answered: cat of a visualization, pwd -P, printf $HOME', async t => {
+  const { vis, outside, spawn } = await fixture(t);
+  const text = r => r.deltas.filter(d => d.stream === 'stdout').map(d => Buffer.from(d.deltaBase64, 'base64').toString()).join('');
+  const cat = await spawn(['cat', join(vis, 'chart.html')], appParams(['cat', join(vis, 'chart.html')], '/', { env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } }));
+  assert.deepEqual([cat.response.result, text(cat), cat.exited.exitCode], [{}, '<div>chart</div>', 0]);
+  const pwd = await spawn(['pwd', '-P'], appParams(['pwd', '-P'], outside, { timeoutMs: 5000, outputBytesCap: 16384 }));
+  assert.equal(pwd.exited.exitCode, 0);
+  const home = await spawn(['/bin/sh', '-c', 'printf "%s" "$HOME"'], appParams(['/bin/sh', '-c', 'printf "%s" "$HOME"'], '/', { timeoutMs: 10000, outputBytesCap: 16384 }));
+  assert.deepEqual([text(home), home.exited.exitCode], [process.env.HOME, 0]);
+});
+
+test('a refused spawn is logged with the field that did not fit, never its value', async t => {
+  const { protocol } = await fixture(t);
+  const lines = [], at = { stateDir: protocol.stateDir, home: '/h' };
+  protocol.onResponse = (req, err, res) => lines.push(responseLine(req, err, res, at).replace(/^\S+ /, ''));
+  const send = params => protocol.handle({ id: 1, method: 'process/spawn', params: { processHandle: 'p', ...params } }, () => {});
+  await send({ command: ['git', 'status', '--secret'], cwd: '/work/secret' });
+  await send({ command: ['cat', '/x/secret.html'], cwd: '/elsewhere' });
+  await send({ command: ['cat', '/x/secret.html'], cwd: '/', mystery: 1 });
+  assert.deepEqual(lines, ['process/spawn error:-32000 reason:spawn-command:other', 'process/spawn error:-32000 reason:spawn-cwd path:other', 'process/spawn error:-32000 reason:spawn-key:mystery path:other']);
 });

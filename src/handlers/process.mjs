@@ -4,28 +4,49 @@ import { invalid } from '../codex.mjs';
 import { filesHandlers } from './files.mjs';
 
 // Any other command: the App takes -32601 for "this connection cannot spawn" and then reads nothing more by `cat`.
-const refused = () => Object.assign(new Error('Codex Remote does not run this command.'), { code: -32000 });
-const keys = new Set(['command', 'cwd', 'env', 'processHandle', 'outputBytesCap', 'streamStdoutStderr', 'timeoutMs']);
+const refused = miss => Object.assign(new Error('Codex Remote does not run this command.'), { code: -32000, reason: `spawn-${miss}` });
+const keys = new Set(['command', 'cwd', 'env', 'processHandle', 'outputBytesCap', 'streamStdoutStderr', 'streamStdin', 'timeoutMs']);
 const nullableInt = v => v == null || (Number.isSafeInteger(v) && v >= 0);
 const normal = path => typeof path === 'string' && path.length <= 4096 && isAbsolute(path) && posix.normalize(path) === path;
 const HOME = 'printf "%s" "$HOME"';
 
 /**
  * What a spawn request asks, when it is one of the App's fixed commands: `cat <file>` from `/` (a visualization),
- * `pwd -P` in a folder, or `/bin/sh -c 'printf "%s" "$HOME"'` from `/` (its roots).
+ * `pwd -P` in a folder, or `/bin/sh -c 'printf "%s" "$HOME"'` from `/` (its roots). Otherwise `{ miss }`: the field that
+ * does not fit, for the log, never its value.
  */
 function askOf(p) {
-  if (!p || typeof p !== 'object' || Object.keys(p).some(k => !keys.has(k))) return;
+  if (!p || typeof p !== 'object') return { miss: 'params' };
+  const extra = Object.keys(p).find(k => !keys.has(k));
+  if (extra !== undefined) return { miss: `key:${/^[a-zA-Z]{1,32}$/.test(extra) ? extra : 'other'}` };
   // A handle the App makes (`process:<uuid>`) fits; no other size goes into the notifications.
-  if (typeof p.processHandle !== 'string' || !p.processHandle || p.processHandle.length > 256) return;
-  if (!nullableInt(p.outputBytesCap) || !nullableInt(p.timeoutMs) || (p.streamStdoutStderr !== undefined && typeof p.streamStdoutStderr !== 'boolean')) return;
-  if (p.env != null && (typeof p.env !== 'object' || Array.isArray(p.env) || Object.entries(p.env).some(([k, v]) => k !== 'PATH' || (v !== null && typeof v !== 'string')))) return;
+  if (typeof p.processHandle !== 'string' || !p.processHandle || p.processHandle.length > 256) return { miss: 'processHandle' };
+  if (!nullableInt(p.outputBytesCap)) return { miss: 'outputBytesCap' };
+  if (!nullableInt(p.timeoutMs)) return { miss: 'timeoutMs' };
+  // The App streams both, and asks for stdin to be streamed too; none of these commands reads it.
+  for (const k of ['streamStdoutStderr', 'streamStdin']) if (p[k] !== undefined && typeof p[k] !== 'boolean') return { miss: k };
+  if (p.env != null && (typeof p.env !== 'object' || Array.isArray(p.env) || Object.entries(p.env).some(([k, v]) => k !== 'PATH' || (v !== null && typeof v !== 'string')))) return { miss: 'env' };
   const c = p.command;
-  if (!Array.isArray(c) || !c.every(a => typeof a === 'string')) return;
-  // The App's `cat` passes no time limit; a read here does not run long enough for one to apply.
-  if (c.length === 2 && c[0] === 'cat' && normal(c[1]) && !c[1].endsWith('/') && p.cwd === '/' && p.timeoutMs == null) return { cat: c[1] };
-  if (c.length === 2 && c[0] === 'pwd' && c[1] === '-P' && normal(p.cwd) && (p.cwd === '/' || !p.cwd.endsWith('/'))) return { pwd: p.cwd };
-  if (c.length === 3 && c[0] === '/bin/sh' && c[1] === '-c' && c[2] === HOME && p.cwd === '/') return { home: true };
+  if (!Array.isArray(c) || !c.every(a => typeof a === 'string')) return { miss: 'command' };
+  const name = ['cat', 'pwd', '/bin/sh'].includes(c[0]) ? c[0].replace('/bin/', '') : 'other';
+  if (name === 'cat') {
+    if (c.length !== 2 || !normal(c[1]) || c[1].endsWith('/')) return { miss: 'command:cat' };
+    if (p.cwd !== '/') return { miss: 'cwd' };
+    // The App's `cat` passes no time limit; a read here does not run long enough for one to apply.
+    if (p.timeoutMs != null) return { miss: 'timeoutMs' };
+    return { cat: c[1] };
+  }
+  if (name === 'pwd') {
+    if (c.length !== 2 || c[1] !== '-P') return { miss: 'command:pwd' };
+    if (!normal(p.cwd) || (p.cwd !== '/' && p.cwd.endsWith('/'))) return { miss: 'cwd' };
+    return { pwd: p.cwd };
+  }
+  if (name === 'sh') {
+    if (c.length !== 3 || c[1] !== '-c' || c[2] !== HOME) return { miss: 'command:sh' };
+    if (p.cwd !== '/') return { miss: 'cwd' };
+    return { home: true };
+  }
+  return { miss: 'command:other' };
 }
 
 /** What the command writes, read as fs/readFile and fs/getMetadata read with their checks; a failure as the tool says it. */
@@ -51,7 +72,7 @@ export const processHandlers = {
   /** Only the App's fixed commands, answered without running a process; any other is refused, as a failed spawn. */
   async 'process/spawn'(p, emit) {
     const ask = askOf(p);
-    if (!ask) throw refused();
+    if (ask.miss) throw refused(ask.miss);
     const handles = running.get(emit) ?? new Set(), handle = p.processHandle;
     if (handles.has(handle)) throw invalid('processHandle is already in use.');
     handles.add(handle); running.set(emit, handles);
