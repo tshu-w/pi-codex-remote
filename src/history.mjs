@@ -392,7 +392,8 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
         else if (b.type === 'thinking') turn.items.push({ type: 'reasoning', id, content: [], summary: [b.thinking] });
         else if (b.type === 'toolCall') {
           inputs.set(b.id, { name: b.name, args: b.arguments, namespace: b.namespace ?? null });
-          if (b.name !== 'message_user') { const item = toolItem(b.id, b.name, b.arguments, { cwd, namespace: b.namespace, senderThreadId }); tools.set(b.id, item); turn.items.push(item); }
+          // Shown at their results, in the order Pi keeps them, as live turns show them.
+          if (b.name !== 'message_user' && b.name !== 'visualize') { const item = toolItem(b.id, b.name, b.arguments, { cwd, namespace: b.namespace, senderThreadId }); tools.set(b.id, item); turn.items.push(item); }
         }
       }
       if (msg.stopReason === 'error') { turn.status = 'failed'; turn.error = { message: msg.errorMessage || 'Pi model request failed', codexErrorInfo: null, additionalDetails: null }; }

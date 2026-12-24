@@ -432,7 +432,7 @@ async function loadExtension(t, overrides = {}) {
     resolve(specifier, context, nextResolve) {
       const source = specifier === './src/daemon.mjs' ? daemon
         : specifier === '@earendil-works/pi-coding-agent' ? 'export const resizeImage = () => {}; export const buildSessionContext = () => {}; export const keyHint = (key, text) => key + " " + text;'
-          : specifier === '@earendil-works/pi-tui' ? 'export class Loader { setMessage() {} stop() {} } export const truncateToWidth = text => text;' : undefined;
+          : specifier === '@earendil-works/pi-tui' ? 'export class Loader { setMessage() {} stop() {} } export class Text {} export const truncateToWidth = text => text;' : undefined;
       return source ? { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true } : nextResolve(specifier, context);
     },
   });
@@ -443,7 +443,7 @@ async function loadExtension(t, overrides = {}) {
 function register(codexRemote) {
   const handlers = new Map();
   let command;
-  codexRemote({ on: (name, handler) => handlers.set(name, [...handlers.get(name) ?? [], handler]), registerCommand: (_name, options) => { command = options; } });
+  codexRemote({ on: (name, handler) => handlers.set(name, [...handlers.get(name) ?? [], handler]), registerCommand: (_name, options) => { command = options; }, registerTool: () => {} });
   return { handlers, command: () => command };
 }
 

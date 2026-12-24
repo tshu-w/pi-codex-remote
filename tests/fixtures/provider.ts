@@ -125,7 +125,7 @@ export default function (pi) {
           const result = context.messages.slice(last + 1).find(value => value.role === 'toolResult');
           const [tool, ...rest] = prompt.split(' ');
           push({ type: 'start', partial: message });
-          if (['read', 'write', 'edit', 'bash', 'grep', 'find', 'ls', 'mcp__fixture__lookup', 'program', 'agent', 'message_user'].includes(tool) && !result) {
+          if (['read', 'write', 'edit', 'bash', 'grep', 'find', 'ls', 'mcp__fixture__lookup', 'program', 'agent', 'message_user', 'visualize', 'calls'].includes(tool) && !result) {
             const args = tool === 'agent' ? JSON.parse(rest.join(' ')) : tool === 'bash' ? { command: rest.join(' ') }
               : tool === 'write' ? { path: rest[0], content: rest.slice(1).join(' ') || 'written' }
               : tool === 'edit' ? { path: rest[0], edits: [{ oldText: 'written', newText: 'edited' }] }
@@ -133,14 +133,19 @@ export default function (pi) {
               : tool === 'find' ? { pattern: rest[0], path: '.' }
               : tool === 'program' ? { action: 'run', code: rest.join(' ') }
               : tool === 'message_user' ? { text: rest.join(' ') }
+              : tool === 'visualize' ? { name: rest[0], html: rest.slice(1).join(' ') }
               : ['read', 'ls'].includes(tool) ? { path: rest[0] || '.' } : {};
             const call = { type: 'toolCall', id: 'fixture-' + Date.now(), name: tool, arguments: args };
+            // `calls [[name, args], …]` makes these calls in one message.
+            const more = tool === 'calls' ? JSON.parse(rest.join(' ')).map(([name, args], i) => ({ type: 'toolCall', id: `fixture-${Date.now()}-${i}`, name, arguments: args })) : [];
             message.content.push({ type: 'text', text: 'Working on it.', ...(unsigned ? {} : { textSignature: JSON.stringify({ v: 1, id: 'fixture-comment', phase: 'commentary' }) }) });
             push({ type: 'text_start', contentIndex: 0, partial: message });
             push({ type: 'text_end', contentIndex: 0, content: 'Working on it.', partial: message });
-            message.content.push(call);
-            push({ type: 'toolcall_start', contentIndex: 1, partial: message });
-            push({ type: 'toolcall_end', contentIndex: 1, toolCall: call, partial: message });
+            for (const c of more.length ? more : [call]) {
+              message.content.push(c);
+              push({ type: 'toolcall_start', contentIndex: message.content.length - 1, partial: message });
+              push({ type: 'toolcall_end', contentIndex: message.content.length - 1, toolCall: c, partial: message });
+            }
             message.stopReason = 'toolUse';
           } else if (result) await say('done:' + tool);
           else if (prompt === 'hold') await say('held', () => new Promise(resolve => {

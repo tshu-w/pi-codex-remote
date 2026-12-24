@@ -1,0 +1,107 @@
+import "./isolated.mjs";
+import assert from 'node:assert/strict';
+import { access, chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { model, setup, waitFor } from './harness.mjs';
+import { dateOf } from '../src/handlers/files.mjs';
+import { saveVisualization } from '../src/visualize.mjs';
+
+const itemsOf = (client, turn) => client.records.filter(r => r.method === 'item/completed' && r.params.turnId === turn.id).map(r => r.params.item);
+const shown = items => items.flatMap(i => i.type === 'agentMessage' ? [[i.text, i.phase]] : i.type === 'userMessage' ? [] : [[i.type]]);
+
+test('a visualization is saved in the thread\'s folder and shown where it was made, live and from history, and replaced by name', { timeout: 120000 }, async t => {
+  const f = await setup(t, { visualize: true });
+  const { client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  const dir = join(f.state, 'pi/codex-remote/visualizations', ...dateOf(thread.id), thread.id);
+  const expected = [['Working on it.', 'commentary'], ['::codex-inline-vis{file="chart-one.html"}', 'final_answer'], ['done:visualize', 'final_answer']];
+  const first = await client.turn(thread.id, 'visualize chart-one <div>one</div>');
+  assert.deepEqual(shown(itemsOf(client, first)), expected);
+  assert.equal(await readFile(join(dir, 'chart-one.html'), 'utf8'), '<div>one</div>');
+  // The same name replaces the file, and nothing else is left in the folder.
+  await client.turn(thread.id, 'visualize chart-one <div>two</div>');
+  assert.equal(await readFile(join(dir, 'chart-one.html'), 'utf8'), '<div>two</div>');
+  assert.deepEqual(await readdir(dir), ['chart-one.html']);
+  for (const p of ['pi/codex-remote/visualizations', join('pi/codex-remote/visualizations', ...dateOf(thread.id), thread.id)]) {
+    assert.equal((await lstat(join(f.state, p))).mode & 0o777, 0o700, p);
+  }
+  // A name outside the rule fails, and nothing is shown.
+  const bad = await client.turn(thread.id, 'visualize Chart <div>x</div>');
+  assert.deepEqual(shown(itemsOf(client, bad)).map(([kind]) => kind), ['Working on it.', 'dynamicToolCall', 'done:visualize']);
+  // History shows them as the live turns did.
+  const reopened = f.start().client;
+  const { thread: read } = await reopened.request('thread/read', { threadId: thread.id, includeTurns: true });
+  assert.deepEqual(shown(read.turns[0].items), expected);
+  assert.deepEqual(shown(read.turns[2].items).map(([kind]) => kind), ['Working on it.', 'dynamicToolCall', 'done:visualize']);
+});
+
+test('a visualization made beside a message or a file change shows in the same order live and from history', { timeout: 120000 }, async t => {
+  const f = await setup(t, { visualize: true, messageUser: true });
+  const { client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  const live = [];
+  for (const calls of [[['message_user', { text: 'look' }], ['visualize', { name: 'pic', html: '<b>x</b>' }]],
+    [['visualize', { name: 'pic-two', html: '<b>y</b>' }], ['write', { path: 'out.txt', content: 'z' }], ['message_user', { text: 'after' }]]]) {
+    const turn = await client.turn(thread.id, `calls ${JSON.stringify(calls)}`);
+    live.push(shown(itemsOf(client, turn)));
+  }
+  assert.ok(live.every(items => items.some(([text]) => text?.startsWith?.('::codex-inline-vis'))), JSON.stringify(live));
+  const { thread: read } = await f.start().client.request('thread/read', { threadId: thread.id, includeTurns: true });
+  assert.deepEqual(read.turns.map(turn => shown(turn.items)), live);
+});
+
+test('a Side Chat shows the visualizations it copied from its own folder, which goes when it ends', { timeout: 120000 }, async t => {
+  const f = await setup(t, { visualize: true });
+  const { protocol, client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  await client.turn(thread.id, 'visualize chart-one <div>one</div>');
+  const { thread: side } = await client.request('thread/fork', { threadId: thread.id, path: null, threadSource: 'user', developerInstructions: 'SIDE', excludeTurns: true, ephemeral: true });
+  const dirOf = id => join(f.state, 'pi/codex-remote/visualizations', ...dateOf(id), id);
+  assert.equal(await readFile(join(dirOf(side.id), 'chart-one.html'), 'utf8'), '<div>one</div>');
+  // Its own visual of the same name leaves the source's as it was.
+  await client.turn(side.id, 'visualize chart-one <div>side</div>');
+  assert.equal(await readFile(join(dirOf(thread.id), 'chart-one.html'), 'utf8'), '<div>one</div>');
+  await protocol.loaded.get(side.id).close();
+  await waitFor(() => access(dirOf(side.id)).then(() => false, () => true), "the Side Chat's visualizations removed");
+  assert.equal(await readFile(join(dirOf(thread.id), 'chart-one.html'), 'utf8'), '<div>one</div>');
+});
+
+test('saving writes only into the thread\'s own private folder', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-remote-vis-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const state = join(root, 'state'), id = '019b5c2a-0000-7000-8000-000000000000';
+  await mkdir(state, { mode: 0o700 });
+  // A state directory reached through a linked folder is refused, as a read of it is, and nothing is written there.
+  await mkdir(join(root, 'real/state'), { recursive: true, mode: 0o700 });
+  await symlink(join(root, 'real'), join(root, 'alias'));
+  await assert.rejects(saveVisualization(join(root, 'alias/state'), id, 'a', 'x'), /not a private folder/);
+  assert.deepEqual(await readdir(join(root, 'real/state')), []);
+  const dir = join(state, 'visualizations', ...dateOf(id), id);
+  assert.equal(await saveVisualization(state, id, 'a-1', 'x'), join(dir, 'a-1.html'));
+  await assert.rejects(saveVisualization(state, '6f9619ff-8b86-4011-b42d-00c04fc964ff', 'a', 'x'), /has no date/);
+  // A name as long as a file name may be still fits beside its temporary file.
+  assert.ok(await saveVisualization(state, id, 'a'.repeat(250), 'x'));
+  for (const name of ['A', 'a_b', '../a', 'a/b', '', 'a.html']) await assert.rejects(saveVisualization(state, id, name, 'x'), /lowercase letters/, name);
+  await assert.rejects(saveVisualization(state, id, 'big', 'x'.repeat(5_000_001)), /over 5 MB/);
+  assert.ok(await saveVisualization(state, id, 'edge', 'x'.repeat(5_000_000)));
+  // A link in place of the file is replaced, not followed.
+  const outside = join(root, 'outside.html');
+  await writeFile(outside, 'kept');
+  await symlink(outside, join(dir, 'linked.html'));
+  await saveVisualization(state, id, 'linked', 'new');
+  assert.equal(await readFile(outside, 'utf8'), 'kept');
+  assert.equal((await lstat(join(dir, 'linked.html'))).isFile(), true);
+  // A folder on the way that is a link, or that others may write, is refused before anything is written.
+  const other = join(root, 'other'), id2 = '019b5c2a-0000-7000-8000-000000000001';
+  await mkdir(other);
+  await rm(join(state, 'visualizations'), { recursive: true });
+  await symlink(other, join(state, 'visualizations'));
+  await assert.rejects(saveVisualization(state, id2, 'a', 'x'), /not a private folder/);
+  assert.deepEqual(await readdir(other), []);
+  await rm(join(state, 'visualizations'));
+  await mkdir(join(state, 'visualizations'), { mode: 0o777 });
+  await chmod(join(state, 'visualizations'), 0o777);
+  await assert.rejects(saveVisualization(state, id2, 'a', 'x'), /not a private folder/);
+});

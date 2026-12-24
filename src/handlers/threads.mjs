@@ -1,15 +1,25 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, open, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { historyPath, readEntriesFrom, readFirstUserText, readHeader, sessionSettings } from '../history.mjs';
 import { forkCommand } from '../fork-command.mjs';
 import { removeVisualizations } from './files.mjs';
+import { copyVisualizations } from '../visualize.mjs';
 import { injectCommand, injectedType } from '../inject-command.mjs';
 import { revertCommand, revertEntryType } from '../revert-command.mjs';
 import { modelKey, invalid, reqStr, applyEffort, selectModel, workspaceSettings, executionSettings, providerSettings, modelIdentity } from '../codex.mjs';
 import { offsetPage, historyCursor, historyPage, pageLimit, turnView } from '../pages.mjs';
 import { matches, sliceScalars } from './history.mjs';
+
+// A time-ordered ID, as Pi gives its sessions: the App dates a thread's visualizations by it.
+const uuidv7 = () => {
+  const b = randomBytes(16);
+  b.writeUIntBE(Date.now(), 0, 6);
+  b[6] = (b[6] & 0x0f) | 0x70; b[8] = (b[8] & 0x3f) | 0x80;
+  const h = b.toString('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+};
 
 const ASC_SCAN_WINDOW = 300;
 const settingsFields = new Set(['threadId', 'disabledPluginIds', 'cwd', 'approvalPolicy', 'approvalsReviewer', 'sandboxPolicy', 'permissions', 'model', 'serviceTier', 'effort', 'summary', 'collaborationMode', 'multiAgentMode', 'personality']);
@@ -427,7 +437,7 @@ export const threadsMethods = {
     const rpc = await this.sessions.open({ cwd: source.cwd, sessionDir, appendSystemPrompt: instructions, plain: true, ephemeral: !p.attachToSource });
     lap('pi');
     // Its Pi writes the copy, as Pi writes sessions, under an ID chosen here, and opens it.
-    const copyId = randomUUID();
+    const copyId = uuidv7();
     let commandError;
     const unsub = rpc.onEvent(e => { if (e.type === 'extension_error' && e.extensionPath === `command:${forkCommand}`) commandError = e.error; });
     // No one answers a dialog an extension opens meanwhile: as at startup, it fails the copy.
@@ -460,6 +470,7 @@ export const threadsMethods = {
       this.catalog.delete(childId); this.loaded.delete(childId);
       for (const m of [this.meta.owned, this.meta.parents, this.meta.attached]) if (m) delete m[childId];
       await this.saveMetadata();
+      await removeVisualizations(this.stateDir, childId);
     };
     this.mutating.add(childId);
     let releaseSource;
@@ -468,6 +479,8 @@ export const threadsMethods = {
       providerSettings(p, rpc);
       await this.applyRpcSettings(rpc, p.model, effort, { force: true });
       lap('settings');
+      // Its history shows the source's visualizations, from its own folder.
+      await copyVisualizations(this.stateDir, p.threadId, childId).catch(e => console.error(`${new Date().toISOString()} Side Chat visualizations not copied: ${e.code ?? 'error'}`));
       rpc.sideChat = !p.attachToSource;
       if (rpc.sideChat) void rpc.exited.then(forget, forget).catch(e => console.error(`${new Date().toISOString()} Side Chat cleanup failed: ${e.message}`));
       // Its Pi started without holding up the source; it is published under the source's mutation, so a deletion of the

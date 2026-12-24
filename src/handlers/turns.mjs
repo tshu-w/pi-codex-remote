@@ -580,7 +580,7 @@ export const turnsMethods = {
             continue;
           }
           const call = toolCalls.get(item.id);
-          const delayStart = call && (['read', 'edit', 'write', 'message_user'].includes(call.name) || call.name.startsWith('mcp__') || (call.name === 'agent' && ['spawn', 'send', 'interrupt', 'abort', 'wait', 'list'].includes(call.args?.action)));
+          const delayStart = call && (['read', 'edit', 'write', 'message_user', 'visualize'].includes(call.name) || call.name.startsWith('mcp__') || (call.name === 'agent' && ['spawn', 'send', 'interrupt', 'abort', 'wait', 'list'].includes(call.args?.action)));
           if (!delayStart) {
             if (active.deferred) this.startItem(active, item);
             else { active.started.add(item.id); active.turn.items.push(item); }
@@ -776,7 +776,7 @@ export const turnsMethods = {
           }
           return;
         }
-        if (msg?.role !== 'toolResult' || msg.toolName !== 'message_user') return;
+        if (msg?.role !== 'toolResult' || !['message_user', 'visualize'].includes(msg.toolName)) return;
         const text = toUserText(msg.toolName, msg.details, msg.isError);
         if (text !== undefined) {
           seeLoadout(msg);
@@ -802,14 +802,14 @@ export const turnsMethods = {
       } else if (e.type === 'tool_execution_start' && e.toolName !== 'message_user' && !e.parentToolCallId && split.open) {
         const item = toolItem(e.toolCallId, e.toolName, e.args, { cwd: rpc.cwd, senderThreadId: rpc.id });
         const collab = e.toolName === 'agent' && ['spawn', 'send', 'interrupt', 'abort', 'wait', 'list'].includes(e.args?.action);
-        if (!collab && !['read', 'edit', 'write', 'message_user'].includes(e.toolName) && !e.toolName.startsWith('mcp__')) {
+        if (!collab && !['read', 'edit', 'write', 'message_user', 'visualize'].includes(e.toolName) && !e.toolName.startsWith('mcp__')) {
           split.started.add(item.id);
           this.notify(rpc.id, 'item/started', { threadId: rpc.id, turnId: split.turnId, item, startedAtMs: Date.now() });
         }
         split.tools.set(e.toolCallId, item);
         split.toolInputs.set(item.id, { name: e.toolName, args: e.args });
         split.toolStartedAt.set(item.id, Date.now());
-      } else if ((e.type === 'tool_execution_update' || e.type === 'tool_execution_end') && e.toolName !== 'message_user' && !e.parentToolCallId) {
+      } else if ((e.type === 'tool_execution_update' || e.type === 'tool_execution_end') && !['message_user', 'visualize'].includes(e.toolName) && !e.parentToolCallId) {
         const item = split.tools?.get(e.toolCallId);
         if (!item) return;
         const complete = e.type === 'tool_execution_end', prevOut = item.aggregatedOutput ?? '';
@@ -957,7 +957,7 @@ export const turnsMethods = {
         active.error = msg.stopReason === 'error' ? msg.errorMessage || 'Pi model request failed' : undefined;
         active.modelError = msg.stopReason === 'error';
         if (active.answered) active.interrupted = msg.stopReason === 'aborted';
-      } else if (msg.role === 'toolResult' && msg.toolName === 'message_user') {
+      } else if (msg.role === 'toolResult' && ['message_user', 'visualize'].includes(msg.toolName)) {
         const text = toUserText(msg.toolName, msg.details, msg.isError);
         const durationMs = msg.durationMs ?? active.toolDurations?.get(msg.toolCallId) ?? (active.toolStartedAt?.has(msg.toolCallId) ? Date.now() - active.toolStartedAt.get(msg.toolCallId) : null);
         if (text !== undefined) {
@@ -975,6 +975,8 @@ export const turnsMethods = {
           const input = active.toolInputs?.get(msg.toolCallId);
           const item = active.tools.get(msg.toolCallId) ?? toolItem(msg.toolCallId, msg.toolName, input?.args ?? null, { cwd: rpc.cwd, senderThreadId: rpc.id });
           updateToolItem(item, msg, { complete: true, isError: msg.isError, durationMs, cwd: rpc.cwd, senderThreadId: rpc.id, name: msg.toolName, args: input?.args });
+          // A visual shows a waiting turn, as an answer does.
+          if (item.type === 'agentMessage' && active.startCapable !== undefined) this.showTurn(active);
           if (!active.started.has(item.id)) this.startItem(active, item);
           this.completeItem(active, item);
         }
@@ -996,11 +998,12 @@ export const turnsMethods = {
     } else if (event.type === 'tool_execution_start') {
       const item = toolItem(event.toolCallId, event.toolName, event.args, { cwd: rpc.cwd, senderThreadId: rpc.id });
       const collab = event.toolName === 'agent' && ['spawn', 'send', 'interrupt', 'abort', 'wait', 'list'].includes(event.args?.action);
-      if (!collab && !['read', 'edit', 'write', 'message_user'].includes(event.toolName) && !event.toolName.startsWith('mcp__')) this.startItem(active, item);
+      if (!collab && !['read', 'edit', 'write', 'message_user', 'visualize'].includes(event.toolName) && !event.toolName.startsWith('mcp__')) this.startItem(active, item);
       active.tools.set(event.toolCallId, item);
       (active.toolInputs ??= new Map()).set(item.id, { name: event.toolName, args: event.args });
       (active.toolStartedAt ??= new Map()).set(item.id, Date.now());
-    } else if (event.toolName === 'message_user' && (event.type === 'tool_execution_update' || event.type === 'tool_execution_end')) {
+    // These show at their results, in the order Pi keeps them, as history shows them.
+    } else if (['message_user', 'visualize'].includes(event.toolName) && (event.type === 'tool_execution_update' || event.type === 'tool_execution_end')) {
       if (event.type === 'tool_execution_end') {
         const started = active.toolStartedAt?.get(event.toolCallId);
         (active.toolDurations ??= new Map()).set(event.toolCallId, event.durationMs ?? (started != null ? Date.now() - started : null));

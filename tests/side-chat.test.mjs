@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import * as piPackage from '@earendil-works/pi-coding-agent';
 import { visibleContext, writeCopy } from '../src/fork-command.mjs';
+import { uuidV7 } from '../src/handlers/files.mjs';
 
 const { buildSessionContext } = piPackage, buildSessionProjection = piPackage.buildSessionProjection;
 import { RpcSession } from '../src/sessions.mjs';
@@ -185,6 +186,8 @@ test('an ephemeral Side Chat leaves nothing behind once it closes', { timeout: 1
 
   const { thread } = await client.request('thread/fork', sideChat(parent.id, { ephemeral: true }));
   assert.equal(thread.ephemeral, true);
+  // Time-ordered, as the App dates the visualizations of a thread by its ID.
+  assert.match(thread.id, uuidV7);
   assert.equal(thread.attachedToThreadId ?? null, null);
   assert.equal((await client.turn(thread.id, 'aside')).items.at(-1).text, 'echo:first|aside');
   assert.match((await f.calls()).at(-1).system, /SIDE CHAT RULES/);

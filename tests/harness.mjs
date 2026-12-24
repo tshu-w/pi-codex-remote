@@ -100,12 +100,14 @@ export async function stubProtocol(t, { prefix = 'codex-remote-proto-', real = f
 
 // One isolated Pi home per test file. `start()` creates a fresh Protocol, like a daemon restart.
 // `hosted` is the pi-agents package directory: saved sessions then run in its hosts.
-export async function setup(t, { hosted, messageUser } = {}) {
+// `visualize` turns Codex Remote on for Pi, which then has the tool, with the daemon's state where Pi writes it.
+export async function setup(t, { hosted, messageUser, visualize } = {}) {
   // Host sockets live under the state directory and must fit macOS's socket path limit.
   const root = await realpath(await mkdtemp(join(hosted ? '/tmp' : tmpdir(), 'codex-remote-e2e-')));
   const dirs = { cwd: join(root, 'workspace'), config: join(root, 'config'), sessions: join(root, 'sessions'),
     home: join(root, 'home'), state: join(root, 'xdg-state'), trash: join(root, 'Trash') };
   await Promise.all(Object.values(dirs).map(path => mkdir(path, { recursive: true })));
+  if (visualize) { await mkdir(join(dirs.state, 'pi/codex-remote'), { recursive: true, mode: 0o700 }); await writeFile(join(dirs.state, 'pi/codex-remote/enabled'), ''); }
   const extension = join(root, 'provider.ts');
   const calls = join(root, 'calls.jsonl');
   await Promise.all([
@@ -139,7 +141,7 @@ export async function setup(t, { hosted, messageUser } = {}) {
     'PI_OFFLINE=1', 'PI_SKIP_VERSION_CHECK=1', 'PI_TELEMETRY=0',
     // The network gate and its log, which a Pi started with an environment of its own keeps.
     `NODE_OPTIONS=${process.env.NODE_OPTIONS}`, `PI_TEST_NET_LOG=${process.env.PI_TEST_NET_LOG}`];
-  const options = ['--tools', 'read,bash,edit,write,grep,find,ls,mcp__fixture__lookup,program,agent' + (messageUser ? ',message_user' : ''), '--no-extensions', '-e', remoteExtension, '-e', extension, '--no-skills', '--no-prompt-templates',
+  const options = ['--tools', 'read,bash,edit,write,grep,find,ls,mcp__fixture__lookup,program,agent' + (messageUser ? ',message_user' : '') + (visualize ? ',visualize' : ''), '--no-extensions', '-e', remoteExtension, '-e', extension, '--no-skills', '--no-prompt-templates',
     '--no-themes', '--no-context-files', '--session-dir', dirs.sessions];
   const start = ({ releaseDelayMs } = {}) => {
     const sessions = new Sessions({
@@ -148,7 +150,7 @@ export async function setup(t, { hosted, messageUser } = {}) {
       hosted: hosted && { command: '/usr/bin/env', args: [...env, 'FIXTURE_HOSTED=1', 'pi-agents', '-e', hosted, ...options] },
       requestTimeoutMs: 30000, shutdownTimeoutMs: 1000,
     });
-    const protocol = new Protocol({ sessions, cwd: dirs.cwd, stateDir: join(root, 'remote-state'), trash: fixtureTrash, releaseDelayMs });
+    const protocol = new Protocol({ sessions, cwd: dirs.cwd, stateDir: visualize ? join(dirs.state, 'pi/codex-remote') : join(root, 'remote-state'), trash: fixtureTrash, releaseDelayMs });
     protocols.push(protocol);
     return { protocol, sessions, client: phone(protocol) };
   };

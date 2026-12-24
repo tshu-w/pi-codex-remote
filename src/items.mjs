@@ -1,6 +1,7 @@
 import { basename, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { agentItem } from './codex.mjs';
+import { htmlName } from './handlers/files.mjs';
 
 export const toolPath = (p, cwd) => resolve(cwd, p === '~' ? homedir() : p.startsWith('~/') ? `${homedir()}/${p.slice(2)}` : p);
 export const toolOutput = r => (r?.content ?? []).filter(b => b.type === 'text').map(b => b.text).join('\n');
@@ -74,6 +75,11 @@ export function updateToolItem(item, result, { complete = false, isError = false
     : name === 'write' && typeof args?.path === 'string' && typeof args?.content === 'string'
       ? { path: toolPath(args.path, cwd), kind: { type: 'add' }, diff: args.content } : null);
   if (complete && !isError && ['edit', 'write'].includes(name) && change) replace(item, { type: 'fileChange', id: item.id, changes: [change], status: 'inProgress' });
+  // A saved visualization shows where it was made, as the App shows one an answer names on a line of its own; Pi's
+  // terminal shows only the call.
+  if (complete && !isError && name === 'visualize' && typeof d?.name === 'string' && htmlName.test(`${d.name}.html`)) {
+    return replace(item, agentItem(item.id, `::codex-inline-vis{file="${d.name}.html"}`, 'final_answer'));
+  }
   if (item.type === 'dynamicToolCall' && typeof d?.server === 'string' && typeof d?.tool === 'string') {
     replace(item, { type: 'mcpToolCall', id: item.id, server: d.server, tool: d.tool, arguments: item.arguments, result: null, error: null, durationMs: null, status: 'inProgress' });
   }

@@ -1,6 +1,6 @@
 import * as piPackage from "@earendil-works/pi-coding-agent";
 import { keyHint, resizeImage, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Loader, truncateToWidth } from "@earendil-works/pi-tui";
+import { Loader, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { existsSync } from "node:fs";
 import QRCode from "qrcode";
 import { codeVersion, control, paths, setEnabled, start } from "./src/daemon.mjs";
@@ -8,6 +8,8 @@ import { createLiveSessionRegistry } from "./src/live-sessions.mjs";
 import { registerForkCommand } from "./src/fork-command.mjs";
 import { registerInjectCommand } from "./src/inject-command.mjs";
 import { registerRevertCommand } from "./src/revert-command.mjs";
+import * as files from "./src/handlers/files.mjs";
+import { saveVisualization, VISUALIZE_DESCRIPTION, VISUALIZE_TOOL } from "./src/visualize.mjs";
 
 const version = codeVersion().then(value => ({ value }), error => ({ error }));
 const actions = [
@@ -23,6 +25,19 @@ export default function codexRemote(pi: ExtensionAPI) {
   // buildSessionProjection came after the lowest Pi this supports.
   registerForkCommand(pi, { SessionManager: piPackage.SessionManager, buildSessionContext: piPackage.buildSessionContext, buildSessionProjection: (piPackage as { buildSessionProjection?: unknown }).buildSessionProjection });
   const liveSessions = createLiveSessionRegistry();
+  // Any session may be viewed in the ChatGPT app once Codex Remote is on; the tool table is fixed for the session. A Pi
+  // that loaded files.mjs before it could check visualization folders keeps that module, and gets the tool when it restarts.
+  if (existsSync(paths().enabled) && typeof (files as { visualization?: unknown }).visualization === "function") pi.registerTool({
+    name: VISUALIZE_TOOL, label: "Visualize", description: VISUALIZE_DESCRIPTION,
+    parameters: { type: "object", properties: { name: { type: "string" }, html: { type: "string" } }, required: ["name", "html"], additionalProperties: false } as never,
+    async execute(_id, params: { name: string; html: string }, _signal, _update, ctx) {
+      const path = await saveVisualization(paths().state, ctx.sessionManager.getSessionId(), params.name, params.html);
+      return { content: [{ type: "text", text: path }], details: { name: params.name, path } };
+    },
+    // The terminal shows the name and the path, never the fragment.
+    renderCall: (args: { name?: unknown }, theme) => new Text(`${theme.fg("toolTitle", theme.bold(VISUALIZE_TOOL))} ${theme.fg("accent", `${typeof args?.name === "string" ? args.name : ""}.html`)}`, 0, 0),
+    renderResult: (result, _options, theme) => new Text(theme.fg("muted", result.content.flatMap(b => b.type === "text" ? [b.text] : []).join("\n")), 0, 0),
+  });
   pi.on("model_select", (_e, ctx) => {
     const p = paths();
     if (existsSync(p.enabled) && existsSync(p.socket)) void control("settingsChanged", p, { sessionId: ctx.sessionManager.getSessionId() }).catch(() => {});
