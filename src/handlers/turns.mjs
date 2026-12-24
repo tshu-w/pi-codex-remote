@@ -854,6 +854,8 @@ export const turnsMethods = {
     }
     if (event.type === 'message_end' && !active && event.message.role === 'custom' && event.message.display && noticeItems('', event.message).length) active = this.startExternalTurn(rpc, 1);
     if (!active) return;
+    // As the App shows Codex reconnecting, until what the next attempt streams.
+    if (event.type === 'auto_retry_start') return void this.notifyError(rpc.id, active.turn.id, `Reconnecting ${event.attempt}/${event.maxAttempts}`, true, event.errorMessage);
     if (active.awaitingSteerUser) {
       if (event.type === 'message_end' && event.message.role === 'user') {
         if (!active.sent) {

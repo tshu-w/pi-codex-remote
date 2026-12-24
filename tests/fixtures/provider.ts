@@ -9,7 +9,7 @@ const seen = content => typeof content === 'string' ? content : content.filter(b
 const text = content => seen(content).replace(/^<user-message via="codex-remote">\n([\s\S]*)\n<\/user-message>$/, '$1');
 
 export default function (pi) {
-  let release;
+  let release, flaked = false;
   pi.registerCommand('fixture-args', { description: 'Record its arguments', handler: async args => { appendFileSync(process.env.FIXTURE_CALLS, `${JSON.stringify({ command: 'fixture-args', args })}\n`); } });
   pi.registerCommand('fixture-release', { description: 'Release a held reply', handler: async () => release?.() });
   // Like pi-exec, a background command's result that starts a turn.
@@ -140,6 +140,8 @@ export default function (pi) {
           const last = context.messages.findLastIndex(value => value.role === 'user');
           unsigned = text(users.at(-1).content).startsWith('unsigned ');
           const prompt = text(users.at(-1).content).replace(/^unsigned /, '');
+          // "flaky" fails once with an error Pi retries.
+          if (prompt === 'flaky' && !flaked) { flaked = true; throw new Error('503 overloaded'); }
           const images = users.flatMap(value => typeof value.content === 'string' ? [] : value.content.filter(b => b.type === 'image'));
           appendFileSync(process.env.FIXTURE_CALLS, JSON.stringify({ prompt, users: users.map(value => seen(value.content)), images: images.map(image => image.data), system: JSON.stringify([context.systemPrompt, ...context.messages.filter(value => value.role === "system")]) }) + "\n");
           const result = context.messages.slice(last + 1).find(value => value.role === 'toolResult');

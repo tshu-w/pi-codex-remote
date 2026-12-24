@@ -101,8 +101,8 @@ export async function stubProtocol(t, { prefix = 'codex-remote-proto-', real = f
 // One isolated Pi home per test file. `start()` creates a fresh Protocol, like a daemon restart.
 // `hosted` is the pi-agents package directory: saved sessions then run in its hosts.
 // `visualize` turns Codex Remote on for Pi, which then has the tool, with the daemon's state where Pi writes it.
-// `web` gives Pi the web plugin's tools.
-export async function setup(t, { hosted, messageUser, visualize, skill, web } = {}) {
+// `web` gives Pi the web plugin's tools; `retry` has Pi retry a failed model request at once, twice at most.
+export async function setup(t, { hosted, messageUser, visualize, skill, web, retry } = {}) {
   // Host sockets live under the state directory and must fit macOS's socket path limit.
   const root = await realpath(await mkdtemp(join(hosted ? '/tmp' : tmpdir(), 'codex-remote-e2e-')));
   const dirs = { cwd: join(root, 'workspace'), config: join(root, 'config'), sessions: join(root, 'sessions'),
@@ -115,7 +115,7 @@ export async function setup(t, { hosted, messageUser, visualize, skill, web } = 
     copyFile(providerFixture, extension), writeFile(calls, ''),
     writeFile(join(dirs.config, 'settings.json'), JSON.stringify({
       defaultProvider: 'fixture', defaultModel: 'scripted', defaultThinkingLevel: 'off',
-      compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 512 }, retry: { enabled: false }, cacheWarming: 'off', enableInstallTelemetry: false,
+      compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 512 }, retry: retry ? { enabled: true, maxRetries: 2, baseDelayMs: 1 } : { enabled: false }, cacheWarming: 'off', enableInstallTelemetry: false,
     })),
   ]);
   // History discovery and the live-session guard run in this process; node:test isolates files.

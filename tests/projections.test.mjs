@@ -29,3 +29,14 @@ test('web searches and fetches show as the App\'s web searches, live and in hist
   const history = await f.start().client.turns(thread.id);
   assert.deepEqual(stable(history.at(-1).items), stable(live));
 });
+
+test('a model request Pi retries shows as reconnecting', { timeout: 60000 }, async t => {
+  const f = await setup(t, { retry: true });
+  const phone = f.start().client;
+  const { thread } = await phone.request('thread/start', { cwd: f.cwd, model });
+  const turn = await phone.turn(thread.id, 'flaky');
+  assert.equal(turn.status, 'completed');
+  const errors = phone.records.filter(record => record.method === 'error');
+  assert.deepEqual(errors.map(record => record.params), [{ threadId: thread.id, turnId: turn.id, willRetry: true, error: { message: 'Reconnecting 1/2', codexErrorInfo: null, additionalDetails: '503 overloaded' } }]);
+  assert.ok(phone.records.indexOf(errors[0]) < phone.records.findIndex(record => record.method === 'turn/completed'));
+});

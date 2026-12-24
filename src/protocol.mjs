@@ -81,8 +81,8 @@ export class Protocol {
     };
   }
 
-  notifyError(threadId, turnId, message, willRetry = false) {
-    this.notify(threadId, 'error', { threadId, turnId, willRetry, error: { message, codexErrorInfo: null, additionalDetails: null } });
+  notifyError(threadId, turnId, message, willRetry = false, additionalDetails = null) {
+    this.notify(threadId, 'error', { threadId, turnId, willRetry, error: { message, codexErrorInfo: null, additionalDetails } });
   }
 
   safeEmit(emit, message) { try { emit(message); } catch { this.disconnect(emit); } }
