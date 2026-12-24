@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { marked } from 'marked';
 import { decodeHTML } from 'entities';
 import { noticeItems, toolItem, updateToolItem } from './items.mjs';
-import { agentItem, answerText, boundedCache, completedTextPhase, messageUserLoadout, toUserText } from './codex.mjs';
+import { agentItem, answerId, answerOnly, answerText, boundedCache, completedTextPhase, messageUserLoadout, toUserText } from './codex.mjs';
 
 const histories = boundedCache(128, 64 * 1024 * 1024);
 const summaries = boundedCache(16384, 32 * 1024 * 1024);
@@ -406,19 +406,21 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
       ended = answered = !['toolUse', 'pending'].includes(msg.stopReason); notices = false;
       quiet.set(turn, msg.stopReason === 'stop' && startLoadout.capable && loadout.capable);
     } else if (role === 'toolResult') {
-      const toUser = answerText(msg.toolName, msg.details, msg.isError);
+      const toUser = answerText(msg.toolName, msg.details, msg.isError), said = toUserText(msg.toolName, msg.details, msg.isError) !== undefined;
       if (toUser !== undefined) {
         // A visual joins the answer without being one: a steer after it still continues the turn.
-        if (msg.toolName === 'message_user') hasAnswer = true;
+        if (said) hasAnswer = true;
         if (answerItem) answerItem.text = `${answerItem.text}\n\n${toUser}`;
         else {
-          answerItem = agentItem(msg.toolCallId, toUser, 'final_answer');
+          answerItem = agentItem(answerId(msg.toolName, msg.toolCallId), toUser, 'final_answer');
           turn.items.push(answerItem);
           answerItems.add(answerItem);
         }
-        if (msg.toolName === 'message_user') toldItems.add(answerItem);
+        if (said) toldItems.add(answerItem);
         loadout.see(msg);
-      } else {
+      }
+      // Any other tool's result shows its item too.
+      if (toUser === undefined || !answerOnly(msg.toolName)) {
         const call = inputs.get(msg.toolCallId);
         const item = tools.get(msg.toolCallId) ?? (() => { const it = toolItem(msg.toolCallId, msg.toolName, call?.args ?? null, { cwd, namespace: call?.namespace ?? null, senderThreadId }); tools.set(msg.toolCallId, it); turn.items.push(it); return it; })();
         updateToolItem(item, msg, { complete: true, isError: msg.isError, durationMs: msg.durationMs, cwd, senderThreadId, ...call });

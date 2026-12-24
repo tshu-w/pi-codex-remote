@@ -142,7 +142,7 @@ export async function setup(t, { hosted, messageUser, visualize, skill, web, ret
     'PI_OFFLINE=1', 'PI_SKIP_VERSION_CHECK=1', 'PI_TELEMETRY=0',
     // The network gate and its log, which a Pi started with an environment of its own keeps.
     `NODE_OPTIONS=${process.env.NODE_OPTIONS}`, `PI_TEST_NET_LOG=${process.env.PI_TEST_NET_LOG}`];
-  const options = ['--tools', 'read,bash,edit,write,grep,find,ls,mcp__fixture__lookup,program,agent' + (messageUser ? ',message_user' : '') + (visualize ? ',visualize' : '') + (web ? ',web_search,web_fetch' : ''), '--no-extensions', '-e', remoteExtension, '-e', extension, '--no-skills', ...(skill ? ['--skill', skill] : []), '--no-prompt-templates',
+  const options = ['--tools', 'read,bash,edit,write,grep,find,ls,mcp__fixture__lookup,program,agent' + (messageUser ? ',message_user' : '') + (visualize ? ',visualize,board' : '') + (web ? ',web_search,web_fetch' : ''), '--no-extensions', '-e', remoteExtension, '-e', extension, '--no-skills', ...(skill ? ['--skill', skill] : []), '--no-prompt-templates',
     '--no-themes', '--no-context-files', '--session-dir', dirs.sessions];
   const start = ({ releaseDelayMs } = {}) => {
     const sessions = new Sessions({

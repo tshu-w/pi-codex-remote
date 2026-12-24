@@ -53,7 +53,8 @@ export function failToolItem(item, durationMs) {
 function collabToolItem(id, name, args, result, senderThreadId) {
   const d = result?.details;
   if (name !== 'agent' || typeof senderThreadId !== 'string' || !senderThreadId || !d || typeof d !== 'object') return null;
-  const only = keys => Object.keys(d).every(k => keys.includes(k));
+  // An interface it shows (details.mcpApp) is beside what it did.
+  const only = keys => Object.keys(d).every(k => k === 'mcpApp' || keys.includes(k));
   const action = args?.action;
   let spec;
   if (action === 'wait' && Array.isArray(d.results) && Array.isArray(d.pending) && d.pending.every(validId) &&

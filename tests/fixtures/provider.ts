@@ -67,10 +67,21 @@ export default function (pi) {
       return { content: [{ type: 'text', text: 'Title: Page\n\ncontent' }], details: args.pattern ? { title: 'Page', chars: 7, total: 1, count: 1 } : { title: 'Page', chars: 7 } };
     },
   });
+  // A tool other than visualize whose result shows a visual by `details.mcpApp`; `bad` gives it a version not known.
+  pi.registerTool({ name: 'board', label: 'Board', description: 'Fixture interface result',
+    parameters: { type: 'object', properties: { name: { type: 'string' }, bad: { type: 'boolean' } } },
+    async execute(_id, args) {
+      return { content: [{ type: 'text', text: 'board shown' }], details: { mcpApp: { v: args.bad ? 2 : 1, uri: `ui://pi/board/${args.name}`, format: 'fragment', path: `/state/visualizations/${args.name}.html`, title: 'Tasks' } } };
+    },
+  });
   // As pi-agents' main Agent speaks to the user.
   pi.registerTool({ name: 'message_user', label: 'Message user', description: 'Fixture message_user',
-    parameters: { type: 'object', properties: { text: { type: 'string' } } },
-    async execute(_id, args) { return { content: [{ type: 'text', text: 'Message sent.' }], details: { toUser: { text: args.text } } }; },
+    parameters: { type: 'object', properties: { text: { type: 'string' }, visual: { type: 'string' } } },
+    async execute(_id, args) {
+      // `visual` has it show one too, as any tool may.
+      const mcpApp = args.visual ? { mcpApp: { v: 1, uri: `ui://pi/message_user/${args.visual}`, format: 'fragment', path: `/state/visualizations/${args.visual}.html` } } : {};
+      return { content: [{ type: 'text', text: 'Message sent.' }], details: { toUser: { text: args.text }, ...mcpApp } };
+    },
   });
   // pi-agents registers the real tool when its hosts are tested.
   if (!process.env.FIXTURE_HOSTED) pi.registerTool({ name: 'agent', label: 'Fixture agent', description: 'Offline pi-agents contract fixture',

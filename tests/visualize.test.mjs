@@ -133,3 +133,43 @@ test('search reads an answer without the lines that show its visualizations', { 
   assert.equal((await found('crlf.html')).length, 0);
   assert.equal((await found('plain.html')).length, 1);
 });
+
+test('a tool result shows a visual by its details.mcpApp, whichever tool gave it, live and from history', { timeout: 120000 }, async t => {
+  const f = await setup(t, { visualize: true, messageUser: true });
+  const { client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  const answer = turn => itemsOf(client, turn).filter(i => i.type === 'agentMessage' && i.phase === 'final_answer').map(i => i.text);
+  const shownTurn = await client.turn(thread.id, `calls ${JSON.stringify([['message_user', { text: 'look' }], ['board', { name: 'tasks' }]])}`);
+  assert.deepEqual(answer(shownTurn), ['look\n\n::codex-inline-vis{file="tasks.html"}']);
+  // A version it does not know shows nothing.
+  const unknown = await client.turn(thread.id, `calls ${JSON.stringify([['message_user', { text: 'again' }], ['board', { name: 'later', bad: true }]])}`);
+  assert.deepEqual(answer(unknown), ['again']);
+  // visualize says what it saved in the same field.
+  await client.turn(thread.id, 'visualize chart-one <div>one</div>');
+  const { thread: read } = await f.start().client.request('thread/read', { threadId: thread.id, includeTurns: true });
+  assert.deepEqual(read.turns.slice(0, 2).map(turn => turn.items.filter(i => i.type === 'agentMessage' && i.phase === 'final_answer').map(i => i.text)), [['look\n\n::codex-inline-vis{file="tasks.html"}'], ['again']]);
+  const { readFile: rf, readdir: rd } = await import('node:fs/promises');
+  const file = (await rd(f.sessions, { recursive: true })).find(p => p.endsWith('.jsonl'));
+  const results = (await rf(join(f.sessions, file), 'utf8')).split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(e => e.message?.role === 'toolResult' && e.message.toolName === 'visualize');
+  const dir = join(f.state, 'pi/codex-remote/visualizations', ...dateOf(thread.id), thread.id);
+  assert.deepEqual(results.at(-1).message.details.mcpApp, { v: 1, uri: 'ui://pi/visualize/chart-one', format: 'fragment', path: join(dir, 'chart-one.html') });
+});
+
+test('a visual of a tool whose item shows joins the answer under an ID of its own, and the tool\'s item completes, live and from history', { timeout: 120000 }, async t => {
+  const f = await setup(t, { visualize: true, messageUser: true });
+  const { client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  const turn = await client.turn(thread.id, `calls ${JSON.stringify([['board', { name: 'first' }], ['message_user', { text: 'said', visual: 'also' }]])}`);
+  const done = client.records.filter(r => r.method === 'item/completed' && r.params.turnId === turn.id).map(r => r.params.item);
+  const board = done.filter(i => i.type !== 'agentMessage' && i.type !== 'userMessage');
+  assert.equal(board.length, 1);
+  assert.equal(board[0].status, 'completed');
+  const answers = [...new Map(done.filter(i => i.type === 'agentMessage' && i.phase === 'final_answer').map(i => [i.id, i])).values()];
+  assert.deepEqual(answers.map(i => [i.id.endsWith(':visual'), i.text]), [[true, '::codex-inline-vis{file="first.html"}\n\nsaid\n\n::codex-inline-vis{file="also.html"}']]);
+  assert.notEqual(answers[0].id, board[0].id);
+  const { thread: read } = await f.start().client.request('thread/read', { threadId: thread.id, includeTurns: true });
+  const items = read.turns[0].items;
+  assert.equal(new Set(items.map(i => i.id)).size, items.length);
+  assert.deepEqual(items.filter(i => i.id === board[0].id).map(i => [i.type, i.status]), [[board[0].type, 'completed']]);
+  assert.deepEqual(items.filter(i => i.type === 'agentMessage' && i.phase === 'final_answer').map(i => i.text), [answers[0].text]);
+});

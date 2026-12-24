@@ -32,7 +32,8 @@ export default function codexRemote(pi: ExtensionAPI) {
     parameters: { type: "object", properties: { name: { type: "string" }, html: { type: "string" } }, required: ["name", "html"], additionalProperties: false } as never,
     async execute(_id, params: { name: string; html: string }, _signal, _update, ctx) {
       const path = await saveVisualization(paths().state, ctx.sessionManager.getSessionId(), params.name, params.html);
-      return { content: [{ type: "text", text: path }], details: { name: params.name, path } };
+      // As any tool's result shows an interface (README, "Interfaces in tool results").
+      return { content: [{ type: "text", text: path }], details: { name: params.name, path, mcpApp: { v: 1, uri: `ui://pi/${VISUALIZE_TOOL}/${params.name}`, format: "fragment", path } } };
     },
     // The terminal shows the name and the path, never the fragment.
     renderCall: (args: { name?: unknown }, theme) => new Text(`${theme.fg("toolTitle", theme.bold(VISUALIZE_TOOL))} ${theme.fg("accent", `${typeof args?.name === "string" ? args.name : ""}.html`)}`, 0, 0),

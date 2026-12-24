@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { commandOutputDelta, failToolItem, noticeItems, toolItem, updateToolItem } from '../items.mjs';
-import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, textElementsOf, agentItem, textPhase, completedTextPhase, messageUserLoadout, answerText } from '../codex.mjs';
+import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, textElementsOf, agentItem, textPhase, completedTextPhase, messageUserLoadout, answerText, answerOnly, answerId, toUserText } from '../codex.mjs';
 import { answered, canFoldQuietTurn, quietHost, summaryAnswers, turnView } from '../pages.mjs';
 import { remotePrompt } from '../via.mjs';
 import { activeBranch, runningAgents, sessionAgents, sessionSettings } from '../history.mjs';
@@ -821,14 +821,15 @@ export const turnsMethods = {
           }
           return;
         }
-        if (msg?.role !== 'toolResult' || !['message_user', 'visualize'].includes(msg.toolName)) return;
+        // Those of other tools only when they show a visual.
+        if (msg?.role !== 'toolResult' || !(answerOnly(msg.toolName) || answerText(msg.toolName, msg.details, msg.isError) !== undefined)) return;
         const text = answerText(msg.toolName, msg.details, msg.isError);
         if (text !== undefined) {
           seeLoadout(msg);
           if (split.answerItem) split.answerItem.text = `${split.answerItem.text}\n\n${text}`;
           else if (split.open) {
             // T1 closed after a user message ended its answer: what it says next shows after that message.
-            split.answerItem = agentItem(msg.toolCallId, text, 'final_answer');
+            split.answerItem = agentItem(answerId(msg.toolName, msg.toolCallId), text, 'final_answer');
             this.notify(rpc.id, 'item/started', { threadId: rpc.id, turnId: split.turnId, item: split.answerItem, startedAtMs: Date.now() });
           }
           if (split.answerItem) this.notify(rpc.id, 'item/completed', { threadId: rpc.id, turnId: split.turnId, item: split.answerItem, completedAtMs: Date.now() });
@@ -1005,17 +1006,17 @@ export const turnsMethods = {
         void this.notifyTokenUsage(rpc, active.turn.id);
         active.modelError = msg.stopReason === 'error';
         if (active.answered) active.interrupted = msg.stopReason === 'aborted';
-      } else if (msg.role === 'toolResult' && ['message_user', 'visualize'].includes(msg.toolName)) {
+      } else if (msg.role === 'toolResult' && (answerOnly(msg.toolName) || answerText(msg.toolName, msg.details, msg.isError) !== undefined)) {
         const text = answerText(msg.toolName, msg.details, msg.isError);
         const durationMs = msg.durationMs ?? active.toolDurations?.get(msg.toolCallId) ?? (active.toolStartedAt?.has(msg.toolCallId) ? Date.now() - active.toolStartedAt.get(msg.toolCallId) : null);
         if (text !== undefined) {
           if (active.startCapable !== undefined) this.showTurn(active);
-          if (msg.toolName === 'message_user') active.hasAnswer = true;
+          if (toUserText(msg.toolName, msg.details, msg.isError) !== undefined) active.hasAnswer = true;
           if (active.answerItem) {
             active.answerItem.text = `${active.answerItem.text}\n\n${text}`;
             this.notify(rpc.id, 'item/completed', { threadId: rpc.id, turnId: active.turn.id, item: active.answerItem, completedAtMs: Date.now() });
           } else {
-            active.answerItem = agentItem(msg.toolCallId, text, 'final_answer');
+            active.answerItem = agentItem(answerId(msg.toolName, msg.toolCallId), text, 'final_answer');
             this.emitItem(active, active.answerItem);
           }
           seeLoadout(msg);

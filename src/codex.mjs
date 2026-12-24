@@ -167,13 +167,34 @@ export function textPhase(block) {
 
 export const completedTextPhase = (msg, i, last) => textPhase(msg.content[i]) ?? (msg.stopReason === 'toolUse' || i < last ? 'commentary' : 'final_answer');
 export const toUserText = (name, details, isError) => name === 'message_user' && !isError && typeof details?.toUser?.text === 'string' && details.toUser.text.trim() ? details.toUser.text : undefined;
+const visualName = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+/**
+ * The name of the visual a tool result shows, of whichever tool, by its `details.mcpApp` (README, "Interfaces in tool
+ * results"): a fragment `<name>.html` in the conversation's visualization folder, named by the end of its `ui://pi/`
+ * URI. A visualize result from before that field shows by the name it gave.
+ */
+export function visualOf(name, details, isError) {
+  if (isError) return;
+  const app = details?.mcpApp;
+  if (app === undefined) return name === 'visualize' && typeof details?.name === 'string' && visualName.test(details.name) ? details.name : undefined;
+  if (app?.v !== 1 || app.format !== 'fragment' || typeof app.uri !== 'string' || typeof app.path !== 'string') return;
+  const m = /^ui:\/\/pi\/[A-Za-z0-9_.-]+\/([a-z0-9]+(?:-[a-z0-9]+)*)$/.exec(app.uri);
+  return m && app.path.endsWith(`/${m[1]}.html`) ? m[1] : undefined;
+}
 /**
  * What a tool result adds to the turn's answer: what message_user said, or the line by which the App shows a saved
- * visualization, which it shows in the answer and folds away elsewhere. Only message_user marks a session as one that
- * answers through it.
+ * visual, which it shows in the answer and folds away elsewhere. Only message_user marks a session as one that answers
+ * through it.
  */
-export const answerText = (name, details, isError) => toUserText(name, details, isError)
-  ?? (name === 'visualize' && !isError && typeof details?.name === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(details.name) ? `::codex-inline-vis{file="${details.name}.html"}` : undefined);
+export function answerText(name, details, isError) {
+  const said = toUserText(name, details, isError), visual = visualOf(name, details, isError);
+  const parts = [said, visual === undefined ? undefined : `::codex-inline-vis{file="${visual}.html"}`].filter(x => x !== undefined);
+  return parts.length ? parts.join('\n\n') : undefined;
+}
+// Tools whose results show only in the answer; any other's shows its own item too, so its part of the answer has an ID of
+// its own.
+export const answerOnly = name => name === 'message_user' || name === 'visualize';
+export const answerId = (name, toolCallId) => answerOnly(name) ? toolCallId : `${toolCallId}:visual`;
 export const agentItem = (id, text = '', phase = null) => ({ type: 'agentMessage', id, text, phase, delivery: null, memoryCitation: null });
 
 export function messageUserLoadout(messages = [], init) {

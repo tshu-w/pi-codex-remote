@@ -23,6 +23,25 @@ After `pair` or `start`, the daemon starts with Pi and restarts after plugin upd
 
 Pairing requires a Codex login on the machine running Pi. State and logs default to `~/.local/state/pi/codex-remote/`.
 
+## Interfaces in tool results
+
+A tool result shows an interface in the ChatGPT app when its `details` has `mcpApp`, whichever tool gave it:
+
+```ts
+details.mcpApp = {
+  v: 1,
+  uri: "ui://pi/<tool>/<name>", // the same URI is the same interface: a new result replaces it where it was shown
+  format: "fragment",          // HTML without <html>, <head>, or <body>
+  path: "/…/<name>.html",       // the file, in the conversation's visualization folder, where the App finds it by name
+  title?: string,
+}
+```
+
+- `<name>` is lowercase letters, digits, and hyphens, and names one file of the conversation, whichever tool wrote it; the file is never inlined in the result.
+- `content` stays the text the model and other clients get.
+- What the interface sends back reaches the model as `<untrusted-input source="visualization">` or `<untrusted-input source="mcp_app">`.
+- `visualize` writes this field; its results from before it still show.
+
 ## Limits
 
 - Tasks and `!` commands use Pi's local permissions and extensions, without Codex sandboxing. Direct commands from Codex Remote run in the official Codex sandbox without network access.

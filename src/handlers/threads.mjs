@@ -15,9 +15,11 @@ import { matches, sliceScalars } from './history.mjs';
 const imageUrl = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/]+={0,2})$/;
 /**
  * What thread/inject_items adds, as Pi message content, or undefined: user messages of text, or the App's report of what a
- * visualization sent (a call of `untrusted_input` and its output), which the model gets marked as untrusted input from it,
- * as the App frames it, with its images. What it sent is any JSON object: a follow-up (`kind` "message") or the state a
- * visualization saved (`path` and `state` or `interaction`), and kinds to come; one that names another source is not taken.
+ * visualization or an MCP App sent (a call of `untrusted_input` and its output), which the model gets marked as untrusted
+ * input from that source, as the App frames it, with its images. What it sent is any JSON object: a follow-up (`kind`
+ * "message") or the state a visualization saved (`path` and `state` or `interaction`), and kinds to come, of one source:
+ * `source` "mcp_app" or "visualization", which a follow-up always names and other kinds may leave out for the latter;
+ * one that names another source is not taken.
  */
 export function injectedContent(items) {
   if (!Array.isArray(items) || !items.length) return;
@@ -34,12 +36,15 @@ export function injectedContent(items) {
     const output = items[i + 1];
     if (item?.type !== 'function_call' || item.name !== 'untrusted_input' || typeof item.call_id !== 'string' || output?.type !== 'function_call_output' || output.call_id !== item.call_id || !Array.isArray(output.output)) return;
     const payloads = [], images = [];
+    let source;
     for (const part of output.output) {
       if (part?.type === 'input_text' && typeof part.text === 'string') {
         if ((textLeft -= Buffer.byteLength(part.text)) < 0) return;
         let payload;
         try { payload = JSON.parse(part.text); } catch { return; }
-        if (!payload || typeof payload !== 'object' || Array.isArray(payload) || (payload.kind === 'message' || 'source' in payload) && payload.source !== 'visualization') return;
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+        const from = 'source' in payload || payload.kind === 'message' ? payload.source : 'visualization';
+        if (!['visualization', 'mcp_app'].includes(from) || (source ??= from) !== from) return;
         // No `<` of its own, so that only the tags around it are tags.
         payloads.push(part.text.replace(/</g, '\\u003c'));
       } else if (part?.type === 'input_image' && typeof part.image_url === 'string') {
@@ -52,7 +57,7 @@ export function injectedContent(items) {
     }
     if (!payloads.length) return;
     // Its images inside the tag too, as part of what it sent.
-    out.push({ type: 'text', text: `<untrusted-input source="visualization">\n${payloads.join('\n')}${images.length ? '' : '\n</untrusted-input>'}` }, ...images, ...(images.length ? [{ type: 'text', text: '</untrusted-input>' }] : []));
+    out.push({ type: 'text', text: `<untrusted-input source="${source}">\n${payloads.join('\n')}${images.length ? '' : '\n</untrusted-input>'}` }, ...images, ...(images.length ? [{ type: 'text', text: '</untrusted-input>' }] : []));
     i++;
   }
   // And what the model gets, escapes, separators, and tags included: at most 2 MiB of text.
