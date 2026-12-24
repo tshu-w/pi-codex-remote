@@ -140,8 +140,9 @@ export default function (pi) {
           const last = context.messages.findLastIndex(value => value.role === 'user');
           unsigned = text(users.at(-1).content).startsWith('unsigned ');
           const prompt = text(users.at(-1).content).replace(/^unsigned /, '');
-          // "flaky" fails once with an error Pi retries.
+          // "flaky" fails once with an error Pi retries; "usage" reports the tokens of a context.
           if (prompt === 'flaky' && !flaked) { flaked = true; throw new Error('503 overloaded'); }
+          if (prompt === 'usage') Object.assign(message.usage, { input: 1000, output: 200, cacheRead: 300, totalTokens: 1500 });
           const images = users.flatMap(value => typeof value.content === 'string' ? [] : value.content.filter(b => b.type === 'image'));
           appendFileSync(process.env.FIXTURE_CALLS, JSON.stringify({ prompt, users: users.map(value => seen(value.content)), images: images.map(image => image.data), system: JSON.stringify([context.systemPrompt, ...context.messages.filter(value => value.role === "system")]) }) + "\n");
           const result = context.messages.slice(last + 1).find(value => value.role === 'toolResult');

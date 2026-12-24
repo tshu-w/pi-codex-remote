@@ -3,7 +3,11 @@ import { commandOutputDelta, failToolItem, noticeItems, toolItem, updateToolItem
 import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, textElementsOf, agentItem, textPhase, completedTextPhase, messageUserLoadout, answerText } from '../codex.mjs';
 import { answered, canFoldQuietTurn, quietHost, summaryAnswers, turnView } from '../pages.mjs';
 import { remotePrompt } from '../via.mjs';
-import { activeBranch, runningAgents, sessionAgents } from '../history.mjs';
+import { activeBranch, runningAgents, sessionAgents, sessionSettings } from '../history.mjs';
+
+// As Pi counts a model answer's context, and Codex an answer's tokens, with the cached input in the input.
+const contextTokens = u => u ? u.totalTokens || u.input + u.output + u.cacheRead + u.cacheWrite : 0;
+const tokenBreakdown = t => ({ inputTokens: t.input + t.cacheRead + t.cacheWrite, cachedInputTokens: t.cacheRead, cacheWriteInputTokens: t.cacheWrite, outputTokens: t.output, reasoningOutputTokens: 0, totalTokens: t.total });
 
 
 function normalizeTurnParams(p) {
@@ -319,6 +323,43 @@ export const turnsMethods = {
     });
     this.entryReads.set(rpc, read);
     return read;
+  },
+
+  /** How much of its model's context window Pi uses, for the App's usage ring; Pi knows it from a model answer after the latest compaction on. */
+  notifyTokenUsage(rpc, turnId) {
+    return rpc.request('get_session_stats').then(s => this.tokenUsage(rpc.id, turnId, s?.contextUsage, s?.tokens)).catch(() => {});
+  },
+
+  tokenUsage(threadId, turnId, { tokens, contextWindow } = {}, t) {
+    if (!(tokens === null || Number.isFinite(tokens)) || !(contextWindow > 0) || !t) return;
+    // Pi knows the context it uses as one count. Not knowing it, as after a compaction, the App shows none.
+    const used = Math.round(tokens ?? 0);
+    this.notify(threadId, 'thread/tokenUsage/updated', { threadId, turnId, tokenUsage: {
+      total: tokenBreakdown(t),
+      last: tokenBreakdown({ input: used, output: 0, cacheRead: 0, cacheWrite: 0, total: used }),
+      modelContextWindow: tokens === null ? null : contextWindow,
+    } });
+  },
+
+  /**
+   * A resumed thread's usage, which the App forgets on resume. A Pi not running gives what its session keeps: the context
+   * of its latest answer since the latest compaction, without what followed it, which Pi would estimate.
+   */
+  async resumeTokenUsage(threadId) {
+    const turnId = (await this.turns(threadId)).at(-1)?.id, rpc = this.loaded.get(threadId);
+    if (!turnId) return;
+    if (rpc) return this.notifyTokenUsage(rpc, turnId);
+    const { entries, leafId } = await this.entries(threadId);
+    const answer = e => e.type === 'message' && e.message.role === 'assistant' && !['error', 'aborted'].includes(e.message.stopReason) && contextTokens(e.message.usage) > 0;
+    const last = activeBranch(entries, leafId).findLast(e => answer(e) || e.type === 'compaction' || e.type === 'context_edit');
+    if (!last || !answer(last)) return;
+    const probe = await this.settingsProbe(this.catalog.get(threadId)?.cwd), model = sessionSettings(entries).model ?? probe.state.model;
+    const window = (await probe.request('get_available_models')).models.find(m => m.provider === model?.provider && m.id === model.id)?.contextWindow;
+    // A Pi started meanwhile gives its own.
+    if (this.loaded.has(threadId)) return;
+    const total = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+    for (const e of entries) if (e.type === 'message' && e.message.role === 'assistant' && e.message.usage) for (const k of Object.keys(total)) total[k] += (k === 'total' ? contextTokens(e.message.usage) : e.message.usage[k]) || 0;
+    this.tokenUsage(threadId, turnId, { tokens: contextTokens(last.message.usage), contextWindow: window }, total);
   },
 
   rememberAgents(rpc, entries) {
@@ -961,6 +1002,7 @@ export const turnsMethods = {
         active.answered = !['toolUse', 'pending'].includes(msg.stopReason);
         active.quiet = Boolean(active.startCapable && rpc.loadout?.capable && msg.stopReason === 'stop');
         active.error = msg.stopReason === 'error' ? msg.errorMessage || 'Pi model request failed' : undefined;
+        void this.notifyTokenUsage(rpc, active.turn.id);
         active.modelError = msg.stopReason === 'error';
         if (active.answered) active.interrupted = msg.stopReason === 'aborted';
       } else if (msg.role === 'toolResult' && ['message_user', 'visualize'].includes(msg.toolName)) {
@@ -1089,6 +1131,7 @@ export const turnsMethods = {
     active.deferred = undefined; active.finished = true; this.waiting.delete(active.turn.id);
     if (this.active.get(id) === active) this.active.delete(id);
     for (const [method, params] of events) if (method.startsWith('item/')) this.notify(id, method, { ...params, turnId: active.foldInto }, active.turn.id);
+    if (active.foldInto) void this.notifyTokenUsage(active.rpc, active.foldInto);
     if (!this.active.has(id)) this.notify(id, 'thread/status/changed', { threadId: id, status: { type: this.loaded.has(id) ? 'idle' : 'notLoaded' } });
     this.releaseTurn(active);
     this.queueFinished(active);
@@ -1126,6 +1169,7 @@ export const turnsMethods = {
     const items = summaryAnswers(active.turn.items), turn = { ...active.turn, items, itemsView: items.length ? 'summary' : 'notLoaded' };
     if (active.turn.status === 'failed' && active.modelError) this.notifyError(active.rpc.id, active.turn.id, active.error);
     this.notify(active.rpc.id, 'turn/completed', { threadId: active.rpc.id, turn });
+    void this.notifyTokenUsage(active.rpc, active.turn.id);
     if (!this.active.has(active.rpc.id)) this.notify(active.rpc.id, 'thread/status/changed', { threadId: active.rpc.id, status: { type: this.loaded.has(active.rpc.id) ? 'idle' : 'notLoaded' } });
     this.releaseTurn(active);
     this.queueFinished(active);

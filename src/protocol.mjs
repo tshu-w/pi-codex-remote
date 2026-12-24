@@ -423,6 +423,7 @@ export class Protocol {
       if ((message.method === 'thread/read' && message.params?.includeTurns) || (message.method === 'thread/resume' && !message.params?.excludeTurns)) {
         this.emitDirect(emit, 'deprecationNotice', { summary: 'Full-history reads of paginated threads are deprecated.', details: 'Use thread/turns/list and thread/items/list; resume with excludeTurns and initialTurnsPage.' });
       }
+      if (message.method === 'thread/resume') void this.resumeTokenUsage(threadId).catch(() => {});
       if (message.method === 'thread/settings/update') this.notifyThreadSettings(this.loaded.get(threadId));
       if (message.method === 'thread/revert') this.notify(threadId, 'thread/reverted', { threadId });
       if (message.method === 'thread/archive' || message.method === 'thread/unarchive') { this.subscribe(threadId, emit); this.notify(null, message.method === 'thread/archive' ? 'thread/archived' : 'thread/unarchived', { threadId }); }
