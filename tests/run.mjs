@@ -7,7 +7,8 @@
 //   PI_OFFLINE; and stand-ins for the clipboard, openers, editors, notifications, the keychain, and service managers.
 // Test files import `isolated.mjs`, which refuses to run them without these.
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -42,6 +43,14 @@ echo "$(basename "$0"): no network in tests" >&2
 exit 126
 `;
 for (const name of NETWORK.filter((name) => !allowNetwork.includes(name))) writeFileSync(join(bin, name), `#!/bin/sh\n${refuse}`, { mode: 0o755 });
+// codex as the user runs it: a launcher that copies it into a cache first (as one for Homebrew casks on macOS 26) would
+// copy it into the tests' empty cache, where a binary new to the system can hang; the user's copy, already run, does not.
+// Their home as the system knows it, as HOME may already be a test's.
+{
+	const cached = join(userInfo().homedir, ".cache/cask-bin/codex");
+	const newest = existsSync(cached) ? readdirSync(cached).filter((v) => existsSync(join(cached, v, "bin/codex"))).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).at(-1) : undefined;
+	if (newest) symlinkSync(join(cached, newest, "bin/codex"), join(bin, "codex"));
+}
 // git, but with a remote URL, as `https://…`, `ssh://…`, or `user@host:path`, and its network commands unless they name
 // a local path, as they may name a configured remote.
 const git = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();

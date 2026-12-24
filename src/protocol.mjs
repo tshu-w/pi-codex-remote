@@ -34,7 +34,7 @@ export class Protocol {
       history: { ...history, projectTurns: (e, o) => history.projectTurns(e, previewed(o)), projectHistory: (e, o) => history.projectHistory(e, previewed(o)) },
       loaded: new Map(), opening: new Map(), catalog: new Map(), diskIds: new Set(), probes: new Map(),
       inputEligibility: new Map(), subscribers: new Map(), notificationFilters: new Map(), notificationBarriers: new Map(),
-      turnHolds: new Map(), waiting: new Map(), mutating: new Set(), mutationQueues: new Map(), active: new Map(), steerSplits: new Map(), execProcesses: new Map(),
+      turnHolds: new Map(), waiting: new Map(), mutating: new Set(), mutationQueues: new Map(), active: new Map(), steerSplits: new Map(), execProcesses: new Map(), spawnProcesses: new Map(), spawnGone: new WeakSet(),
       searches: new Map(), meta: { archives: {}, entries: {}, parents: {} }, runningAgents: new Map(), entryReads: new WeakMap(), joining: new WeakMap(),
       projections: new Map(), metaRevision: 0, deletedThreads: new Set(), saving: Promise.resolve(), lastUsed: new Map(), inUse: new Map(),
       probeUsed: new Map(), releases: new Map(),
@@ -122,6 +122,9 @@ export class Protocol {
     this.attachments.disconnect(emit);
     for (const { kill } of this.execProcesses.get(emit)?.values() ?? []) kill();
     this.execProcesses.delete(emit);
+    this.spawnGone.add(emit);
+    for (const { stop } of this.spawnProcesses.get(emit)?.values() ?? []) stop?.();
+    this.spawnProcesses.delete(emit);
     for (const { controller } of this.searches.get(emit)?.values() ?? []) controller.abort();
     this.searches.delete(emit);
     this.notificationFilters.delete(emit);
@@ -511,6 +514,7 @@ export class Protocol {
     clearInterval(this.releaseTimer);
     this.catalogWatcher?.close(); this.attachments.close(); this.previews.close();
     for (const m of this.execProcesses.values()) for (const { kill } of m.values()) kill();
+    for (const m of this.spawnProcesses.values()) for (const { stop } of m.values()) stop?.();
     for (const m of this.searches.values()) for (const { controller } of m.values()) controller.abort();
     this.searches.clear();
     // Turns a pi-agents host goes on with: record the user messages they showed, so the next Remote keeps their items.

@@ -6,7 +6,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stubProtocol } from './harness.mjs';
 import { responseLine } from '../src/daemon.mjs';
-import { dateOf } from '../src/handlers/files.mjs';
+import { dateOf, filesHandlers } from '../src/handlers/files.mjs';
 
 const id = '019b5c2a-0000-7000-8000-000000000000';
 
@@ -53,30 +53,16 @@ test('process/spawn answers `cat <file>` as fs/readFile reads the file, without 
   assert.deepEqual(none.deltas.map(d => [d.stream, d.deltaBase64, d.capReached]), [['stdout', '', true]]);
   const err = await spawn(['cat', join(outside, 'none.txt')], { outputBytesCap: 4 });
   assert.deepEqual([err.exited.stderr, err.exited.stderrCapReached], ['cat:', true]);
-});
-
-test('anything but the fixed commands fails as a spawn that did not start (never -32601, which the App takes for no spawn at all), and what fs/readFile refuses is not read', async t => {
-  const { dir, vis, outside, spawn } = await fixture(t);
-  const file = join(vis, 'chart.html');
-  for (const [command, extra] of [
-    [['cat', `${vis}/../${id}/chart.html`]], [['cat', 'chart.html']], [['cat', file, file]], [['cat']], [['/bin/cat', file]],
-    [['cat', file], { cwd: vis }], [['cat', file], { tty: true }], [['cat', file], { env: { PATH: '/bin', X: '1' } }],
-    [['/bin/sh', '-c', 'printf "%s" "$HOME"; id']], [['/bin/sh', '-c', 'printf "%s" "$HOME"'], { cwd: vis }], [['pwd']], [['pwd', '-P'], { cwd: 'relative' }], [['pwd', '-P'], { cwd: `${vis}/` }], [['cat', file], { threadId: id }], [['cat', file], { outputBytesCap: -1 }], [['cat', file], { timeoutMs: 1000 }], [['cat', `/${'a'.repeat(4096)}`]], [['cat', file], { processHandle: 'p'.repeat(257) }],
-  ]) {
-    const { response, deltas, exited } = await spawn(command, extra);
-    assert.deepEqual(response.error && { code: response.error.code, message: response.error.message }, { code: -32000, message: 'Codex Remote does not run this command.' }, JSON.stringify([command, extra]));
-    assert.deepEqual([deltas, exited], [[], undefined]);
-  }
-  // A link, a credential file, and a file of the state directory other than a visualization: refused as by fs/readFile.
-  for (const path of [join(outside, 'link.html'), join(outside, '.ssh', 'id_ed25519'), join(dir, 'remote.json')]) {
-    const { response, exited } = await spawn(['cat', path], { streamStdoutStderr: true });
-    assert.deepEqual(response.result, {}, path);
-    assert.equal(exited.exitCode, 1, path);
-    const { deltas } = await spawn(['cat', path], { streamStdoutStderr: true });
-    assert.deepEqual(deltas.map(d => [d.stream, Buffer.from(d.deltaBase64, 'base64').toString()]), [['stderr', `cat: ${path}: Permission denied\n`]], path);
-  }
-  const missing = await spawn(['cat', join(outside, 'none.txt')]);
-  assert.deepEqual([missing.exited.exitCode, missing.exited.stdout, missing.exited.stderr], [1, '', `cat: ${join(outside, 'none.txt')}: No such file or directory\n`]);
+  // With a time limit too, which a read past it keeps.
+  assert.equal((await spawn(['cat', join(vis, 'chart.html')], { timeoutMs: 5000 })).exited.stdout, '<div>chart</div>');
+  const readFile = filesHandlers['fs/readFile'];
+  t.after(() => { filesHandlers['fs/readFile'] = readFile; });
+  filesHandlers['fs/readFile'] = () => new Promise(() => {});
+  const slow = await spawn(['cat', join(vis, 'chart.html')], { timeoutMs: 1 });
+  assert.deepEqual([slow.exited.exitCode, slow.exited.stdout], [137, '']);
+  // A limit longer than a timer can wait is as good as none.
+  filesHandlers['fs/readFile'] = readFile;
+  assert.equal((await spawn(['cat', join(vis, 'chart.html')], { timeoutMs: 2 ** 40 })).exited.exitCode, 0);
 });
 
 test('a cat spawn is logged with the kind of path it read', () => {
@@ -110,24 +96,6 @@ test('output held for the exit stops at 10 MiB; streamed output is whole, as fs/
   assert.deepEqual([streamed.deltas.reduce((n, d) => n + Buffer.from(d.deltaBase64, 'base64').length, 0), streamed.exited.stdoutCapReached], [bytes.length, false]);
 });
 
-test('pwd -P answers the real place of a folder fs/getMetadata answers for, and printf $HOME the home folder', async t => {
-  const { outside, spawn } = await fixture(t);
-  const { realpath } = await import('node:fs/promises');
-  const pwd = await spawn(['pwd', '-P'], { cwd: outside, timeoutMs: 5000, outputBytesCap: 16384 });
-  assert.deepEqual([pwd.exited.exitCode, pwd.exited.stdout], [0, `${await realpath(outside)}\n`]);
-  const ssh = await spawn(['pwd', '-P'], { cwd: join(outside, '.ssh') });
-  assert.deepEqual([ssh.exited.exitCode, ssh.exited.stdout], [1, '']);
-  // A folder of the attachment cache, which exists only for the App, has no real place.
-  const { randomUUID } = await import('node:crypto');
-  const virtual = `/tmp/codex-remote-attachments/${id}/${randomUUID()}`;
-  await spawn.client.request('fs/createDirectory', { path: virtual, recursive: true });
-  assert.equal((await spawn.client.request('fs/getMetadata', { path: virtual })).isDirectory, true);
-  const cached = await spawn(['pwd', '-P'], { cwd: virtual });
-  assert.deepEqual([cached.response.result, cached.exited.exitCode, cached.exited.stdout], [{}, 1, '']);
-  const home = await spawn(['/bin/sh', '-c', 'printf "%s" "$HOME"'], { timeoutMs: 10000 });
-  assert.deepEqual([home.exited.exitCode, home.exited.stdout], [0, process.env.HOME]);
-});
-
 test('rollout/compress is acknowledged and threadSection/list is unknown, as the App then shows no sections', async t => {
   const { client } = await stubProtocol(t, { prefix: 'codex-remote-misc-' });
   assert.deepEqual((await client.raw('rollout/compress')).result, {});
@@ -136,29 +104,6 @@ test('rollout/compress is acknowledged and threadSection/list is unknown, as the
 
 // As ChatGPT.app builds them (app-server-host.js `spawn`): every field, streaming both ways.
 const appParams = (command, cwd, { timeoutMs = null, outputBytesCap = null, env } = {}) => ({ command, cwd, streamStdoutStderr: true, streamStdin: true, timeoutMs, env, outputBytesCap });
-
-test('the App\'s own spawn requests are answered: cat of a visualization, pwd -P, printf $HOME', async t => {
-  const { vis, outside, spawn } = await fixture(t);
-  const text = r => r.deltas.filter(d => d.stream === 'stdout').map(d => Buffer.from(d.deltaBase64, 'base64').toString()).join('');
-  const cat = await spawn(['cat', join(vis, 'chart.html')], appParams(['cat', join(vis, 'chart.html')], '/', { env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } }));
-  assert.deepEqual([cat.response.result, text(cat), cat.exited.exitCode], [{}, '<div>chart</div>', 0]);
-  const pwd = await spawn(['pwd', '-P'], appParams(['pwd', '-P'], outside, { timeoutMs: 5000, outputBytesCap: 16384 }));
-  assert.equal(pwd.exited.exitCode, 0);
-  const home = await spawn(['/bin/sh', '-c', 'printf "%s" "$HOME"'], appParams(['/bin/sh', '-c', 'printf "%s" "$HOME"'], '/', { timeoutMs: 10000, outputBytesCap: 16384 }));
-  assert.deepEqual([text(home), home.exited.exitCode], [process.env.HOME, 0]);
-});
-
-test('a refused spawn is logged with the field that did not fit, never its value', async t => {
-  const { protocol } = await fixture(t);
-  const lines = [], at = { stateDir: protocol.stateDir, home: '/h' };
-  protocol.onResponse = (req, err, res) => lines.push(responseLine(req, err, res, at).replace(/^\S+ /, ''));
-  const send = params => protocol.handle({ id: 1, method: 'process/spawn', params: { processHandle: 'p', ...params } }, () => {});
-  await send({ command: ['rm', '-rf', '/work/secret'], cwd: '/work/secret' });
-  await send({ command: ['git', 'commit', '-m', 'secret'], cwd: '/work/secret' });
-  await send({ command: ['cat', '/x/secret.html'], cwd: '/elsewhere' });
-  await send({ command: ['cat', '/x/secret.html'], cwd: '/', mystery: 1 });
-  assert.deepEqual(lines, ['process/spawn error:-32000 reason:spawn-command:other', 'process/spawn error:-32000 reason:spawn-git-subcommand git:commit', 'process/spawn error:-32000 reason:spawn-cwd path:other', 'process/spawn error:-32000 reason:spawn-key:mystery path:other']);
-});
 
 test('a visualization folder lists what a read there answers, and a missing file is not found as the App tells it', async t => {
   const { dir, vis, spawn } = await fixture(t);
@@ -173,4 +118,23 @@ test('a visualization folder lists what a read there answers, and a missing file
   // As the App\'s check for a missing file reads it (ENOENT, "No such file or directory"), so that it tries the next place.
   const gone = (await spawn.client.raw('fs/readFile', { path: join(dir, '..', `${dir.split('/').at(-1)}-outside`, 'none.html') })).error;
   assert.match(gone.message, /No such file or directory/);
+});
+
+test('a spawn that cannot be run as asked fails before it starts, with the field that did not fit logged and never its value', async t => {
+  const { dir, protocol } = await fixture(t);
+  const lines = [], at = { stateDir: protocol.stateDir, home: '/h' };
+  protocol.onResponse = (req, err, res) => lines.push(responseLine(req, err, res, at).replace(/^\S+ /, ''));
+  const send = params => protocol.handle({ id: 1, method: 'process/spawn', params: { processHandle: 'p', cwd: '/', ...params } }, () => {});
+  await send({ command: ['ls'], tty: true });
+  await send({ command: ['ls'], cwd: 'relative/secret' });
+  await send({ command: ['ls'], cwd: dir });
+  await send({ command: [], cwd: '/' });
+  await send({ command: ['ls'], env: { X: 1 } });
+  await send({ command: ['ls', 'a\0b'] });
+  await send({ command: ['A=B', 'ls'] });
+  await send({ command: ['ls'], env: { 'A=B': 'x' } });
+  await send({ command: ['ls'], env: { A: 'x\0' } });
+  await send({ command: ['ls'], cwd: '/tmp\0' });
+  assert.deepEqual(lines.slice(5), ['process/spawn error:-32000 reason:spawn-command', 'process/spawn error:-32000 reason:spawn-command', 'process/spawn error:-32000 reason:spawn-env', 'process/spawn error:-32000 reason:spawn-env', 'process/spawn error:-32000 reason:spawn-cwd']);
+  assert.deepEqual(lines.slice(0, 5), ['process/spawn error:-32000 reason:spawn-key:tty', 'process/spawn error:-32000 reason:spawn-cwd', 'process/spawn error:-32000 reason:spawn-cwd', 'process/spawn error:-32000 reason:spawn-command', 'process/spawn error:-32000 reason:spawn-env']);
 });

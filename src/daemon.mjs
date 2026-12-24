@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { Remote, remotePaths } from './remote.mjs';
 import { Sessions } from './sessions.mjs';
 import { Protocol } from './protocol.mjs';
+import { spawnRuns } from './handlers/process.mjs';
 
 const execFileAsync = promisify(execFile);
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -263,7 +264,7 @@ export async function serve({ auto = false } = {}) {
     await chmod(p.socket, 0o600);
     if (auto && !existsSync(p.enabled)) { await stop(); return; }
     retire = createRetirement({
-      initial: code, idle: () => !stopping && !requests && !protocol.active.size && !protocol.steerSplits.size && [...pairings.values()].every(exp => exp <= Date.now()),
+      initial: code, idle: () => !stopping && !requests && !protocol.active.size && !protocol.steerSplits.size && !spawnRuns() && [...pairings.values()].every(exp => exp <= Date.now()),
       loads, handover: () => { handingOver = true; log('handover started'); runStop(); }, log,
     });
     onSignal = () => { stopRequested = true; runStop(); };
