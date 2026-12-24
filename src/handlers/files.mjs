@@ -4,10 +4,23 @@ import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'no
 import { invalid, invalidRequest } from '../codex.mjs';
 
 const maxBytes = 10 * 1024 * 1024, visualizationBytes = 5 * 1000 * 1000;
-const blockedDirs = new Set(['.ssh', '.gnupg', '.aws']);
-const blockedFile = /^(?:\.env.*|.+\.(?:pem|key|p12|pfx)|id_(?:rsa|ed25519|ecdsa|dsa).*|authorized_keys|auth\.json|\.(?:npmrc|netrc|pypirc|git-credentials))$/i;
+// Where credentials are kept, by name, in any case: folders of that name, files whose name fits a pattern (`*` for any
+// text), and paths that end in, or run through, these names. Read by the file layer here and by the commands' sandbox.
+export const credentialNames = {
+  folders: ['.ssh', '.gnupg', '.aws', '.kube', '.azure'],
+  files: [
+    '.env*', '*.pem', '*.key', '*.p12', '*.pfx', 'id_rsa*', 'id_ed25519*', 'id_ecdsa*', 'id_dsa*', 'authorized_keys', 'auth.json',
+    '.npmrc', '.netrc', '.pypirc', '.git-credentials', 'application_default_credentials.json', '.pgpass', '.vault-token', '.boto',
+    '.s3cfg', '.terraformrc', 'credentials.tfrc.json', '.my.cnf',
+  ],
+  paths: ['gh/hosts.yml', 'gh/hosts.yaml', 'git/credentials', '.docker/config.json', '.config/gcloud', '.cargo/credentials', '.cargo/credentials.toml', '.gem/credentials'],
+};
+const blockedDirs = new Set(credentialNames.folders);
+const blockedFile = new RegExp(`^(?:${credentialNames.files.map(f => f.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*')).join('|')})$`, 'i');
+const blockedPaths = credentialNames.paths.map(p => `/${p.toLowerCase()}/`);
 const openFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
-const isBlocked = p => p.split(sep).some(part => blockedDirs.has(part.toLowerCase())) || blockedFile.test(basename(p)) || /\/gh\/hosts\.ya?ml$/i.test(p);
+const isBlocked = p => p.split(sep).some(part => blockedDirs.has(part.toLowerCase())) || blockedFile.test(basename(p))
+  || blockedPaths.some(b => `${p.toLowerCase()}/`.includes(b));
 const isNormalized = v => typeof v === 'string' && v.length <= 4096 && isAbsolute(v) && !/[\x00-\x1f\x7f\\]/.test(v) && normalize(v) === v && !v.endsWith('/');
 
 const isWithin = (p, dir) => p === dir || p.startsWith(`${dir}/`);

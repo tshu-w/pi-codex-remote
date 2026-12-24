@@ -4,17 +4,16 @@
 // reach no network.
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { credentialNames } from './files.mjs';
 
 export const SANDBOX_PROFILE = 'codex-remote-spawn';
 
 // A letter in either case, as the file layer matches names.
 const anyCase = s => s.replace(/[a-z]/g, c => `[${c}${c.toUpperCase()}]`);
-// The names the file layer refuses (src/handlers/files.mjs isBlocked), wherever they are.
-const credentials = [
-  '.ssh', '.gnupg', '.aws', '.env*', '*.pem', '*.key', '*.p12', '*.pfx', 'id_rsa*', 'id_ed25519*', 'id_ecdsa*', 'id_dsa*',
-  'authorized_keys', 'auth.json', '.npmrc', '.netrc', '.pypirc', '.git-credentials', 'gh/hosts.yml', 'gh/hosts.yaml',
-// A rule on a name covers the entry itself; what is inside a folder so named takes `/**` after it.
-].flatMap(name => [`/**/${anyCase(name)}`, `/**/${anyCase(name)}/**`]);
+// The names the file layer refuses, wherever they are. A rule on a name covers the entry itself; what is inside a
+// folder so named takes `/**` after it.
+const credentials = [...credentialNames.folders, ...credentialNames.files, ...credentialNames.paths]
+  .flatMap(name => [`/**/${anyCase(name)}`, `/**/${anyCase(name)}/**`]);
 
 const toml = s => `"${s.replace(/["\\]/g, '\\$&')}"`;
 // Codex reads a rule's path with these as a pattern; a path with one is not the folder it names.
