@@ -47,7 +47,8 @@ test('exactly the requests in the method table are routed', async t => {
     // process/spawn answers only `cat <file>`; any other request is unknown to it.
     const params = method === 'process/spawn' ? { command: ['cat', '/nonexistent'], cwd: '/', processHandle: 'p' } : { threadId: 'missing' };
     await protocol.handle({ id: 1, method, params }, message => output.push(message));
-    assert.equal(output[0].error?.code === -32601, !methodStatus[method], method);
+    // One only the MCP Apps switch routes, which is off here, is unknown as before.
+    assert.equal(output[0].error?.code === -32601, !methodStatus[method] || method === 'mcpServer/resource/read', method);
   }
 });
 

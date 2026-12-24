@@ -6,7 +6,8 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { marked } from 'marked';
 import { decodeHTML } from 'entities';
 import { noticeItems, toolItem, updateToolItem } from './items.mjs';
-import { agentItem, answerId, answerOnly, answerText, boundedCache, completedTextPhase, messageUserLoadout, toUserText } from './codex.mjs';
+import { appItem } from './handlers/mcp-apps.mjs';
+import { agentItem, answerId, answerOnly, answerText, appOf, boundedCache, completedTextPhase, messageUserLoadout, toUserText } from './codex.mjs';
 
 const histories = boundedCache(128, 64 * 1024 * 1024);
 const summaries = boundedCache(16384, 32 * 1024 * 1024);
@@ -327,7 +328,7 @@ export function runningAgents(entries) {
 
 export const projectTurns = (entries, options) => projectHistory(entries, options).turns;
 
-export function projectHistory(entries, { leafId, clientIds = {}, entryMappings = {}, cwd = '', senderThreadId, imageMapper = b => ({ type: 'image', url: `data:${b.mimeType};base64,${b.data}` }), previous } = {}) {
+export function projectHistory(entries, { leafId, clientIds = {}, entryMappings = {}, cwd = '', senderThreadId, mcpApps = false, imageMapper = b => ({ type: 'image', url: `data:${b.mimeType};base64,${b.data}` }), previous } = {}) {
   const prevLen = previous?.branch?.length ?? 0;
   const linearAppend = Boolean(previous?.linear && leafId === undefined && prevLen > 0 && entries.length >= prevLen && entries[0] === previous.branch[0] && entries[prevLen - 1] === previous.branch[prevLen - 1] && isLinearTail(entries, prevLen));
   const linear = linearAppend || (leafId === undefined && entries.length > 0 && entries[0].parentId == null && isLinearTail(entries, 1));
@@ -406,7 +407,8 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
       ended = answered = !['toolUse', 'pending'].includes(msg.stopReason); notices = false;
       quiet.set(turn, msg.stopReason === 'stop' && startLoadout.capable && loadout.capable);
     } else if (role === 'toolResult') {
-      const toUser = answerText(msg.toolName, msg.details, msg.isError), said = toUserText(msg.toolName, msg.details, msg.isError) !== undefined;
+      const toUser = answerText(msg.toolName, msg.details, msg.isError, { apps: mcpApps }), said = toUserText(msg.toolName, msg.details, msg.isError) !== undefined;
+      const app = mcpApps && appOf(msg.toolName, msg.details, msg.isError);
       if (toUser !== undefined) {
         // A visual joins the answer without being one: a steer after it still continues the turn.
         if (said) hasAnswer = true;
@@ -419,8 +421,10 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
         if (said) toldItems.add(answerItem);
         loadout.see(msg);
       }
+      // With the switch on, its visual is an item of its own, an MCP App.
+      if (app) turn.items.push(appItem(`${msg.toolCallId}:app`, msg.details));
       // Any other tool's result shows its item too.
-      if (toUser === undefined || !answerOnly(msg.toolName)) {
+      if ((toUser === undefined && !app) || !answerOnly(msg.toolName)) {
         const call = inputs.get(msg.toolCallId);
         const item = tools.get(msg.toolCallId) ?? (() => { const it = toolItem(msg.toolCallId, msg.toolName, call?.args ?? null, { cwd, namespace: call?.namespace ?? null, senderThreadId }); tools.set(msg.toolCallId, it); turn.items.push(it); return it; })();
         updateToolItem(item, msg, { complete: true, isError: msg.isError, durationMs: msg.durationMs, cwd, senderThreadId, ...call });

@@ -8,6 +8,7 @@ import { schemaViolation } from './schema.mjs';
 import { seconds, modelKey, invalid, defaultPolicy, selectModel, applyEffort, modelIdentity, messageUserLoadout } from './codex.mjs';
 import { foldQuietTurns, historyCursor } from './pages.mjs';
 import { configHandlers } from './handlers/config.mjs';
+import { mcpAppsHandlers, mcpAppsOn } from './handlers/mcp-apps.mjs';
 import { execHandlers } from './handlers/exec.mjs';
 import { filesHandlers } from './handlers/files.mjs';
 import { processHandlers } from './handlers/process.mjs';
@@ -17,7 +18,7 @@ import { turnsHandlers, turnsMethods } from './handlers/turns.mjs';
 import { threadsHandlers, threadsMethods } from './handlers/threads.mjs';
 
 const checkSchema = (msg, method) => { const p = schemaViolation(msg, method); if (p) process.emitWarning(p, 'CodexSchemaWarning'); };
-const handlers = { ...configHandlers, ...execHandlers, ...filesHandlers, ...processHandlers, ...turnsHandlers, ...threadsHandlers, ...historyHandlers, ...queueHandlers };
+const handlers = { ...configHandlers, ...mcpAppsHandlers, ...execHandlers, ...filesHandlers, ...processHandlers, ...turnsHandlers, ...threadsHandlers, ...historyHandlers, ...queueHandlers };
 const mutatingMethods = new Set([
   'thread/resume', 'thread/settings/update', 'thread/fork', 'thread/inject_items', 'thread/revert', 'thread/name/set', 'thread/compact/start',
   'thread/shellCommand', 'thread/delete', 'thread/archive', 'thread/unarchive', 'turn/start', 'turn/interrupt',
@@ -28,9 +29,11 @@ const barrierMethods = new Set(['turn/start', 'thread/shellCommand', 'thread/que
 export class Protocol {
   constructor({ sessions, cwd = process.cwd(), stateDir, history = { listSessions, loadSession, readHistory, readSearchText, projectHistory, projectTurns, watchSessions }, trash = sessionTrash, onResponse = () => {}, releaseDelayMs = 300_000 }) {
     this.previews = new ImagePreviews({ stateDir, loadEntries: async id => { if (!this.catalog.has(id)) await this.discover(); return (await this.entries(id)).entries; } });
-    const previewed = o => ({ ...o, imageMapper: o?.senderThreadId ? b => this.previews.image(b, o.senderThreadId) : undefined });
+    // Visuals as MCP Apps, as the switch was when the daemon started, so that every projection shows them alike.
+    const mcpApps = mcpAppsOn(stateDir);
+    const previewed = o => ({ ...o, mcpApps, imageMapper: o?.senderThreadId ? b => this.previews.image(b, o.senderThreadId) : undefined });
     Object.assign(this, {
-      sessions, trash, cwd: resolve(cwd), stateDir, attachedDir: join(stateDir, 'attached-sessions'), attachments: new Attachments({ stateDir }), onResponse, releaseDelayMs,
+      sessions, trash, cwd: resolve(cwd), stateDir, mcpApps, attachedDir: join(stateDir, 'attached-sessions'), attachments: new Attachments({ stateDir }), onResponse, releaseDelayMs,
       history: { ...history, projectTurns: (e, o) => history.projectTurns(e, previewed(o)), projectHistory: (e, o) => history.projectHistory(e, previewed(o)) },
       loaded: new Map(), opening: new Map(), catalog: new Map(), diskIds: new Set(), probes: new Map(),
       inputEligibility: new Map(), subscribers: new Map(), notificationFilters: new Map(), notificationBarriers: new Map(),

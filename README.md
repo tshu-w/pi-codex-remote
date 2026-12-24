@@ -41,6 +41,7 @@ details.mcpApp = {
 - `content` stays the text the model and other clients get.
 - What the interface sends back reaches the model as `<untrusted-input source="visualization">` or `<untrusted-input source="mcp_app">`.
 - `visualize` writes this field; its results from before it still show.
+- As an experiment, off by default, the App can render these interfaces as MCP Apps of a server `pi` instead: create the file `mcp-apps` in the state directory and restart the daemon. It then lists that server and answers `mcpServer/resource/read` with the conversation's files; remove the file and restart to turn it off.
 
 ## Limits
 

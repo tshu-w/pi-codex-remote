@@ -1,6 +1,6 @@
 # Codex app-server methods
 
-Generated from the Codex 0.179.0 schema and `src/methods.mjs`. 58 implemented, 10 empty, 129 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
+Generated from the Codex 0.179.0 schema and `src/methods.mjs`. 60 implemented, 9 empty, 128 unimplemented. Full definitions and experimental markers are in [vendor/](vendor/).
 Empty methods return no resources; unimplemented requests return -32601. Wildcards cover methods not already listed above them.
 
 ## Sessions and history
@@ -59,9 +59,11 @@ Empty methods return no resources; unimplemented requests return -32601. Wildcar
 | `config/read` | implemented | Current Pi model and thinking level; no Codex config layers |
 | `config/batchWrite` | implemented | Validates model and model_reasoning_effort only; Pi settings stay unchanged |
 | `skills/list` | implemented | Pi skills, read-only |
-| `experimentalFeature/list`, `hooks/list`, `plugin/list`, `plugin/installed`, `app/list`, `mcpServerStatus/list` | empty |  |
+| `mcpServerStatus/list` | implemented | Empty unless the MCP Apps switch is on (README); then only the server pi, without tools |
+| `experimentalFeature/list`, `hooks/list`, `plugin/list`, `plugin/installed`, `app/list` | empty |  |
 | `config/*`, `experimentalFeature/*`, `windowsSandbox/*` | unimplemented |  |
-| `skills/*`, `plugin/*`, `app/*`, `marketplace/*`, `mcpServer/*` | unimplemented |  |
+| `mcpServer/resource/read` | implemented | Only with the MCP Apps switch on (README), otherwise -32601: a visual of the server pi, read from the conversation's visualization folder as fs/readFile reads it |
+| `skills/*`, `plugin/*`, `app/*`, `marketplace/*`, `mcpServer/oauth/login`, `mcpServer/event/stream/start`, `mcpServer/event/stream/stop`, `mcpServer/tool/call` | unimplemented |  |
 
 ## Connection, accounts and other requests
 

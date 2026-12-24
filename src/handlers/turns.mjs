@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { commandOutputDelta, failToolItem, noticeItems, toolItem, updateToolItem } from '../items.mjs';
-import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, textElementsOf, agentItem, textPhase, completedTextPhase, messageUserLoadout, answerText, answerOnly, answerId, toUserText } from '../codex.mjs';
-import { answered, canFoldQuietTurn, quietHost, summaryAnswers, turnView } from '../pages.mjs';
+import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, textElementsOf, agentItem, textPhase, completedTextPhase, messageUserLoadout, answerText, answerOnly, answerId, toUserText, appOf } from '../codex.mjs';
+import { appItem } from './mcp-apps.mjs';
+import { canFoldQuietTurn, quietHost, summaryAnswers, turnView, shows } from '../pages.mjs';
 import { remotePrompt } from '../via.mjs';
 import { activeBranch, runningAgents, sessionAgents, sessionSettings } from '../history.mjs';
 
@@ -488,7 +489,7 @@ export const turnsMethods = {
         active.pendingTimeline = undefined;
         if (active.inMessage && turnLoadout.capable) dropText(active.blocks);
         if (active.stopReason === 'stop') active.quiet = mi === active.messages.length && stopQuiet !== undefined ? stopQuiet : Boolean(active.startCapable && rpc.loadout?.capable);
-        if (!active.finished && (!active.startCapable || answered(active.turn.items) || active.turn.items.some(i => i.type === 'userMessage'))) this.showTurn(active);
+        if (!active.finished && (!active.startCapable || shows(active.turn.items) || active.turn.items.some(i => i.type === 'userMessage'))) this.showTurn(active);
       }
     }, e => { active.error = e.message; });
   },
@@ -557,7 +558,7 @@ export const turnsMethods = {
         if (turnId !== undefined) for (let i = projected.length - 1; i >= 0 && mergedIds[i] === turnId; i--) parts.unshift(projected[i]);
         const partItems = parts.flatMap(t => t.items);
         const startCapable = history.loadout.capable;
-        const hasVisibleOrigin = own.some(e => e.message?.role === 'user') || partItems.some(i => i.type === 'userMessage') || answered(partItems);
+        const hasVisibleOrigin = own.some(e => e.message?.role === 'user') || partItems.some(i => i.type === 'userMessage') || shows(partItems);
         const users = [], messages = [], notices = [], completed = new Set(), completedTools = new Set(), toolCalls = new Map();
         const priorEntries = new Set(entries.slice(0, first).map(e => e.id));
         for (const e of own) {
@@ -605,6 +606,8 @@ export const turnsMethods = {
         for (const part of parts) {
           for (const raw of part.items) {
             if (raw.type === 'userMessage') { active.answerItem = undefined; continue; }
+            // An MCP App it showed stays in the turn, as its answers do.
+            if (raw.type === 'mcpToolCall' && raw.mcpAppUi) { const item = remap(raw); active.started.add(item.id); active.turn.items.push(item); active.completed.add(item.id); continue; }
             if (raw.type !== 'agentMessage' || raw.phase !== 'final_answer' || !raw.text.trim()) continue;
             const item = { ...remap(raw) };
             if (history.answerItems?.has(raw)) {
@@ -823,7 +826,7 @@ export const turnsMethods = {
         }
         // Those of other tools only when they show a visual.
         if (msg?.role !== 'toolResult' || !(answerOnly(msg.toolName) || answerText(msg.toolName, msg.details, msg.isError) !== undefined)) return;
-        const text = answerText(msg.toolName, msg.details, msg.isError);
+        const text = answerText(msg.toolName, msg.details, msg.isError, { apps: this.mcpApps }), app = this.mcpApps && appOf(msg.toolName, msg.details, msg.isError);
         if (text !== undefined) {
           seeLoadout(msg);
           if (split.answerItem) split.answerItem.text = `${split.answerItem.text}\n\n${text}`;
@@ -833,7 +836,15 @@ export const turnsMethods = {
             this.notify(rpc.id, 'item/started', { threadId: rpc.id, turnId: split.turnId, item: split.answerItem, startedAtMs: Date.now() });
           }
           if (split.answerItem) this.notify(rpc.id, 'item/completed', { threadId: rpc.id, turnId: split.turnId, item: split.answerItem, completedAtMs: Date.now() });
-        } else if (split.open) {
+        }
+        // With the switch on, its visual is an item of its own, an MCP App.
+        if (app) {
+          if (split.open) {
+            const item = appItem(`${msg.toolCallId}:app`, msg.details);
+            this.notify(rpc.id, 'item/started', { threadId: rpc.id, turnId: split.turnId, item, startedAtMs: Date.now() });
+            this.notify(rpc.id, 'item/completed', { threadId: rpc.id, turnId: split.turnId, item, completedAtMs: Date.now() });
+          }
+        } else if (text === undefined && split.open) {
           const input = split.toolInputs?.get(msg.toolCallId);
           const item = split.tools?.get(msg.toolCallId) ?? toolItem(msg.toolCallId, msg.toolName, input?.args ?? null, { cwd: rpc.cwd, senderThreadId: rpc.id });
           const durationMs = msg.durationMs ?? (split.toolStartedAt?.has(msg.toolCallId) ? Date.now() - split.toolStartedAt.get(msg.toolCallId) : null);
@@ -1007,7 +1018,7 @@ export const turnsMethods = {
         active.modelError = msg.stopReason === 'error';
         if (active.answered) active.interrupted = msg.stopReason === 'aborted';
       } else if (msg.role === 'toolResult' && (answerOnly(msg.toolName) || answerText(msg.toolName, msg.details, msg.isError) !== undefined)) {
-        const text = answerText(msg.toolName, msg.details, msg.isError);
+        const text = answerText(msg.toolName, msg.details, msg.isError, { apps: this.mcpApps }), app = this.mcpApps && appOf(msg.toolName, msg.details, msg.isError);
         const durationMs = msg.durationMs ?? active.toolDurations?.get(msg.toolCallId) ?? (active.toolStartedAt?.has(msg.toolCallId) ? Date.now() - active.toolStartedAt.get(msg.toolCallId) : null);
         if (text !== undefined) {
           if (active.startCapable !== undefined) this.showTurn(active);
@@ -1020,7 +1031,12 @@ export const turnsMethods = {
             this.emitItem(active, active.answerItem);
           }
           seeLoadout(msg);
-        } else {
+        }
+        // With the switch on, its visual is an item of its own, an MCP App, which shows a waiting turn as an answer does.
+        if (app) {
+          if (active.startCapable !== undefined) this.showTurn(active);
+          this.emitItem(active, appItem(`${msg.toolCallId}:app`, msg.details));
+        } else if (text === undefined) {
           const input = active.toolInputs?.get(msg.toolCallId);
           const item = active.tools.get(msg.toolCallId) ?? toolItem(msg.toolCallId, msg.toolName, input?.args ?? null, { cwd: rpc.cwd, senderThreadId: rpc.id });
           updateToolItem(item, msg, { complete: true, isError: msg.isError, durationMs, cwd: rpc.cwd, senderThreadId: rpc.id, name: msg.toolName, args: input?.args });

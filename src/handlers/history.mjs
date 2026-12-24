@@ -69,7 +69,7 @@ export const historyHandlers = {
     for (const turn of turns) {
       const answers = new Set(summaryAnswers(turn.items));
       for (const item of turn.items) {
-        const text = item.type === 'userMessage' ? item.content.filter(b => b.type === 'text').map(b => b.text).join('') : answers.has(item) ? markdownText(withoutVisuals(item.text)) : '';
+        const text = item.type === 'userMessage' ? item.content.filter(b => b.type === 'text').map(b => b.text).join('') : answers.has(item) && typeof item.text === 'string' ? markdownText(withoutVisuals(item.text)) : '';
         for (const [idx, [s, e]] of matches(text, needle).entries()) {
           const { before, match, after } = sliceScalars(text, s, e, 49, 96);
           const pre = before.length < s ? '... ' : '', suf = e + after.length < text.length ? ' ...' : '', ms = pre.length + before.length;

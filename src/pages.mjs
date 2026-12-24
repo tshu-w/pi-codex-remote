@@ -48,11 +48,12 @@ export function historyPage(values, params, getId, ctx, filter = () => true) {
 
 export const finalAnswers = items => items.filter(i => i.type === 'agentMessage' && i.phase === 'final_answer' && i.text.trim());
 
+const isApp = i => i.type === 'mcpToolCall' && Boolean(i.mcpAppUi);
+/** What a turn's summary shows: its answers, or the last of its plain text, and the MCP Apps it showed, in their order. */
 export function summaryAnswers(items) {
   const answers = finalAnswers(items);
-  if (answers.length) return answers;
-  const last = items.findLast(i => i.type === 'agentMessage' && i.phase == null && i.text.trim());
-  return last ? [last] : [];
+  const last = answers.length ? undefined : items.findLast(i => i.type === 'agentMessage' && i.phase == null && i.text.trim());
+  return items.filter(i => answers.includes(i) || i === last || isApp(i));
 }
 
 export function turnView(turn, itemsView = 'summary') {
@@ -64,13 +65,15 @@ export function turnView(turn, itemsView = 'summary') {
 
 /** Whether a turn answered: it has a final answer with text. */
 export const answered = items => finalAnswers(items).length > 0;
+/** Whether a turn shows something of its own: an answer, or an MCP App, which shows a turn as an answer does. */
+export const shows = items => answered(items) || items.some(isApp);
 
 /** Whether a visible turn can hold following quiet turns. */
-export const quietHost = turn => turn?.status === 'completed' && (answered(turn.items) || turn.items.some(i => i.type === 'userMessage'));
+export const quietHost = turn => turn?.status === 'completed' && (shows(turn.items) || turn.items.some(i => i.type === 'userMessage'));
 
 /** Whether a finished turn can fold into a preceding quiet host. */
 export const canFoldQuietTurn = (turn, quiet, activeId) =>
-  Boolean(quiet) && turn.id !== activeId && turn.status === 'completed' && !turn.items.some(i => i.type === 'userMessage') && !answered(turn.items);
+  Boolean(quiet) && turn.id !== activeId && turn.status === 'completed' && !turn.items.some(i => i.type === 'userMessage') && !shows(turn.items);
 
 /**
  * A finished turn of a session that speaks through message_user, which no user started and which answered nothing, shows as

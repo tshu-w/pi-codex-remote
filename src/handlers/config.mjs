@@ -15,7 +15,6 @@ const empty = {
   'plugin/list': { marketplaces: [], marketplaceLoadErrors: [], featuredPluginIds: [] },
   'hooks/list': { data: [] },
   'app/list': { data: [], nextCursor: null },
-  'mcpServerStatus/list': { data: [], nextCursor: null },
   'experimentalFeature/list': { data: [], nextCursor: null },
 };
 

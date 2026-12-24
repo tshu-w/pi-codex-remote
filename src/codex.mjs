@@ -186,11 +186,13 @@ export function visualOf(name, details, isError) {
  * visual, which it shows in the answer and folds away elsewhere. Only message_user marks a session as one that answers
  * through it.
  */
-export function answerText(name, details, isError) {
-  const said = toUserText(name, details, isError), visual = visualOf(name, details, isError);
+export function answerText(name, details, isError, { apps = false } = {}) {
+  const said = toUserText(name, details, isError), visual = apps && appOf(name, details, isError) ? undefined : visualOf(name, details, isError);
   const parts = [said, visual === undefined ? undefined : `::codex-inline-vis{file="${visual}.html"}`].filter(x => x !== undefined);
   return parts.length ? parts.join('\n\n') : undefined;
 }
+/** Whether a result's visual shows as an MCP App when the switch is on: one given by `details.mcpApp`. */
+export const appOf = (name, details, isError) => details?.mcpApp !== undefined && visualOf(name, details, isError) !== undefined;
 // Tools whose results show only in the answer; any other's shows its own item too, so its part of the answer has an ID of
 // its own.
 export const answerOnly = name => name === 'message_user' || name === 'visualize';

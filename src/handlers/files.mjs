@@ -177,6 +177,25 @@ async function withVisualization(path, real, checked, fn) {
   } finally { await handle.close(); }
 }
 
+async function readAll(handle, info) {
+  if (info.size > maxBytes) throw because('too-large', invalid('File exceeds the 10 MiB read limit.'));
+  const buf = Buffer.allocUnsafe(Math.min(info.size, maxBytes) + 1);
+  let offset = 0;
+  while (offset < buf.length) {
+    const { bytesRead } = await handle.read(buf, offset, buf.length - offset, offset);
+    if (!bytesRead) break;
+    if ((offset += bytesRead) > maxBytes) throw because('too-large', invalid('File exceeds the 10 MiB read limit.'));
+  }
+  return { dataBase64: buf.subarray(0, offset).toString('base64') };
+}
+
+/** A visualization's file, read with the checks fs/readFile makes there, and only there: never another of its places. */
+export async function readVisualization(protocol, path) {
+  const vis = await visualization(path, protocol.stateDir, knownThread(protocol));
+  if (vis?.kind !== 'file') throw because(vis?.reject ?? 'missing', invalidRequest('No such file or directory (os error 2)'));
+  return Buffer.from((await withVisualization(vis.real, vis.real, vis.info, readAll)).dataBase64, 'base64');
+}
+
 /** Whether the attachment cache takes a path at all; holding one beneath it is not enough. */
 const accepted = (attachments, path) => { try { attachments.path(path); return true; } catch { return false; } };
 
@@ -236,17 +255,7 @@ export const filesHandlers = {
     if (m && this.catalog.has(m[1])) throw Object.assign(new Error('EACCES: Codex Remote does not expose visualization filesystem access.'), { code: -32000, expected: true });
     return this.attachments.createDirectory(params, emit);
   },
-  'fs/readFile': dispatchFile('readFile', async (handle, info) => {
-    if (info.size > maxBytes) throw because('too-large', invalid('File exceeds the 10 MiB read limit.'));
-    const buf = Buffer.allocUnsafe(Math.min(info.size, maxBytes) + 1);
-    let offset = 0;
-    while (offset < buf.length) {
-      const { bytesRead } = await handle.read(buf, offset, buf.length - offset, offset);
-      if (!bytesRead) break;
-      if ((offset += bytesRead) > maxBytes) throw because('too-large', invalid('File exceeds the 10 MiB read limit.'));
-    }
-    return { dataBase64: buf.subarray(0, offset).toString('base64') };
-  }),
+  'fs/readFile': dispatchFile('readFile', readAll),
   // As the native server: a single trailing slash names the same path; folders answer their metadata, never contents.
   async 'fs/getMetadata'(params, emit) {
     const p = params.path, path = typeof p === 'string' && p.length > 1 && p.endsWith('/') && !p.endsWith('//') ? p.slice(0, -1) : p;
