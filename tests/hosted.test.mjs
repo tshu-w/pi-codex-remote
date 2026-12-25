@@ -2768,7 +2768,7 @@ test('Scenario Y: multiple message_user calls in one turn reuse m1 in place acro
   }
 });
 
-test('turn/steer re-checks active.answerItem after async prep, and a committed steer stays in T1 when message_user arrives before consumption', async t => {
+test('turn/steer re-checks active.answerItem after async prep, and a committed steer Pi takes after message_user answered starts the next turn', async t => {
   // Part A: message_user arrives during turn/steer async prep (get_state/refresh).
   {
     const { protocol, rpc, client, id } = await setup(t);
@@ -2794,7 +2794,8 @@ test('turn/steer re-checks active.answerItem after async prep, and a committed s
     assert.equal(protocol.steerSplits.get(id)?.turnId, t1.id);
     rpc.emit({ type: 'agent_settled' });
   }
-  // Part B: steer already committed to T1 stays in T1 when message_user arrives before Pi consumes the steer.
+  // Part B: a steer committed to T1 before message_user answered, which Pi takes after that answer, starts T2 with what
+  // follows, live as in history; the App's message, by its client ID, moves there.
   {
     const { protocol, rpc, client, id } = await setup(t);
     rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
@@ -2813,25 +2814,29 @@ test('turn/steer re-checks active.answerItem after async prep, and a committed s
     rpc.answer('a3', 'Closing');
     rpc.emit({ type: 'agent_settled' });
     const { turn } = (await client.notification('turn/completed', params => params.turn.id === t1.id)).params;
-    // The answer to the steer follows it in its own item, live as in history.
-    const order = [['userMessage', 'u1'], ['agentMessage', 'A'], ['userMessage', 'u2-steered'], ['agentMessage', 'B']];
+    const t2 = (await client.notification('turn/started', params => params.turn.id !== t1.id)).params.turn;
+    const { turn: second } = (await client.notification('turn/completed', params => params.turn.id === t2.id)).params;
     const shown = items => items.filter(i => ['userMessage', 'agentMessage'].includes(i.type)).map(i => [i.type, i.text ?? i.content[0].text]);
-    assert.deepEqual(turn.items.map(i => [i.id, i.text]), [['m1', 'A'], ['m2', 'B']]);
-    assert.deepEqual(shown(client.completedItems()), order);
-    assert.equal(protocol.meta.entries.u2?.turnId, t1.id);
+    assert.deepEqual(turn.items.map(i => [i.id, i.text]), [['m1', 'A']]);
+    assert.deepEqual(second.items.map(i => [i.id, i.text]), [['m2', 'B']]);
+    const live = turnId => shown(client.completedItems(turnId));
+    assert.deepEqual(live(t1.id), [['userMessage', 'u1'], ['agentMessage', 'A']]);
+    assert.deepEqual(live(t2.id), [['userMessage', 'u2-steered'], ['agentMessage', 'B']]);
+    assert.equal(client.completedItems(t2.id).find(i => i.type === 'userMessage').clientId, 'c-steer');
+    assert.equal(protocol.meta.entries.u2?.turnId, t2.id);
     assert.equal(protocol.meta.entries.u2?.steer, true);
     const turns = await client.turns(id, { sortDirection: 'asc' });
-    assert.equal(turns.length, 1);
-    assert.equal(turns[0].id, t1.id);
-    assert.deepEqual(turns[0].items.filter(i => i.type === 'userMessage').map(i => [i.content[0].text, i.clientId]), [['u1', 'c-u1'], ['u2-steered', 'c-steer']]);
-    assert.deepEqual(shown(turns[0].items), order);
+    assert.deepEqual(turns.map(x => x.id), [t1.id, t2.id]);
+    assert.deepEqual(turns.map(x => x.items.filter(i => i.type === 'userMessage').map(i => [i.content[0].text, i.clientId])), [[['u1', 'c-u1']], [['u2-steered', 'c-steer']]]);
+    assert.deepEqual(turns.map(x => shown(x.items)), [live(t1.id), live(t2.id)]);
   }
 });
 
-test('message_user answers after a steered user message follow it live, joined, and in history, while answers before it still merge', async t => {
-  // Pi may consume the steer mid-run or after a closing stop, and Remote may join after it.
-  for (const stop of [false, true]) for (const joined of [false, true]) {
-    const label = `stop: ${stop}, joined: ${joined}`;
+test('message_user answers before a steer Pi takes after them close their turn, and those after it follow it in the next, live, joined, and in history', async t => {
+  // Pi may consume the steer mid-run or after a closing stop, and Remote may join after it: on a session recorded so,
+  // where the steer has a turn of its own, or on one recorded before that rule, where it stayed in the first, as shown then.
+  for (const stop of [false, true]) for (const mode of ['live', 'joined', 'joined-before']) {
+    const label = `stop: ${stop}, ${mode}`, joined = mode !== 'live';
     const before = rpc => {
       rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
       if (joined) rpc.user('u1', 'u1');
@@ -2844,48 +2849,53 @@ test('message_user answers after a steered user message follow it live, joined, 
       if (stop) rpc.answer('a2s', 'Closing A');
       rpc.user('u2', 'Agent Team');
     };
+    const steerTurn = mode === 'joined-before' ? 't1' : 't2';
     const { protocol, rpc, client, id } = await setup(t, joined ? {
-      meta: { archives: {}, entries: { u1: { turnId: 't1', itemId: 'u1' }, u2: { turnId: 't1', itemId: 'u2', steer: true } }, parents: {} },
+      meta: { archives: {}, entries: { u1: { turnId: 't1', itemId: 'u1' }, u2: { turnId: steerTurn, itemId: 'u2', steer: true } }, parents: {} },
       running: rpc => { before(rpc); answered(rpc); },
     } : {});
-    let turnId = 't1';
+    let first = 't1', last = steerTurn;
     if (!joined) {
       before(rpc);
-      ({ turn: { id: turnId } } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u1' }] }));
+      ({ turn: { id: first } } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u1' }] }));
       rpc.emit({ type: 'agent_start' });
       rpc.user('u1', 'u1');
       const origRequest = rpc.request.bind(rpc);
       rpc.request = async (type, params) => type === 'steer' ? { disposition: 'queued' } : origRequest(type, params);
-      assert.deepEqual(await client.request('turn/steer', { threadId: id, expectedTurnId: turnId, input: [{ type: 'text', text: 'Agent Team' }] }), { turnId }, label);
+      assert.deepEqual(await client.request('turn/steer', { threadId: id, expectedTurnId: first, input: [{ type: 'text', text: 'Agent Team' }] }), { turnId: first }, label);
       answered(rpc);
+      last = (await client.notification('turn/started', params => params.turn.id !== first)).params.turn.id;
     }
-    assert.equal(protocol.active.get(id)?.turn.id, turnId, label);
+    assert.equal(protocol.active.get(id)?.turn.id, last, label);
     rpc.message('a3', messageUserCall('m3', 'B1'));
     rpc.message('r3', messageUserResult('m3', 'B1'));
     rpc.message('a4', messageUserCall('m4', 'B2'));
     rpc.message('r4', messageUserResult('m4', 'B2'));
     rpc.answer('a5', 'Closing B');
     rpc.emit({ type: 'agent_settled' });
-    const { turn } = (await client.notification('turn/completed', params => params.turn.id === turnId)).params;
-    const expected = [['userMessage', 'u1'], ['agentMessage', 'A1\n\nA2'], ['userMessage', 'Agent Team'], ['agentMessage', 'B1\n\nB2']];
+    const { turn } = (await client.notification('turn/completed', params => params.turn.id === last)).params;
     const shown = items => items.filter(i => i.type === 'userMessage' || i.phase === 'final_answer').map(i => [i.type, i.text ?? i.content[0].text]);
-    assert.deepEqual(turn.items.map(i => [i.id, i.text]), [['m1', 'A1\n\nA2'], ['m3', 'B1\n\nB2']], label);
+    const firstPart = [['userMessage', 'u1'], ['agentMessage', 'A1\n\nA2']], secondPart = [['userMessage', 'Agent Team'], ['agentMessage', 'B1\n\nB2']];
+    const expected = mode === 'joined-before' ? [[...firstPart, ...secondPart]] : [firstPart, secondPart];
+    assert.deepEqual(turn.items.map(i => [i.id, i.text]), mode === 'joined-before' ? [['m1', 'A1\n\nA2'], ['m3', 'B1\n\nB2']] : [['m3', 'B1\n\nB2']], label);
     if (!joined) {
       // Live order is the order items start in; each shows the text it last completed with.
-      const texts = new Map(client.completedItems(turnId).map(i => [i.id, i]));
-      const started = client.records.filter(r => r.method === 'item/started' && r.params.turnId === turnId).map(r => texts.get(r.params.item.id));
-      assert.deepEqual(shown(started), expected, label);
+      const liveOf = turnId => {
+        const texts = new Map(client.completedItems(turnId).map(i => [i.id, i]));
+        return shown(client.records.filter(r => r.method === 'item/started' && r.params.turnId === turnId).map(r => texts.get(r.params.item.id)));
+      };
+      assert.deepEqual([liveOf(first), liveOf(last)], expected, label);
     }
     const listed = await client.turns(id, { sortDirection: 'asc' });
     const read = (await client.request('thread/read', { threadId: id, includeTurns: true })).thread.turns;
     for (const list of [listed, read]) {
-      assert.deepEqual(list.map(t => t.id), [turnId], label);
-      assert.deepEqual(shown(list[0].items), expected, label);
+      assert.deepEqual(list.map(t => t.id), mode === 'joined-before' ? ['t1'] : [first, last], label);
+      assert.deepEqual(list.map(t => shown(t.items)), expected, label);
     }
   }
 });
 
-test('a turn that answered still closes on the next steer after Pi took an earlier one, and a late answer shows after that steer', async t => {
+test('each steer Pi takes after message_user answered starts the next turn, and one taken before an answer stays in its turn', async t => {
   const { protocol, rpc, client, id } = await setup(t);
   rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
   const { turn: t1 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'u1' }] });
@@ -2896,34 +2906,33 @@ test('a turn that answered still closes on the next steer after Pi took an earli
   assert.deepEqual(await client.request('turn/steer', { threadId: id, expectedTurnId: t1.id, input: [{ type: 'text', text: 's1' }] }), { turnId: t1.id });
   rpc.message('a1', messageUserCall('m1', 'A'));
   rpc.message('r1', messageUserResult('m1', 'A'));
+  // S1, queued before A, taken after it: T1 closes, and S1 starts T2.
   rpc.user('u-s1', 's1');
-
-  // S1 is taken and nothing answered it yet, but T1 answered: S2 closes T1 as after any answer.
-  const steerRes = await client.raw('turn/steer', { threadId: id, expectedTurnId: t1.id, input: [{ type: 'text', text: 's2' }] });
-  assert.equal(steerRes.error?.message, 'no active turn to steer');
-  assert.equal(protocol.steerSplits.get(id)?.turnId, t1.id);
-  // The answer to S1 arrives while T1 is split off: a new item in T1, after S1.
+  const t2 = (await client.notification('turn/started', params => params.turn.id !== t1.id)).params.turn;
+  assert.equal(protocol.active.get(id)?.turn.id, t2.id);
+  // T2 has not answered yet: S2 steers it, as any turn before its answer.
+  assert.deepEqual(await client.request('turn/steer', { threadId: id, expectedTurnId: t2.id, input: [{ type: 'text', text: 's2' }] }), { turnId: t2.id });
   rpc.message('a2', messageUserCall('m2', 'B'));
   rpc.message('r2', messageUserResult('m2', 'B'));
-  const { turn: t2 } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 's2' }] });
+  // S2, taken after B: T2 closes, and S2 starts T3.
   rpc.user('u-s2', 's2');
+  const t3 = (await client.notification('turn/started', params => ![t1.id, t2.id].includes(params.turn.id))).params.turn;
   rpc.message('a3', messageUserCall('m3', 'C'));
   rpc.message('r3', messageUserResult('m3', 'C'));
   rpc.answer('a4', 'Closing');
   rpc.emit({ type: 'agent_settled' });
-  await client.notification('turn/completed', params => params.turn.id === t2.id);
+  await client.notification('turn/completed', params => params.turn.id === t3.id);
 
   const shown = items => items.filter(i => i.type === 'userMessage' || i.phase === 'final_answer').map(i => i.text ?? i.content[0].text);
   const live = turnId => {
     const texts = new Map(client.completedItems(turnId).map(i => [i.id, i]));
     return shown(client.records.filter(r => r.method === 'item/started' && r.params.turnId === turnId).map(r => texts.get(r.params.item.id)));
   };
-  assert.deepEqual([live(t1.id), live(t2.id)], [['u1', 'A', 's1', 'B'], ['s2', 'C']]);
+  const expected = [['u1', 'A'], ['s1', 'B'], ['s2', 'C']];
+  assert.deepEqual([live(t1.id), live(t2.id), live(t3.id)], expected);
+  for (const turnId of [t1.id, t2.id]) assert.ok(client.records.some(r => r.method === 'turn/completed' && r.params.turn.id === turnId), turnId);
   const turns = await client.turns(id, { sortDirection: 'asc' });
-  assert.deepEqual(turns.map(turn => [turn.id, turn.status, shown(turn.items)]), [
-    [t1.id, 'completed', ['u1', 'A', 's1', 'B']],
-    [t2.id, 'completed', ['s2', 'C']],
-  ]);
+  assert.deepEqual(turns.map(turn => [turn.id, turn.status, shown(turn.items)]), [[t1.id, 'completed', expected[0]], [t2.id, 'completed', expected[1]], [t3.id, 'completed', expected[2]]]);
 });
 
 test('Scenario X fallback turn/start ignores an external user arriving before the steer RPC is sent', async t => {
@@ -3084,7 +3093,7 @@ test('durable queue resumes when agent_settled or process_exit clears steerSplit
   }
 });
 
-test('a second turn/steer after message_user does not close T1 while an earlier committed steer is still unconsumed', async t => {
+test('a second turn/steer after message_user does not close T1 while an earlier committed steer is still unconsumed, and both start T2 when Pi takes them', async t => {
   const { protocol, rpc, client, id } = await setup(t);
   rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
   const { turn: t1 } = await client.request('turn/start', { threadId: id, clientUserMessageId: 'c-u1', input: [{ type: 'text', text: 'u1' }] });
@@ -3103,6 +3112,7 @@ test('a second turn/steer after message_user does not close T1 while an earlier 
   assert.equal(protocol.active.get(id)?.turn.id, t1.id);
   assert.equal(protocol.steerSplits.size, 0);
 
+  // Pi takes S1 after A: T1 closes, and S1 starts T2, where S2, taken before T2 answers, stays.
   rpc.user('u-s1', 's1');
   rpc.user('u-s2', 's2');
   rpc.message('a2', messageUserCall('m2', 'B'));
@@ -3110,15 +3120,18 @@ test('a second turn/steer after message_user does not close T1 while an earlier 
   rpc.answer('a3', 'Done');
   rpc.emit({ type: 'agent_settled' });
   const { turn } = (await client.notification('turn/completed', params => params.turn.id === t1.id)).params;
-  assert.deepEqual(turn.items.map(i => [i.id, i.text]), [['m1', 'A'], ['m2', 'B']]);
-  assert.equal(protocol.meta.entries['u-s1']?.turnId, t1.id);
-  assert.equal(protocol.meta.entries['u-s1']?.clientId, 'c-s1');
-  assert.equal(protocol.meta.entries['u-s2']?.turnId, t1.id);
-  assert.equal(protocol.meta.entries['u-s2']?.clientId, 'c-s2');
+  const t2 = (await client.notification('turn/started', params => params.turn.id !== t1.id)).params.turn;
+  const { turn: second } = (await client.notification('turn/completed', params => params.turn.id === t2.id)).params;
+  assert.deepEqual(turn.items.map(i => [i.id, i.text]), [['m1', 'A']]);
+  assert.deepEqual(second.items.map(i => [i.id, i.text]), [['m2', 'B']]);
+  for (const [entry, clientId] of [['u-s1', 'c-s1'], ['u-s2', 'c-s2']]) {
+    assert.equal(protocol.meta.entries[entry]?.turnId, t2.id, entry);
+    assert.equal(protocol.meta.entries[entry]?.clientId, clientId, entry);
+  }
   const turns = await client.turns(id, { sortDirection: 'asc' });
-  assert.equal(turns.length, 1);
-  assert.deepEqual(turns[0].items.filter(i => i.type === 'userMessage').map(i => [i.content[0].text, i.clientId]), [['u1', 'c-u1'], ['s1', 'c-s1'], ['s2', 'c-s2']]);
-  assert.deepEqual(turns[0].items.filter(i => ['userMessage', 'agentMessage'].includes(i.type)).map(i => i.text ?? i.content[0].text), ['u1', 'A', 's1', 's2', 'B']);
+  assert.deepEqual(turns.map(x => x.id), [t1.id, t2.id]);
+  assert.deepEqual(turns.map(x => x.items.filter(i => i.type === 'userMessage').map(i => [i.content[0].text, i.clientId])), [[['u1', 'c-u1']], [['s1', 'c-s1'], ['s2', 'c-s2']]]);
+  assert.deepEqual(turns.map(x => x.items.filter(i => ['userMessage', 'agentMessage'].includes(i.type)).map(i => i.text ?? i.content[0].text)), [['u1', 'A'], ['s1', 's2', 'B']]);
 });
 
 test('compaction_start during steerSplits gap preserves the split, updates T1 on late message_user, and allows fallback turn/start', async t => {
@@ -3430,4 +3443,24 @@ test('split window handles sequential tool_execution_start and fails started spl
     const histNotices = turns[0].items.filter(i => i.phase === 'commentary' && /notice/.test(i.text)).map(i => i.text);
     assert.deepEqual(histNotices, liveNotices);
   }
+});
+
+test('without message_user, a steer queued before a plain answer and taken after it stays in its turn, as in Codex', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  const { turn: t1 } = await client.request('turn/start', { threadId: id, clientUserMessageId: 'c-u1', input: [{ type: 'text', text: 'u1' }] });
+  rpc.emit({ type: 'agent_start' });
+  rpc.user('u1', 'u1');
+  const origRequest = rpc.request.bind(rpc);
+  rpc.request = async (type, params) => type === 'steer' ? { disposition: 'queued' } : origRequest(type, params);
+  assert.deepEqual(await client.request('turn/steer', { threadId: id, expectedTurnId: t1.id, clientUserMessageId: 'c-s1', input: [{ type: 'text', text: 's1' }] }), { turnId: t1.id });
+  rpc.answer('a1', 'A');
+  rpc.user('u-s1', 's1');
+  rpc.answer('a2', 'B');
+  rpc.emit({ type: 'agent_settled' });
+  await client.notification('turn/completed', params => params.turn.id === t1.id);
+  assert.ok(!client.records.some(r => r.method === 'turn/started' && r.params.turn.id !== t1.id));
+  assert.equal(protocol.meta.entries['u-s1']?.turnId, t1.id);
+  const turns = await client.turns(id, { sortDirection: 'asc' });
+  assert.deepEqual(turns.map(x => x.id), [t1.id]);
+  assert.deepEqual(turns[0].items.filter(i => i.type === 'userMessage').map(i => [i.content[0].text, i.clientId]), [['u1', 'c-u1'], ['s1', 'c-s1']]);
 });

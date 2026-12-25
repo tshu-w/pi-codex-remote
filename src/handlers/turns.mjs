@@ -936,7 +936,8 @@ export const turnsMethods = {
     let steerNotice = false;
     if (!active.kind && event.type === 'message_end') {
       const nextUser = active.users[active.observedUsers ?? 0];
-      if (event.message.role === 'user' && nextUser?.steer) active.answered = false;
+      // A steer stays in its turn, unless message_user answered before Pi took it: then it starts the next, after that answer.
+      if (event.message.role === 'user' && nextUser?.steer && !active.hasAnswer) active.answered = false;
       else if (event.message.role === 'user' && active.hasAnswer) active = this.nextTurn(active);
       else if (active.answered) {
         if (event.message.role === 'custom' && event.message.display && active.users.slice(active.observedUsers ?? 0).some(u => u.steer && u.committed)) {

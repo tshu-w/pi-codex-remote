@@ -365,6 +365,8 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
     const visibleCustom = entry.type === 'custom_message' && entry.display, notice = visibleCustom || (role === 'custom' && msg.display !== false);
     if (!msg && !visibleCustom && entry.type !== 'compaction' && entry.type !== 'branch_summary') continue;
     const mapping = entryMappings[entry.id], curTurnId = turn ? turnOf(turn.id) : undefined;
+    // A steer keeps the turn its mapping names: the one it steered, or the next, where live put one Pi took after
+    // message_user answered.
     const newTurn = (role === 'user' && (ended || notices || (hasAnswer && !(mapping?.steer && (!mapping.turnId || mapping.turnId === curTurnId))))) || (notice && ended) || !turn
       || ((role === 'user' || notice) && mapping?.turnId && mapping.turnId !== curTurnId)
       || (role === 'bashExecution' && !(mapping && !mapping.turnId))
