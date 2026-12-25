@@ -10,6 +10,7 @@ import test from 'node:test';
 import { projectHistory, projectTurns } from '../src/history.mjs';
 import { Protocol } from '../src/protocol.mjs';
 import { RpcSession } from '../src/sessions.mjs';
+import { responseLine } from '../src/daemon.mjs';
 import { phone, tempDir, waitFor } from './harness.mjs';
 
 const model = { provider: 'fixture', id: 'scripted', input: ['text'] };
@@ -689,6 +690,30 @@ test('a model error emits an error notification before failing the turn, while a
   assert.equal(done.params.turn.status, 'interrupted');
   assert.equal(done.params.turn.error, null);
   assert.equal(client.records.some(record => record.method === 'error' && record.params.turnId === aborted.id), false);
+});
+
+test('the log tells a turn mismatch on the App\'s retry of a message from the first, which the App recovers from', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  const lines = [];
+  protocol.onResponse = (req, err, res) => lines.push(responseLine(req, err, res));
+  const reasons = () => lines.filter(l => / turn\/steer /.test(l)).map(l => / reason:(\S+)/.exec(l)?.[1] ?? 'ok');
+  rpc.emit({ type: 'agent_start' });
+  const { params: { turn: t1 } } = await client.notification('turn/started');
+  const steer = (cid, expectedTurnId) => client.raw('turn/steer', { threadId: id, expectedTurnId, clientUserMessageId: cid, input: [{ type: 'text', text: cid, text_elements: [] }] });
+  // Message A on a stale turn; message B, on the same stale turn, is a first try too.
+  await steer('a', 'stale');
+  await steer('b', 'stale');
+  rpc.emit({ type: 'agent_settled' });
+  await client.notification('turn/completed');
+  rpc.emit({ type: 'agent_start' });
+  const { params: { turn: t2 } } = await client.notification('turn/started', params => params.turn.id !== t1.id);
+  // A's retry, into the turn its error named, which went on meanwhile; then a first try of C into that same turn.
+  await steer('a', t1.id);
+  await steer('c', t1.id);
+  // B's retry goes through, and leaves nothing behind for it.
+  await steer('b', t2.id);
+  await steer('b', t1.id);
+  assert.deepEqual(reasons(), ['turn-mismatch', 'turn-mismatch', 'turn-mismatch-retry', 'turn-mismatch', 'ok', 'turn-mismatch']);
 });
 
 test('turn/steer reports native Codex -32600 race errors when idle, finishing, interrupted or mismatched', async t => {

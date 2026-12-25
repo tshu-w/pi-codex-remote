@@ -58,7 +58,6 @@ test('user-errors counts what the user met, by day, method, code and message tem
     '2026-12-25\tthread/read\tother\treason:other\t1',
     '2026-12-25\tthread/start\t-32602\tother message\t1',
     '2026-12-25\tthread/start\t-32602\tUnsupported config override:…\t1',
-    '2026-12-25\tturn/start\t-32602\tother message\t1',
     '2026-12-25\tturn/start\t-32602\tThread is already running. Use turn/steer.\t2',
   ]);
   assert.doesNotMatch(rows.join('\n'), /01a1a514|secret|fake|MY_TOKEN|private|words|WORDS|made|spawn-key|thread:|path:|git:/);
@@ -80,4 +79,25 @@ test('user-errors reads the daemon log and the one it rotated to, and prints not
   r = run('--log', join(state, 'daemon.log'), '--log', join(dir, 'gone.log'));
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, '');
+});
+
+test('user-errors counts a turn mismatch on the App\'s retry, which it shows, and not the turn/steer refusals it recovers from', () => {
+  const mismatch = reason => ({ code: -32600, message: 'expected active turn id `a` but found `b`', reason });
+  const log = [
+    line(at(25, 9), 'turn/steer', { code: -32600, message: 'no active turn to steer' }),
+    line(at(25, 9), 'turn/steer', { code: -32600, message: 'cannot steer a compact turn' }),
+    line(at(25, 9), 'turn/steer', mismatch('turn-mismatch')),
+    line(at(25, 10), 'turn/steer', mismatch('turn-mismatch-retry')),
+    `${at(25, 10).toISOString()} turn/steer error:-32600 thread:${tid}`,
+  ];
+  const rows = count(log, { now });
+  assert.deepEqual(rows, ['2026-12-25\tturn/steer\t-32600\treason:turn-mismatch-retry\t1']);
+});
+
+test('the daemon log keeps each response on one line, and names only methods as the App names them', () => {
+  const l = responseLine({ method: 'config/batchWrite', params: {} }, { code: -32602, message: 'Unsupported config key: x\n2026-12-25T00:00:00.000Z turn/start error:-32602 forged' }, undefined, places);
+  assert.doesNotMatch(l, /\n/);
+  assert.match(responseLine({ method: 'turn/start\n2026-12-25T00:00:00.000Z x/y error:-32602 forged', params: {} }, { code: -32601, message: 'Method not found' }), / other error:-32601 Method not found$/);
+  // turn/steer's -32600 keeps its message out, and its reason in.
+  assert.match(responseLine({ method: 'turn/steer', params: {} }, { code: -32600, message: 'expected active turn id `/home/x` but found `b`', reason: 'turn-mismatch-retry' }), / turn\/steer error:-32600 reason:turn-mismatch-retry$/);
 });

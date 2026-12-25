@@ -34,7 +34,18 @@ export const turnsHandlers = {
     if (!p.expectedTurnId) throw invalidRequest('expectedTurnId must not be empty');
     const active = this.active.get(p.threadId);
     if (!active || active.interrupted || active.interruptRequested || active.finishing) throw invalidRequest('no active turn to steer');
-    if (active.turn.id !== p.expectedTurnId) throw invalidRequest(`expected active turn id \`${p.expectedTurnId}\` but found \`${active.turn.id}\``);
+    // The App steers the same message once more, into the turn the error names, and shows the error when that fails too:
+    // the log tells a retry's mismatch, which the user sees, by its reason.
+    const mismatches = (this.steerMismatches ??= new Map()), key = p.clientUserMessageId == null ? undefined : `${p.threadId}\0${p.clientUserMessageId}`;
+    const retried = key !== undefined && mismatches.get(key) === p.expectedTurnId;
+    if (key !== undefined) mismatches.delete(key);
+    if (active.turn.id !== p.expectedTurnId) {
+      if (key !== undefined && !retried) {
+        mismatches.set(key, active.turn.id);
+        if (mismatches.size > 64) mismatches.delete(mismatches.keys().next().value);
+      }
+      throw Object.assign(invalidRequest(`expected active turn id \`${p.expectedTurnId}\` but found \`${active.turn.id}\``), { reason: retried ? 'turn-mismatch-retry' : 'turn-mismatch' });
+    }
     if (active.kind === 'compaction') throw invalidRequest('cannot steer a compact turn', { misalignment: null, message: 'cannot steer a compact turn', codexErrorInfo: { activeTurnNotSteerable: { turnKind: 'compact' } }, additionalDetails: null });
     if (active.kind) throw invalidRequest('no active turn to steer');
     this.subscribe(p.threadId, emit);

@@ -75,11 +75,15 @@ export function pathKind(path, { stateDir, home }) {
   return 'other';
 }
 
+// A method for the log: as the App names one, or `other`, so that a request cannot write a line of its own.
+export const logMethod = m => (typeof m === 'string' && /^[A-Za-z0-9_./-]{1,80}$/.test(m) ? m : 'other');
+
 export function responseLine(req, err, res, places) {
   const tid = req.params?.threadId ?? res?.thread?.id;
   // A file request's message may name what it read; its kind of path stands in for it.
   const said = [-32601, -32602].includes(err?.code) && !(String(req.method).startsWith('fs/') && err.reason);
-  const outcome = !err ? 'ok' : err.expected ? 'refused' : `error:${err.code ?? -32000}${said ? ` ${err.message}` : ''}`;
+  // On one line, as a request's values may hold line breaks.
+  const outcome = !err ? 'ok' : err.expected ? 'refused' : `error:${err.code ?? -32000}${said ? ` ${String(err.message).replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ')}` : ''}`;
   const file = req.method === 'fs/copy' ? req.params?.sourcePath : String(req.method).startsWith('fs/') ? req.params?.path
     : req.method === 'process/spawn' && req.params?.command?.[0] === 'cat' ? req.params.command[1] : undefined;
   const kind = places && file !== undefined ? pathKind(file, places) : undefined;
@@ -87,7 +91,7 @@ export function responseLine(req, err, res, places) {
   const c = req.method === 'process/spawn' && Array.isArray(req.params?.command) && req.params.command[0] === 'git' ? req.params.command : undefined;
   let at = 1; while (c?.[at] === '-c') at += 2;
   const git = c ? ` git:${/^[a-z][a-z-]{0,23}$/.test(c[at] ?? '') ? c[at] : 'other'}` : '';
-  return `${new Date().toISOString()} ${req.method} ${outcome}${typeof tid === 'string' && /^[0-9a-f-]{36}$/i.test(tid) ? ` thread:${tid}` : ''}${err?.reason ? ` reason:${err.reason}` : ''}${kind ? ` path:${kind}` : ''}${git}`;
+  return `${new Date().toISOString()} ${logMethod(req.method)} ${outcome}${typeof tid === 'string' && /^[0-9a-f-]{36}$/i.test(tid) ? ` thread:${tid}` : ''}${err?.reason ? ` reason:${err.reason}` : ''}${kind ? ` path:${kind}` : ''}${git}`;
 }
 
 export function createRetirement({ initial, current = codeVersion, runtimeExists = () => existsSync(process.execPath), idle, loads, handover, log = () => {}, intervalMs = 1000 }) {
@@ -226,7 +230,7 @@ export async function serve({ auto = false } = {}) {
   const pairings = new Map();
   const remote = new Remote({
     stateDir: p.state,
-    handle: async (msg, emit) => { if (msg.id !== undefined) console.error(`${new Date().toISOString()} ${msg.method}`); requests++; try { return await protocol.handle(msg, emit); } finally { requests--; } },
+    handle: async (msg, emit) => { if (msg.id !== undefined) console.error(`${new Date().toISOString()} ${logMethod(msg.method)}`); requests++; try { return await protocol.handle(msg, emit); } finally { requests--; } },
     disconnect: emit => protocol.disconnect(emit),
     onStatus: ({ status, category, code: c, closeCode }) => log(`remote ${status}${category ? ` category:${category}` : ''}${c ? ` code:${c}` : ''}${Number.isInteger(closeCode) ? ` ws:${closeCode}` : ''}`),
   });

@@ -20,8 +20,8 @@ export const IGNORED = [
   { why: 'the App probes these methods and does without them', test: e => e.code === '-32601' && PROBES.includes(e.method) },
   { why: 'the App checks whether paths exist and may be used before using them', test: e => e.method === 'fs/getMetadata' },
   { why: 'the App browses folders outside the ones it may read, and shows nothing for them', test: e => e.method === 'fs/readDirectory' && e.message.startsWith('Attachment paths must be normalized') },
-  // The log keeps no message for -32600, so a compaction's "cannot steer a compact turn" counts as recovered too.
-  { why: 'on no active turn to steer the App starts a turn, and on another turn it steers that one', test: e => e.method === 'turn/steer' && e.code === '-32600' },
+  // The log keeps no message for -32600: a mismatch on the App's retry has a reason of its own.
+  { why: 'on no active turn to steer the App starts a turn, on a mismatch it steers the turn named, and a compact turn it queues for', test: e => e.method === 'turn/steer' && e.code === '-32600' && e.reason !== 'turn-mismatch-retry' },
   { why: 'the App stops a process that already ended', test: e => e.method === 'process/kill' && e.message === 'Unknown processHandle.' },
 ];
 
@@ -53,7 +53,8 @@ export const MESSAGES = [...new Set(readdirSync(src, { recursive: true }).filter
 const ERRNO = ['ENOENT', 'EACCES', 'EPERM', 'EEXIST', 'ENOTDIR', 'EISDIR', 'ETIMEDOUT', 'ECONNREFUSED', 'ECONNRESET', 'EPIPE'];
 const CODES = ['-32000', '-32600', '-32601', '-32602', '-32603', '-32700', ...ERRNO];
 const REASONS = ['missing', 'state-dir', 'changed', 'not-file', 'sensitive', 'too-large',
-  ...['busy', 'cwd', 'start', 'env', 'command', 'git-config', 'git-option'].map(r => `spawn-${r}`), ...ERRNO.map(c => `stat-${c}`)];
+  ...['busy', 'cwd', 'start', 'env', 'command', 'git-config', 'git-option'].map(r => `spawn-${r}`), ...ERRNO.map(c => `stat-${c}`),
+  'turn-mismatch', 'turn-mismatch-retry'];
 
 // What may show of a line: a method the protocol names, one of CODES, one of MESSAGES, and one of REASONS.
 export function row(e) {
