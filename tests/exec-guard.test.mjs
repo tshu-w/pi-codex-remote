@@ -218,3 +218,52 @@ test('Homebrew\'s formulas and casks are among the places a command that writes 
     assert.ok(config.includes(`"${d}/**" = "read"`), d);
   }
 });
+
+test('command/exec with workspaceWrite does not run in a folder Codex starts from, nor inside one; readOnly does', { timeout: 120000 }, async t => {
+  const { f, run } = await fixture(t);
+  // A folder of the daemon's PATH, with one inside it; the launcher's cache, as XDG_CACHE_HOME names it.
+  const bin = join(f.cwd, 'tools', 'bin'), inner = join(bin, 'inner'), cache = join(f.cwd, 'cache');
+  await mkdir(inner, { recursive: true });
+  await mkdir(cache, { recursive: true });
+  const before = { PATH: process.env.PATH, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
+  process.env.PATH = `${bin}:${before.PATH}`;
+  process.env.XDG_CACHE_HOME = cache;
+  t.after(() => { for (const [k, v] of Object.entries(before)) v === undefined ? delete process.env[k] : (process.env[k] = v); });
+  const write = { sandboxPolicy: { type: 'workspaceWrite' } };
+  for (const cwd of [bin, inner, cache]) {
+    const r = await run(['/bin/sh', '-c', 'echo planted > planted.txt'], { ...write, cwd });
+    assert.equal(r.error?.code, -32600, cwd);
+    assert.equal(r.error.message, 'command/exec cwd must be a folder Codex Remote may run commands in.');
+    assert.equal((await run(['/bin/ls'], { sandboxPolicy: { type: 'readOnly' }, cwd })).result?.exitCode, 0, cwd);
+  }
+  for (const dir of [bin, inner, cache]) assert.ok(!(await readdir(dir)).includes('planted.txt'), dir);
+  // Their parents, and the workspace, as before: an ordinary file is written, the launch places are not.
+  for (const cwd of [f.cwd, join(f.cwd, 'tools')]) {
+    const r = await run(['/bin/sh', '-c', 'echo ok > ordinary.txt && cat ordinary.txt'], { ...write, cwd });
+    assert.equal(r.result?.stdout, 'ok\n', JSON.stringify(r));
+    assert.notEqual((await run(['/bin/sh', '-c', 'echo x > "$1"', 'sh', join(bin, 'planted.txt')], { ...write, cwd })).result.exitCode, 0, cwd);
+  }
+  assert.deepEqual(await readdir(bin), ['inner']);
+});
+
+test('a folder is inside a launch place by its identity too, as one folder may have two names, and one not checked counts as inside', async t => {
+  const { insideLaunch } = await import('../src/handlers/sandbox.mjs');
+  const { mkdtemp, mkdir: md, rm, symlink } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { basename } = await import('node:path');
+  const root = await mkdtemp(join(tmpdir(), 'codex-remote-launch-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const place = join(root, 'bin'), inside = join(place, 'deep');
+  await md(inside, { recursive: true });
+  // Another name of the same folder, which no string comparison takes for it.
+  const other = `${root}/bin/../${basename(place)}`;
+  assert.equal(await insideLaunch(inside, [other]), true);
+  assert.equal(await insideLaunch(place, [other]), true);
+  assert.equal(await insideLaunch(root, [other]), false);
+  // A place that is not there is none; one that cannot be checked is.
+  assert.equal(await insideLaunch(root, [join(root, 'missing')]), false);
+  // Links that lead to each other: stat fails, for anyone, root too, with no such file nor folder to tell.
+  await symlink(join(root, 'loop-b'), join(root, 'loop-a'));
+  await symlink(join(root, 'loop-a'), join(root, 'loop-b'));
+  assert.equal(await insideLaunch(root, [join(root, 'loop-a')]), true);
+});

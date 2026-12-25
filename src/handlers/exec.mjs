@@ -56,6 +56,7 @@ export const execHandlers = {
       const env = Object.assign(Object.create(null), Object.fromEntries(Object.entries(process.env).filter(([k]) => inherited.test(k))));
       for (const [k, v] of Object.entries(params.env ?? {})) v == null ? delete env[k] : (env[k] = v);
       run = await sandboxCommand(this.stateDir, { cwd, command, env, write: profile === ':workspace' });
+      if (run?.cwdRefused) throw invalidRequest('command/exec cwd must be a folder Codex Remote may run commands in.');
       // Nor without the sandbox, nor for a connection gone, or a daemon closing, while it was set up.
       if (!run || this.queueClosing || this.spawnGone.has(emit) || this.execProcesses.get(emit) !== processes || processes.get(key) !== entry) throw invalidRequest('command/exec could not start.');
       child = spawn(run.program, run.args, { ...run.options, detached: true, stdio: [streamStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] });

@@ -122,9 +122,10 @@ async function launchPlaces(program) {
   let interpreter = await interpreterOf(real), interpreterReal = interpreter && await realpath(interpreter).catch(() => interpreter);
   if (interpreterReal && system(interpreterReal)) interpreter = interpreterReal = undefined;
   const files = [program, real, ...(interpreter ? [interpreter, interpreterReal] : [])];
-  // Homebrew's formulas and casks too, as a launcher may copy Codex from one into its cache.
+  // Homebrew's formulas and casks too, as a launcher may copy Codex from one into its cache; one that cannot be checked
+  // is kept, and counts as a place.
   const brew = (await Promise.all(['/opt/homebrew', '/usr/local'].flatMap(p => ['Cellar', 'Caskroom'].map(d => join(p, d)))
-    .map(async d => (await stat(d).catch(() => undefined))?.isDirectory() ? d : undefined))).filter(Boolean);
+    .map(async d => (await stat(d).then(i => i.isDirectory(), e => !['ENOENT', 'ENOTDIR'].includes(e.code))) ? d : undefined))).filter(Boolean);
   const folders = [installRoot(real), ...(interpreter ? [installRoot(interpreterReal)] : []), ...brew,
     ...(process.env.PATH ?? '').split(':').filter(d => isAbsolute(d)), process.env.XDG_CACHE_HOME || join(process.env.HOME ?? '/', '.cache')];
   const both = async list => [...new Set((await Promise.all(list.map(async p => [p.replace(/\/+$/, '') || '/', await realpath(p).catch(() => p)]))).flat())].sort();
@@ -132,9 +133,27 @@ async function launchPlaces(program) {
 }
 
 /**
+ * Whether a folder is, or lies inside, one of the launcher's places: by name, and by identity, as one folder may have more
+ * than one name (an APFS firmlink). A place that is not there is none; one that cannot be checked, or a folder on the way
+ * that cannot be, counts as inside.
+ */
+export async function insideLaunch(cwd, places) {
+  if (places.some(place => cwd === place || cwd.startsWith(place === '/' ? '/' : `${place}/`))) return true;
+  const found = await Promise.all(places.map(p => stat(p, { bigint: true }).catch(e => ['ENOENT', 'ENOTDIR'].includes(e.code) ? null : undefined)));
+  if (found.includes(undefined)) return true;
+  const ids = new Set(found.filter(Boolean).map(i => `${i.dev}:${i.ino}`));
+  for (let d = cwd; ; d = dirname(d)) {
+    const info = await stat(d, { bigint: true }).catch(() => undefined);
+    if (!info || ids.has(`${info.dev}:${info.ino}`)) return true;
+    if (d === dirname(d)) return false;
+  }
+}
+
+/**
  * How to run a command in the sandbox, in `cwd` (from sandboxFolder): Codex by its full path, from our Codex home, with an
  * environment of ours alone, as it starts before the sandbox does; `env` reaches only the command, inside it. Undefined
- * when Codex or the profiles are not there to run it with: then nothing runs.
+ * when Codex or the profiles are not there to run it with: then nothing runs. `{ cwdRefused }` for a command that writes in
+ * a folder the launcher starts Codex from, or one inside it, where its own folder's write would come before their reads.
  */
 export async function sandboxCommand(stateDir, { cwd, command, env, write = false }) {
   const program = await codexProgram();
@@ -142,7 +161,9 @@ export async function sandboxCommand(stateDir, { cwd, command, env, write = fals
   // A command that writes may write where `:workspace` lets it, but only read where the launcher starts Codex from.
   // The Codex login Codex Remote reads, by name and where its name leads, whatever that is called.
   const auth = remotePaths().auth, secrets = [...new Set([auth, await realpath(auth).catch(() => auth)])].sort();
-  const made = await sandboxHome(stateDir, await launchPlaces(program), secrets).catch(() => undefined);
+  const launch = await launchPlaces(program);
+  if (write && await insideLaunch(cwd, [...launch.files, ...launch.folders])) return { cwdRefused: true };
+  const made = await sandboxHome(stateDir, launch, secrets).catch(() => undefined);
   if (!made || (write && !made.writes)) return;
   const { home } = made;
   const launcher = { PATH: (process.env.PATH ?? '').split(':').filter(d => isAbsolute(d)).join(':'), HOME: process.env.HOME ?? '/', CODEX_HOME: home };
