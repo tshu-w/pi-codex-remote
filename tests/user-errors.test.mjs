@@ -1,0 +1,83 @@
+import "./isolated.mjs";
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { responseLine } from '../src/daemon.mjs';
+import { count } from '../scripts/user-errors.mjs';
+import { tempDir } from './harness.mjs';
+
+const script = fileURLToPath(new URL('../scripts/user-errors.mjs', import.meta.url));
+const now = new Date(2026, 11, 25, 12);
+const tid = '01a1a514-c53a-75ff-9e6d-9962d45e18c1';
+const places = { stateDir: '/state', home: '/home' };
+// Synthetic lines as responseLine() writes them, at the local time given.
+const line = (time, method, err, params = { threadId: tid }) => responseLine({ method, params }, err, undefined, places).replace(/^\S+/, time.toISOString());
+const at = (d, h, m = 0) => new Date(2026, 11, d, h, m);
+const busy = { code: -32602, message: 'Thread is already running. Use turn/steer.' };
+
+test('user-errors counts what the user met, by day, method, code and message template, and shows nothing a request named', () => {
+  const log = [
+    line(at(25, 0), 'turn/start', busy),
+    line(at(25, 10), 'turn/start', busy),
+    line(at(25, 10), 'model/list', { code: -32602, message: `Thread not found: ${tid}` }),
+    line(at(25, 10), 'thread/start', { code: -32602, message: 'Unsupported config override: secret-key reason:fake' }),
+    line(at(25, 10), 'model/list', { code: 'ENOENT', message: '/home/me/private' }),
+    line(at(25, 10), 'fs/readFile', { code: -32602, message: 'no', reason: 'state-dir' }, { path: '/state/x' }),
+    line(at(25, 10), 'process/spawn', { code: -32000, message: 'no', reason: 'spawn-key:MY_TOKEN' }, { command: ['git', 'rev-parse'] }),
+    line(at(25, 10), 'mcpServer/resource/read', { code: -32601, message: 'Method not found: mcpServer/resource/read' }),
+    line(at(25, 10), 'made/up', { code: -32601, message: 'Method not found: made/up' }),
+    line(at(25, 10), 'config/batchWrite', { code: -32602, message: `Unsupported config key: x\n${at(25, 10).toISOString()} turn/start error:-32602 my private words` }),
+    line(at(25, 10), 'thread/start', { code: -32602, message: 'words no source gives' }),
+    `${at(25, 10).toISOString()} thread/read error:EWORDS thread:${tid} reason:private-words`,
+    line(at(25, 11), 'turn/start', null),
+    line(at(25, 11), 'fs/createDirectory', { expected: true }, { path: '/state/visualizations/a' }),
+    `${at(25, 11).toISOString()} thread/tokenUsage/updated 1/2 to 1 client(s)`,
+    'continued text of a message across lines thread:x reason:y',
+    'not-a-time turn/start error:-32602 Thread is already running.',
+    // What the App probes, or recovers from.
+    line(at(25, 11), 'threadSection/list', { code: -32601, message: 'Method not found: threadSection/list' }),
+    line(at(25, 11), 'fs/getMetadata', { code: -32600, message: 'gone', reason: 'missing' }, { path: '/home/x' }),
+    line(at(25, 11), 'turn/steer', { code: -32600, message: 'no active turn to steer' }),
+    line(at(25, 11), 'process/kill', { code: -32602, message: 'Unknown processHandle.' }),
+    // Before the day asked for, and after now.
+    line(at(24, 23, 59), 'turn/start', busy),
+    line(at(25, 13), 'turn/start', busy),
+  ].flatMap(l => l.split('\n'));
+  const rows = count(log, { now });
+  assert.deepEqual(rows, [
+    '2026-12-25\tconfig/batchWrite\t-32602\tUnsupported config key:…\t1',
+    '2026-12-25\tfs/readFile\t-32602\treason:state-dir\t1',
+    '2026-12-25\tmcpServer/resource/read\t-32601\tMethod not found:…\t1',
+    '2026-12-25\tmodel/list\t-32602\tThread not found:…\t1',
+    '2026-12-25\tmodel/list\tENOENT\t\t1',
+    '2026-12-25\tother method\t-32601\tMethod not found:…\t1',
+    '2026-12-25\tprocess/spawn\t-32000\treason:other\t1',
+    '2026-12-25\tthread/read\tother\treason:other\t1',
+    '2026-12-25\tthread/start\t-32602\tother message\t1',
+    '2026-12-25\tthread/start\t-32602\tUnsupported config override:…\t1',
+    '2026-12-25\tturn/start\t-32602\tother message\t1',
+    '2026-12-25\tturn/start\t-32602\tThread is already running. Use turn/steer.\t2',
+  ]);
+  assert.doesNotMatch(rows.join('\n'), /01a1a514|secret|fake|MY_TOKEN|private|words|WORDS|made|spawn-key|thread:|path:|git:/);
+  assert.deepEqual(count(log, { now, days: 2 }).filter(r => r.startsWith('2026-12-24')), ['2026-12-24\tturn/start\t-32602\tThread is already running. Use turn/steer.\t1']);
+  assert.throws(() => count(log, { now, days: 10_000 }), RangeError);
+});
+
+test('user-errors reads the daemon log and the one it rotated to, and prints nothing and exits 0 when the user met none', async t => {
+  const dir = await tempDir(t, 'user-errors-'), state = join(dir, 'pi', 'codex-remote');
+  await mkdir(state, { recursive: true });
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env: { ...process.env, XDG_STATE_HOME: dir } });
+  const today = line(new Date(), 'turn/start', busy);
+  await writeFile(join(state, 'daemon.log.1'), `${today}\n`);
+  await writeFile(join(state, 'daemon.log'), `${today}\n${line(new Date(), 'fs/watch', { code: -32601, message: 'Method not found: fs/watch' })}\n`);
+  let r = run();
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^\d{4}-\d\d-\d\d\tturn\/start\t-32602\tThread is already running\. Use turn\/steer\.\t2\n$/);
+  await writeFile(join(state, 'daemon.log'), `${line(new Date(), 'turn/start', null)}\n`);
+  r = run('--log', join(state, 'daemon.log'), '--log', join(dir, 'gone.log'));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '');
+});
