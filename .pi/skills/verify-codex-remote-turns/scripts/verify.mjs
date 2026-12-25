@@ -16,7 +16,8 @@ if (process.argv.includes('--sync')) { console.log(sourceHash()); process.exit(0
 // hides later violations of its invariant in its run, so a mutation counts only when it
 // breaks an invariant its run's baseline keeps.
 const FINDINGS = {
-  F10: 'turn/steer, also the one turn/start sends into an active turn, fails with "Pi settled before steering input could be consumed" when Pi settles between queuing the steer and taking it; Pi takes it in its next run, in a turn other than the one turn/steer named.',
+  F10: 'turn/steer, also the one turn/start sends into an active turn, fails with "Pi settled before steering input could be consumed" when Pi settles between queuing the steer and taking it; Pi takes it in its next run, in a turn other than the one turn/steer named. The steer turn/start sends from steerSplits meets the same.',
+  F12: 'The App draws a message turn/start sent twice when it gives the message\'s params to a turn other than, or as well as, the one whose user item it is, which shows after what that turn held: (a) turn/started of a turn Pi started crossed turn/start, so the App made that turn its optimistic one, and the message shows after that turn\'s items (a1) or in another turn (a2); (b) turn/start steered into a turn waiting to show, which shows with what it held before the message; (c) Pi started a turn while turn/start set up, and turn/start steered into it. The App binds its optimistic turn to the next turn/started and opens a turn with params.input, so Remote cannot avoid (a); it could avoid (b) and (c) only by ending the turn and starting one of its own, which loses streamed text in plain sessions and races turn/steer. Nothing is lost: history shows the message once.',
   F11: 'The App retries a turn/steer that names a turn no longer active once, with the turn the error names; when that one has ended too, as when Pi runs three turns within one round trip, the App shows the error.',
   F2: 'startExternalTurn() counts only messages as its own entries, so a compaction that ends before its first rpcEntries() returns lands in priorEntries and is never mapped ("Completed Pi compaction has no new persisted entry").',
 };
@@ -30,14 +31,21 @@ const runs = [
   { run: () => runSteerModel({ steers: ['S1'], startHandled: false, answerSplit: true }) },
   { run: () => runSteerModel({ steers: ['S1', 'S2'], startHandled: false, answerSplit: true }) },
 
-  // ---- user-input (Inv_InputAccepted, Inv_InputOnce, Inv_InputSettles)
-  { run: () => runInputModel({ capable: true }) },
-  { run: () => runInputModel({ capable: false }) },
-  { run: () => runInputModel({ capable: true, interrupt: true }) },
-  { run: () => runInputModel({ capable: false, interrupt: true }) },
-  { run: () => runInputModel({ capable: true, interrupt: true, stopFails: true }) },
-  { run: () => runInputModel({ capable: true, extBudget: 3, interrupt: true }), known: { Inv_InputAccepted: 'F11' } },
-  { run: () => runInputModel({ capable: true, settleRace: true }), known: { Inv_InputAccepted: 'F10', Inv_InputOnce: 'F10' } },
+  // ---- user-input (Inv_InputAccepted, Inv_InputOnce, Inv_DrawnOnce and Inv_DrawnOnceDespiteAppBinding over the
+  // bubbles the App draws, Inv_InputSettles)
+  { run: () => runInputModel({ capable: false, extBudget: 0 }) },
+  { run: () => runInputModel({ capable: false, extBudget: 0, interrupt: true }) },
+  { run: () => runInputModel({ capable: false }), known: { Inv_DrawnOnceDespiteAppBinding: 'F12' } },
+  { run: () => runInputModel({ capable: true }), known: { Inv_DrawnOnceDespiteAppBinding: 'F12' } },
+  { run: () => runInputModel({ capable: false, drawnCase: 'a1' }), known: { Inv_DrawnOnceDespiteAppBinding: 'F12' } },
+  { run: () => runInputModel({ capable: false, drawnCase: 'a2' }), known: { Inv_DrawnOnceDespiteAppBinding: 'F12' } },
+  { run: () => runInputModel({ capable: true, drawnCase: 'b' }), known: { Inv_DrawnOnceDespiteAppBinding: 'F12' } },
+  { run: () => runInputModel({ capable: false, drawnCase: 'c' }), known: { Inv_DrawnOnceDespiteAppBinding: 'F12' } },
+  { run: () => runInputModel({ capable: false, interrupt: true }), known: { Inv_DrawnOnceDespiteAppBinding: 'F12' } },
+  { run: () => runInputModel({ capable: true, interrupt: true }), known: { Inv_DrawnOnceDespiteAppBinding: 'F12' } },
+  { run: () => runInputModel({ capable: true, interrupt: true, stopFails: true }), known: { Inv_DrawnOnceDespiteAppBinding: 'F12' } },
+  { run: () => runInputModel({ capable: true, extBudget: 3 }), known: { Inv_InputAccepted: 'F11', Inv_DrawnOnceDespiteAppBinding: 'F12' } },
+  { run: () => runInputModel({ capable: true, settleRace: true }), known: { Inv_InputAccepted: 'F10', Inv_InputOnce: 'F10', Inv_DrawnOnceDespiteAppBinding: 'F12' } },
 
   // ---- notice-turns
   { run: () => runNoticeModel({ actions: ['N1', 'N2', 'RUN'] }) },
@@ -131,6 +139,8 @@ const mutations = [
   { run: input(), mutateBug: 'legacySecondCheck', expect: 'Inv_InputAccepted' },
   { run: input({ interrupt: true }), mutateBug: 'noWakeOnLeave', expect: 'Inv_InputSettles' },
   { run: input(), mutateBug: 'admittedSteerDropsInput', expect: 'Inv_InputOnce' },
+  { run: input(), mutateBug: 'startDropsInput', expect: 'Inv_InputOnce' },
+  { run: input({ capable: false, extBudget: 0 }), mutateBug: 'responseNamesNewId', expect: 'Inv_DrawnOnce' },
   { run: input({ interrupt: true, stopFails: true }), mutateBug: 'noDeadline', expect: 'Inv_InputSettles' },
 
   // ---- notice-turns
