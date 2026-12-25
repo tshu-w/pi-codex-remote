@@ -216,40 +216,35 @@ export const turnsMethods = {
     this.finishNotification(active);
   },
 
-  async startTurn(p, emit, { turnId = randomUUID() } = {}) {
+  /** `idle`: start only a turn of its own, as a queued submission does, which names the turn it starts. */
+  async startTurn(p, emit, { turnId = randomUUID(), idle = false } = {}) {
     p = normalizeTurnParams(p);
     const effort = executionSettings(p), prompt = inputPrompt(p.input, this.attachments, emit);
     if (p.model) modelIdentity(p.model);
     if (emit) this.subscribe(p.threadId, emit);
-    // A turn waiting to show takes the user's input as its own, and shows.
-    let waiting = this.active.get(p.threadId);
-    // One that is ending ends first, as it may fold or show.
-    while (waiting?.deferred && waiting.finishing) { await waiting.finishing.catch(() => {}); waiting = this.active.get(p.threadId); }
-    if (waiting?.deferred) {
-      workspaceSettings(p, waiting.rpc.cwd); providerSettings(p, waiting.rpc);
-      await this.applyRpcSettings(waiting.rpc, p.model, effort, { checkActive: true });
-      try {
-        const { turnId: targetId } = await turnsHandlers['turn/steer'].call(this, { threadId: p.threadId, expectedTurnId: waiting.turn.id, input: p.input, clientUserMessageId: p.clientUserMessageId }, emit);
-        let target = waiting;
-        for (let t = waiting; t; t = t.next) if (t.turn.id === targetId) { target = t; break; }
-        return structuredClone(turnView(target.turn, 'notLoaded'));
-      } catch (e) {
-        if (e.code !== -32600 || e.message !== 'no active turn to steer' || this.active.has(p.threadId)) throw e;
-      }
+    let rpc, split;
+    const busy = () => Object.assign(invalid('Thread is already running. Use turn/steer.'), { unsent: true });
+    // A turn Pi started while the App sent this, or one the App does not see yet, takes it as a steer.
+    for (;;) {
+      if (idle && (this.active.has(p.threadId) || this.steerSplits.has(p.threadId))) throw busy();
+      const steered = idle ? undefined : await this.steerIntoActive(p, emit, effort);
+      if (steered) return steered;
+      split = this.steerSplits.get(p.threadId);
+      if (split && (this.loaded.get(p.threadId) !== split.rpc || split.rpc.failure)) { this.steerSplits.delete(p.threadId); split = undefined; }
+      const external = !this.meta.owned?.[p.threadId];
+      rpc = split ? await this.rpc(p.threadId) : external ? await this.takeover(p, effort, prompt, { join: !idle }) : await this.rpc(p.threadId);
+      workspaceSettings(p, rpc.cwd); providerSettings(p, rpc);
+      if (split) {
+        if (rpc.state.isStreaming) await this.applyRpcSettings(rpc, p.model, effort, { checkActive: true, checkBusy: true });
+        else await this.applyRpcSettings(rpc, p.model, effort, { force: true });
+        if (external) { (this.meta.owned ??= {})[p.threadId] = true; await this.saveMetadata(); }
+      } else if (!external) await this.applyRpcSettings(rpc, p.model, effort, { force: true });
+      if (prompt.images?.length && !rpc.state.model?.input?.includes('image')) throw invalid('The selected Pi model does not support image input.');
+      // Pi went on meanwhile: in a turn, or after one that answered.
+      if (!this.active.has(p.threadId) && this.steerSplits.get(p.threadId) === split) break;
+      if (idle) throw busy();
     }
-    if (this.active.has(p.threadId)) throw invalid('Thread is already running. Use turn/steer.');
-    let split = this.steerSplits.get(p.threadId);
-    if (split && (this.loaded.get(p.threadId) !== split.rpc || split.rpc.failure)) { this.steerSplits.delete(p.threadId); split = undefined; }
-    const external = !this.meta.owned?.[p.threadId];
-    const rpc = split ? await this.rpc(p.threadId) : external ? await this.takeover(p, effort, prompt) : await this.rpc(p.threadId);
-    workspaceSettings(p, rpc.cwd); providerSettings(p, rpc);
-    if (split) {
-      if (rpc.state.isStreaming) await this.applyRpcSettings(rpc, p.model, effort, { checkActive: true, checkBusy: true });
-      else await this.applyRpcSettings(rpc, p.model, effort, { force: true });
-      if (external) { (this.meta.owned ??= {})[p.threadId] = true; await this.saveMetadata(); }
-    } else if (!external) await this.applyRpcSettings(rpc, p.model, effort, { force: true });
-    if (prompt.images?.length && !rpc.state.model?.input?.includes('image')) throw invalid('The selected Pi model does not support image input.');
-    if (this.active.has(p.threadId)) throw invalid('Thread is already running. Use turn/steer.');
+    if (!idle) this.notePausesBefore(p.threadId);
     const initialUser = { clientId: p.clientUserMessageId ?? null, textElements: textElementsOf(p.input) };
     const active = this.startOperationTurn(rpc, undefined, turnId, { users: [initialUser], notify: false });
     if (split) {
@@ -301,6 +296,48 @@ export const turnsMethods = {
       else if (active.priorEntries) await this.finish(active);
       else this.finishNotification(active);
       throw e;
+    }
+  },
+
+  /** Gives the user's input to the thread's active turn as a steer, after a turn that is ending ends; undefined once none is active. */
+  async steerIntoActive(p, emit, effort) {
+    for (let active; (active = this.active.get(p.threadId));) {
+      if (active.kind) throw invalid('Thread is already running. Use turn/steer.');
+      // One that is ending ends first, as it may fold or show; a stop the user asked for, too.
+      // It may not end, as when its stop failed: then this goes, so as not to hold the thread up.
+      if (active.finishing || active.interrupted || active.interruptRequested) {
+        if (await this.turnEnds(active)) continue;
+        throw invalid('Thread is already running. Use turn/steer.');
+      }
+      workspaceSettings(p, active.rpc.cwd); providerSettings(p, active.rpc);
+      await this.applyRpcSettings(active.rpc, p.model, effort, { checkActive: true });
+      this.notePausesBefore(p.threadId);
+      try {
+        const { turnId: targetId } = await turnsHandlers['turn/steer'].call(this, { threadId: p.threadId, expectedTurnId: active.turn.id, input: p.input, clientUserMessageId: p.clientUserMessageId }, emit);
+        let target = active;
+        for (let t = active; t; t = t.next) if (t.turn.id === targetId) { target = t; break; }
+        return structuredClone(turnView(target.turn, 'notLoaded'));
+      } catch (e) {
+        if (e.code !== -32600 || e.message !== 'no active turn to steer') throw e;
+        if (this.active.get(p.threadId) === active && !active.finishing && !active.interrupted && !active.interruptRequested) throw e;
+      }
+    }
+  },
+
+  /** The queue pause a turn that ended asked for, which the turn/start sending input now supersedes (queueResume). */
+  notePausesBefore(threadId) { (this.pausesBefore ??= new Map()).set(threadId, this.queuePausing?.get(threadId)); },
+
+  /** Whether `active` stops being its thread's active turn, or the finish() it is in returns, within `turnEndMs`. */
+  async turnEnds(active) {
+    if (this.active.get(active.rpc.id) !== active) return true;
+    let wake, timer;
+    const left = new Promise(r => (active.leaving ??= []).push((wake = r)));
+    const ended = [left, ...(active.finishing ? [active.finishing.catch(() => {})] : [])].map(e => e.then(() => true));
+    try { return await Promise.race([...ended, new Promise(r => { timer = setTimeout(r, this.turnEndMs, false); })]); }
+    finally {
+      clearTimeout(timer);
+      const i = active.leaving?.indexOf(wake) ?? -1;
+      if (i >= 0) active.leaving.splice(i, 1);
     }
   },
 

@@ -34,8 +34,9 @@ function initialState(requests) {
     acked: ['A'], // submissions whose add the client saw succeed
     resp: null, // the latest prompt response: ok | fail
     halt: false, // a Codex turn failed or the user interrupted, and no user action resumed since
-    pausing: false, // this.queuePausing: a scheduleQueue(pause) waits for the mutation
-    ghost: { autoAfterHalt: false },
+    pausing: null, // this.queuePausing: the token of the scheduleQueue(pause) that waits for the mutation
+    gen: 0, // tokens handed out
+    ghost: { autoAfterHalt: false, resumed: false }, // resumed: turn/start resumed the queue, with no halt since
   };
 }
 
@@ -84,10 +85,11 @@ export function runQueueModel({ requests = ['addB', 'reorder'], mutateBug = null
         n.mem = clone(n.disk);
         n.mutex = [{ type: 'sched', pause: false, pc: 'start' }];
         n.turn = null;
-        n.pausing = false;
+        n.pausing = null;
         // A restarted daemon keeps only threads.json: a pause written there must keep holding until
         // the user resumes, and one lost with memory is not owed.
         n.halt = n.disk.paused;
+        if (n.disk.paused) n.ghost.resumed = false;
       });
 
       // ---- Pi: prompt response and turn end; finishNotification -> queueFinished -> scheduleQueue(pause)
@@ -102,9 +104,15 @@ export function runQueueModel({ requests = ['addB', 'reorder'], mutateBug = null
           step(`turn ${turn.sub ?? 'user'} ends ${outcome} -> queueFinished()`, (n) => {
             n.turn = null;
             const pause = outcome !== 'completed' && mutateBug !== 'queueFinishedNeverPauses';
-            if (outcome !== 'completed') n.halt = true;
-            if (pause && !n.closing && mutateBug !== 'scheduleIgnoresPausing') n.pausing = true;
-            enqueue(n, { type: 'sched', pause });
+            if (outcome !== 'completed') {
+              n.halt = true;
+              n.ghost.resumed = false;
+              // The turn a turn/start that has not returned yet started or steered into: its failure follows the input.
+              for (const t of n.mutex) if (t.type === 'turnStart' && ((t.pc === 'await' && turn.by === 'user') || t.pc === 'steered')) t.ownFailed = true;
+            }
+            const token = pause && !n.closing ? ++n.gen : null;
+            if (token && mutateBug !== 'scheduleIgnoresPausing') n.pausing = token;
+            enqueue(n, { type: 'sched', pause, token });
           });
         }
       }
@@ -165,9 +173,12 @@ export function runQueueModel({ requests = ['addB', 'reorder'], mutateBug = null
         case 'sched': // scheduleQueue(threadId, pause) (queue.mjs:132-154)
           if (task.pc === 'start') step(`scheduleQueue(pause=${task.pause}) holds mutation`, (n) => {
             const t = head(n);
-            if (n.closing) { if (t.pause) n.pausing = false; release(n); return; }
+            const mine = (n) => { if (n.pausing === t.token) n.pausing = null; };
+            if (n.closing) { if (t.pause) mine(n); release(n); return; }
             if (t.pause) {
-              if (n.mem.paused) { n.pausing = false; release(n); return; }
+              // A turn/start since gave the pause way (queueResume() cleared queuePausing).
+              if (n.pausing !== t.token && mutateBug !== 'scheduleIgnoresPausing') { release(n); return; }
+              if (n.mem.paused) { mine(n); release(n); return; }
               n.mem = { ...n.mem, paused: true };
               t.pc = 'flushPause';
               return;
@@ -175,7 +186,7 @@ export function runQueueModel({ requests = ['addB', 'reorder'], mutateBug = null
             if (!n.mem.items.length || n.mem.paused || n.pausing || n.turn) { release(n); return; }
             t.pc = 'dispatch';
           });
-          if (task.pc === 'flushPause') step('scheduleQueue: queuePause() written', (n) => { flush(n); n.pausing = false; release(n); });
+          if (task.pc === 'flushPause') step('scheduleQueue: queuePause() written', (n) => { flush(n); if (n.pausing === task.token) n.pausing = null; release(n); });
           dispatch();
           break;
         case 'qstart': // thread/queue/start: the user starts the queue
@@ -223,15 +234,22 @@ export function runQueueModel({ requests = ['addB', 'reorder'], mutateBug = null
           });
           if (task.pc === 'flush') step('thread/queue/reorder written', (n) => { flush(n); release(n); });
           break;
-        case 'turnStart': // turn/start, then handle() awaits queueResume() under the mutation
-          if (task.pc === 'start') step('turn/start -> startTurn() -> rpc prompt', (n) => {
-            if (n.turn) { release(n); return; }
+        case 'turnStart': { // turn/start, then handle() awaits queueResume() under the mutation
+          // steerIntoActive(): a stopped turn ends first; a running one takes the input as a steer.
+          const begin = (n) => {
+            if (n.turn?.interrupted) { head(n).pc = 'waitEnd'; return; }
+            // notePausesBefore(): the pause a turn that ended asked for, which this input supersedes.
+            head(n).before = n.pausing;
+            if (n.turn) { head(n).pc = 'steered'; return; }
             n.turn = { by: 'user', sub: null, pc: 'prompted', interrupted: false };
             n.resp = null;
             head(n).pc = 'await';
-          });
-          if (task.pc === 'await' && s.resp === 'ok') step('turn/start returns -> queueResume()', (n) => {
-            n.halt = false;
+          };
+          if (task.pc === 'start') step('turn/start -> startTurn()', begin);
+          if (task.pc === 'waitEnd' && !s.turn) step('turn/start: the stopped turn ended -> rpc prompt', begin);
+          if (task.pc === 'steered' || (task.pc === 'await' && s.resp === 'ok')) step(`turn/start returns${task.pc === 'steered' ? ' (a steer)' : ''} -> queueResume()`, (n) => {
+            if (!task.ownFailed) { n.halt = false; n.ghost.resumed = true; }
+            if (mutateBug === 'resumeCancelsOwnPause' || (mutateBug !== 'resumeKeepsPendingPause' && n.pausing && n.pausing === task.before)) n.pausing = null;
             if (n.mem.paused) { n.mem = { ...n.mem, paused: false }; head(n).pc = 'flush'; return; }
             release(n);
             enqueue(n, { type: 'sched', pause: false });
@@ -243,9 +261,11 @@ export function runQueueModel({ requests = ['addB', 'reorder'], mutateBug = null
             enqueue(n, { type: 'sched', pause: false });
           });
           break;
+        }
         case 'interrupt': // turn/interrupt (turns.mjs:79-102)
           if (task.pc === 'start') step('turn/interrupt -> queuePause()', (n) => {
             n.halt = true;
+            n.ghost.resumed = false;
             if (!n.mem.paused) { n.mem = { ...n.mem, paused: true }; head(n).pc = 'flush'; return; }
             head(n).pc = 'abort';
           });
@@ -304,6 +324,11 @@ export function runQueueModel({ requests = ['addB', 'reorder'], mutateBug = null
           }
           return null;
         },
+      },
+      {
+        // The user's latest action wins: with nothing left to run, the queue is paused only after a halt since.
+        name: 'Inv_PauseFollowsHalt',
+        check: (s) => (!s.mutex.length && !s.turn && !s.requests.length && s.mem.paused && s.ghost.resumed ? 'the queue stays paused though turn/start resumed it after the halt' : null),
       },
       {
         name: 'Inv_NoAutoDispatchAfterHalt',

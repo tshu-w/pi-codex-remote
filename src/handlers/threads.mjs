@@ -726,7 +726,8 @@ export const threadsMethods = {
     } finally { this.draining = false; }
   },
 
-  async takeover(p, effort, prompt) {
+  /** `join`: a turn Pi runs, started elsewhere, joins, for the caller to steer into. */
+  async takeover(p, effort, prompt, { join = false } = {}) {
     const id = p.threadId;
     if (this.isArchived(id)) throw invalid('Session is archived. Unarchive it before sending tasks.');
     const { record, history: { header, entries } } = await this.savedHistory(id, 'Thread not found.');
@@ -752,13 +753,15 @@ export const threadsMethods = {
       await this.saveMetadata();
       this.register(rpc);
       if (running) await this.joinExternalTurn(rpc);
+      // One that ended meanwhile leaves the session as the caller asked for it.
+      if (running && join && !this.active.has(id)) await this.applyRpcSettings(rpc, p.model, effort, { force: true });
     } catch (e) {
       if (ownershipAttempted) delete this.meta.owned[id];
       try { if (rpc) await rpc.close(); }
       finally { if (ownershipAttempted) try { await this.saveMetadata(); } catch (rep) { throw new Error(`Takeover failed and ownership rollback could not be saved. Fix state-directory write access before retrying. ${rep.message}`, { cause: e }); } }
       throw e;
     }
-    if (running) throw invalid('Pi is running a turn started elsewhere. Steer it or wait for it to finish.');
+    if (running && !join) throw invalid('Pi is running a turn started elsewhere. Steer it or wait for it to finish.');
     return rpc;
   },
 };

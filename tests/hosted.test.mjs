@@ -387,15 +387,129 @@ test('a message from another Agent shows nothing live or in history, and the rep
   assert.deepEqual(history.map(value => [value.id, value.items.map(item => item.id)]), [['u0', ['u0', 'a0:0']], [turn.id, live.map(item => item.id)]]);
 });
 
-test('a turn started elsewhere while Remote sets up its own keeps the thread and still completes', async t => {
+test('a turn started elsewhere while Remote sets up its own takes the message as a steer and still completes', async t => {
   const { rpc, client, id } = await setup(t);
   // The terminal starts a run while Remote switches the model for its turn.
-  rpc.onRequest = type => { if (type === 'set_model') rpc.emit({ type: 'agent_start' }); };
-  const response = await client.raw('turn/start', { threadId: id, model: 'fixture/scripted', input: [{ type: 'text', text: 'mine', text_elements: [] }] });
-  assert.match(response.error.message, /already running/);
+  rpc.onRequest = type => { if (type === 'set_model') { rpc.onRequest = undefined; rpc.emit({ type: 'agent_start' }); } };
+  const { turn: started } = await client.request('turn/start', { threadId: id, model: 'fixture/scripted', clientUserMessageId: 'c-mine', input: [{ type: 'text', text: 'mine', text_elements: [] }] });
   const { params: { turn } } = await client.notification('turn/started');
+  assert.equal(started.id, turn.id);
+  assert.deepEqual(rpc.requests.filter(type => ['prompt', 'steer'].includes(type)), ['steer']);
+  rpc.user('u-mine', 'mine');
+  rpc.answer('a-mine', 'done');
   rpc.emit({ type: 'agent_settled' });
   assert.equal((await client.notification('turn/completed', params => params.turn.id === turn.id)).params.turn.id, turn.id);
+  // Shown once, live and in history, in the turn turn/start returned.
+  const live = client.completedItems().filter(item => item.type === 'userMessage');
+  assert.deepEqual(live.map(item => item.clientId), ['c-mine']);
+  assert.deepEqual(client.completedItems(turn.id).filter(item => item.type === 'userMessage'), live);
+  const history = await client.turns(id, { sortDirection: 'asc' });
+  assert.deepEqual(history.map(value => [value.id, value.items.filter(item => item.type === 'userMessage').map(item => [item.id, item.clientId])]), [[turn.id, [[live[0].id, 'c-mine']]]]);
+});
+
+test('a message the App starts a turn with while a turn ends waits for it and starts the next turn', async t => {
+  const { rpc, client, id } = await setup(t);
+  const input = text => [{ type: 'text', text, text_elements: [] }];
+  for (const end of ['settled', 'interrupted']) {
+    const before = rpc.requests.length;
+    rpc.emit({ type: 'agent_start' });
+    const { params: { turn } } = await client.notification('turn/started', params => !client.records.some(r => r.method === 'turn/completed' && r.params.turn.id === params.turn.id));
+    if (end === 'settled') { rpc.answer(`a-${end}`, 'done'); rpc.emit({ type: 'agent_settled' }); }
+    else await client.request('turn/interrupt', { threadId: id, turnId: turn.id });
+    // The App, which has not seen the turn complete yet, steers; on no active turn to steer it starts one.
+    const steer = await client.raw('turn/steer', { threadId: id, expectedTurnId: turn.id, input: input(end) });
+    assert.equal(steer.error?.message, 'no active turn to steer');
+    const { turn: next } = await client.request('turn/start', { threadId: id, input: input(end) });
+    const completed = await client.notification('turn/completed', params => params.turn.id === turn.id);
+    assert.equal(completed.params.turn.status, end === 'settled' ? 'completed' : 'interrupted');
+    assert.notEqual(next.id, turn.id);
+    assert.deepEqual(rpc.requests.slice(before).filter(type => ['prompt', 'steer'].includes(type)), ['prompt']);
+    rpc.user(`u-${end}`, end);
+    rpc.answer(`a2-${end}`, 'ok');
+    rpc.emit({ type: 'agent_settled' });
+    await client.notification('turn/completed', params => params.turn.id === next.id);
+  }
+});
+
+test('a message the App sends while a turn whose stop failed holds on is refused in time, and leaves the thread free', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  protocol.turnEndMs = 50;
+  rpc.emit({ type: 'agent_start' });
+  const { params: { turn } } = await client.notification('turn/started');
+  // Pi takes the abort but goes on, with no events.
+  const request = rpc.request.bind(rpc);
+  rpc.request = async (type, params) => type === 'abort' ? undefined : request(type, params);
+  await client.request('turn/interrupt', { threadId: id, turnId: turn.id });
+  const response = await client.raw('turn/start', { threadId: id, input: [{ type: 'text', text: 'more', text_elements: [] }] });
+  assert.equal(response.error?.message, 'Thread is already running. Use turn/steer.');
+  assert.ok(!rpc.requests.some(type => ['prompt', 'steer'].includes(type)), rpc.requests.join());
+  // Neither the thread's mutation nor its notifications stay held.
+  await client.request('turn/interrupt', { threadId: id, turnId: turn.id });
+  rpc.emit({ type: 'agent_settled' });
+  assert.equal((await client.notification('turn/completed', params => params.turn.id === turn.id)).params.turn.status, 'interrupted');
+});
+
+test('a message the App sends after a stop resumes the queue, which the stopped turn paused as it ended', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  const input = text => [{ type: 'text', text, text_elements: [] }];
+  const { turn } = await client.request('turn/start', { threadId: id, input: input('one') });
+  rpc.emit({ type: 'agent_start' });
+  rpc.user('u1', 'one');
+  await client.request('thread/queue/add', { threadId: id, clientUserMessageId: 'q1', input: [{ type: 'text', text: 'later' }] });
+  await client.request('turn/interrupt', { threadId: id, turnId: turn.id });
+  const { turn: next } = await client.request('turn/start', { threadId: id, input: input('two') });
+  assert.notEqual(next.id, turn.id);
+  await waitFor(() => !protocol.queuePausing?.has(id) && !protocol.mutationQueues.has(id), 'queue settled');
+  assert.equal(protocol.meta.queues[id].paused, false);
+  assert.equal(protocol.meta.queues[id].items.length, 1);
+});
+
+test('a message the App sends to a session its host runs, before Remote owns it, steers the host\'s turn', async t => {
+  const { protocol, rpc, client, id } = await setup(t, { releaseDelayMs: 50 });
+  client.disconnect();
+  await waitFor(() => rpc.closed, 'released');
+  protocol.meta.owned = {};
+  const host = new HostedRpc(id, rpc.sessionFile, rpc.cwd);
+  host.state.isStreaming = true;
+  const probe = new HostedRpc('probe', undefined, rpc.cwd);
+  probe.request = async (type, params) => type === 'get_available_models' ? { models: [model] } : HostedRpc.prototype.request.call(probe, type, params);
+  protocol.sessions.open = async options => options.ephemeral ? probe : host;
+  const viewer = phone(protocol);
+  const { turn } = await viewer.request('turn/start', { threadId: id, clientUserMessageId: 'c-more', input: [{ type: 'text', text: 'more', text_elements: [] }] });
+  const { params: { turn: joined } } = await viewer.notification('turn/started');
+  assert.equal(turn.id, joined.id);
+  assert.deepEqual(host.requests.filter(type => ['prompt', 'steer'].includes(type)), ['steer']);
+  assert.equal(protocol.meta.owned[id], true);
+});
+
+test('a turn the App starts that fails before turn/start returns keeps the queue paused', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  protocol.meta.queues = { [id]: { items: [{ id: 'q1', clientUserMessageId: 'c1', input: [{ type: 'text', text: 'later' }] }], paused: true } };
+  // Pi takes the prompt and fails the turn before Remote has recorded it.
+  rpc.onRequest = type => { if (type === 'prompt') { rpc.onRequest = undefined; setImmediate(() => rpc.emit({ type: 'process_exit' })); } };
+  const { turn } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'now', text_elements: [] }] });
+  assert.equal((await client.notification('turn/completed', params => params.turn.id === turn.id)).params.turn.status, 'failed');
+  await waitFor(() => !protocol.queuePausing?.has(id) && !protocol.mutationQueues.has(id), 'queue settled');
+  assert.equal(protocol.meta.queues[id].paused, true);
+  assert.equal(rpc.requests.filter(type => type === 'prompt').length, 1);
+});
+
+test('a queued submission starts only a turn of its own: one Pi starts meanwhile leaves it queued', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  const save = protocol.saveQueue.bind(protocol);
+  protocol.saveQueue = async (threadId, queue, ...rest) => {
+    await save(threadId, queue, ...rest);
+    if (queue.intent && !rpc.state.isStreaming) rpc.emit({ type: 'agent_start' });
+  };
+  // Added to an idle thread, it starts at once.
+  await client.request('thread/queue/add', { threadId: id, clientUserMessageId: 'q1', input: [{ type: 'text', text: 'later' }] });
+  const { params } = await client.notification('error');
+  protocol.saveQueue = save;
+  assert.equal(params.error.message, 'Thread already has an active or pending turn.');
+  assert.ok(!rpc.requests.some(type => ['prompt', 'steer'].includes(type)), rpc.requests.join());
+  // Not sent, it stays queued as it was, for the queue to start once the thread is idle.
+  assert.equal(protocol.meta.queues[id].items.length, 1);
+  assert.equal(protocol.meta.queues[id].intent, undefined);
 });
 
 test('Remote steers and interrupts a terminal turn without clearing Pi\'s queue', async t => {
@@ -403,7 +517,8 @@ test('Remote steers and interrupts a terminal turn without clearing Pi\'s queue'
   rpc.emit({ type: 'agent_start' });
   const { params: { turn } } = await client.notification('turn/started');
   const input = [{ type: 'text', text: 'more', text_elements: [] }];
-  assert.match((await client.raw('turn/start', { threadId: id, input })).error.message, /turn\/steer/);
+  // The App sends turn/start before turn/started reaches it: the turn takes the message as a steer.
+  assert.equal((await client.request('turn/start', { threadId: id, input })).turn.id, turn.id);
   await client.request('turn/steer', { threadId: id, expectedTurnId: turn.id, input });
   await client.request('turn/interrupt', { threadId: id, turnId: turn.id });
   assert.equal((await client.notification('turn/completed')).params.turn.status, 'interrupted');

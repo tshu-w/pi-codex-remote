@@ -93,6 +93,10 @@ export const queueMethods = {
     await this.saveMetadata();
   },
   async queueResume(threadId) {
+    // A pause that a turn ending before turn/start sent its input asked for, still waiting for the thread, gives way.
+    const before = this.pausesBefore?.get(threadId);
+    this.pausesBefore?.delete(threadId);
+    if (before && this.queuePausing?.get(threadId) === before) this.queuePausing.delete(threadId);
     const q = this.meta.queues?.[threadId];
     if (q?.paused) await this.saveQueue(threadId, { ...q, paused: false });
     this.scheduleQueue(threadId);
@@ -100,18 +104,19 @@ export const queueMethods = {
   queueFinished(active) { this.scheduleQueue(active.rpc.id, !active.external && (active.interrupted || Boolean(active.error))); },
   scheduleQueue(threadId, pause = false) {
     if (this.queueClosing || !this.meta.queues?.[threadId]) return;
-    if (pause) (this.queuePausing ??= new Set()).add(threadId);
+    const token = pause ? {} : undefined;
+    if (pause) (this.queuePausing ??= new Map()).set(threadId, token);
     void (async () => {
       let release;
       try {
         release = await this.acquireThreadMutation(threadId);
         if (this.queueClosing) return;
-        if (pause) return await this.queuePause(threadId);
+        if (pause) return this.queuePausing?.get(threadId) === token ? await this.queuePause(threadId) : undefined;
         const q = this.meta.queues?.[threadId];
         if (!q?.items.length || q.paused || this.queuePausing?.has(threadId) || this.active.has(threadId) || this.steerSplits.has(threadId) || !this.meta.owned?.[threadId] || this.meta.trashed?.[threadId] || this.meta.archives?.[threadId]) return;
         await this.dispatchQueue(threadId);
       } catch (e) { this.notifyError(threadId, this.meta.queues?.[threadId]?.intent?.turnId ?? '', e.message); }
-      finally { if (pause) this.queuePausing.delete(threadId); release?.(); void this.releaseIdle(); }
+      finally { if (pause && this.queuePausing.get(threadId) === token) this.queuePausing.delete(threadId); release?.(); void this.releaseIdle(); }
     })();
   },
   async dispatchQueue(threadId, queuedSubmissionId, emit) {
@@ -131,9 +136,13 @@ export const queueMethods = {
     await this.saveQueue(threadId, { ...queue, paused: false, intent });
     if (this.queueClosing) { await this.saveQueue(threadId, queue); throw draining(); }
     try {
-      const turn = await this.startTurn({ threadId, input: item.input, clientUserMessageId: item.clientUserMessageId }, emit, { turnId: intent.turnId });
+      const turn = await this.startTurn({ threadId, input: item.input, clientUserMessageId: item.clientUserMessageId }, emit, { turnId: intent.turnId, idle: true });
       await this.saveQueue(threadId, { items: queue.items.filter(v => v.id !== item.id), paused: false }, true);
       return turn;
-    } catch (e) { throw invalid(`${uncertain().message} Cause: ${e.message}`); }
+    } catch (e) {
+      // A turn that started meanwhile kept it from being sent: it stays queued as it was.
+      if (e.unsent) { await this.saveQueue(threadId, queue); throw invalid('Thread already has an active or pending turn.'); }
+      throw invalid(`${uncertain().message} Cause: ${e.message}`);
+    }
   },
 };

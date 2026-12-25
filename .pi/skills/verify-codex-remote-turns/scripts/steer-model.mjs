@@ -36,6 +36,8 @@ function initialState(steers = STEERS) {
       answered: false,
       answerItem: false, // active.hasAnswer: set by message_user, kept across user messages the turn keeps
       answeredTruth: false, // ghost: T1 delivered a message_user answer
+      answers: 0, // ghost: message_user answers delivered (bounded to 2)
+      userSinceAnswer: false, // ghost: a user message was shown after the last message_user answer
       interruptRequested: false,
       interrupted: false,
       finished: false,
@@ -70,7 +72,7 @@ function initialState(steers = STEERS) {
     intr: 'idle',
     live: [], // item/completed for user items, { started }, and { done } for turn/completed
     meta: {}, // this.meta.entries: entryId -> { turn, cid, itemId, steer }
-    ghost: { abortSent: false, steerAfterAbort: false, writeAfterDone: false, t2BeforeT1Done: false, fallbackRejectedAsBusy: false, steerSentAfterAnswer: false },
+    ghost: { abortSent: false, steerAfterAbort: false, writeAfterDone: false, t2BeforeT1Done: false, fallbackRejectedAsBusy: false, steerSentAfterAnswer: false, steerAfterAnswer: {} },
   };
 }
 
@@ -88,6 +90,7 @@ function complete(n, item) {
   if (n.t.completed.includes(item.itemId)) return;
   n.t.completed.push(item.itemId);
   n.live.push(item);
+  if (item.entry) n.t.userSinceAnswer = true;
 }
 
 // reconcileEntries() + recordUsers() over one rpcEntries() snapshot (turns.mjs).
@@ -128,6 +131,9 @@ function finishNotification(n, split = false) {
 // Remote event() for message_end of a user message.
 function onUserMessage(n, entryId, opts) {
   const { t, t2 } = n;
+  // Ghost: a steer Pi takes after T1 answered through message_user belongs to the next turn (d5eb8a3).
+  const src = n.pi.entries.find((e) => e.id === entryId)?.src;
+  if (STEERS.includes(src) && t.answeredTruth) n.ghost.steerAfterAnswer[src] = true;
   if (n.activeTurn === 'T2') {
     if (t2.awaitingSteerUser) {
       if (!t2.sent && opts.mutateBug !== 'awaitingSteerUserClaimsForeignUser') return;
@@ -138,7 +144,7 @@ function onUserMessage(n, entryId, opts) {
     const user = (t2.users[idx] ??= { k: null, steer: false, itemId: null });
     user.itemId ??= `L${entryId}`;
     const cid = user.k ? CID[user.k] : null;
-    n.live.push({ turn: 'T2', entry: entryId, itemId: user.itemId, cid });
+    n.live.push({ turn: 'T2', entry: entryId, itemId: user.itemId, cid }); n.t.userSinceAnswer = true;
     n.meta[entryId] = { turn: 'T2', cid, itemId: user.itemId, steer: user.steer };
     return;
   }
@@ -148,9 +154,13 @@ function onUserMessage(n, entryId, opts) {
     n.meta[entryId] ??= { turn, cid: null, itemId: `L${entryId}`, steer: false };
     return;
   }
-  if (t.answered) {
-    if (t.users[t.observed]?.steer && opts.mutateBug !== 'lateSteerStartsNextTurn') t.answered = false;
-    else {
+  // event() (turns.mjs): a steer stays in its turn unless message_user answered before Pi took it (active.hasAnswer);
+  // then, or after any answer for other input, nextTurn().
+  const next = t.users[t.observed];
+  const stays = next?.steer && (!t.answerItem || opts.mutateBug === 'steerAfterAnswerStaysInTurn') && opts.mutateBug !== 'lateSteerStartsNextTurn';
+  if (stays) t.answered = false;
+  else if (t.answerItem || t.answered) {
+    {
       // nextTurn(): T1 splits, bounded by entries before this new user entry.
       const moved = t.users.splice(t.observed);
       t.split = true;
@@ -164,15 +174,15 @@ function onUserMessage(n, entryId, opts) {
       t2.observed = 1;
       user.itemId ??= `L${entryId}`;
       const cid = user.k ? CID[user.k] : null;
-      n.live.push({ turn: 'T2', entry: entryId, itemId: user.itemId, cid });
+      n.live.push({ turn: 'T2', entry: entryId, itemId: user.itemId, cid }); n.t.userSinceAnswer = true;
       n.meta[entryId] = { turn: 'T2', cid, itemId: user.itemId, steer: user.steer };
       return;
     }
   }
   const index = t.observed;
   t.observed = index + 1;
-  // event() clears the merge target (active.answerItem) here, but `t.answerItem` models active.hasAnswer, which stays.
-  if (opts.mutateBug === 'userClearsHasAnswer') t.answerItem = false;
+  // event() clears the merge target (active.answerItem) here, but `t.answerItem` models active.hasAnswer. Since d5eb8a3 no
+  // user message stays in a turn that answered, so clearing it here would change nothing.
   const user = (t.users[index] ??= { k: null, steer: false, itemId: null });
   user.itemId ??= `L${entryId}`;
   complete(n, { turn: 'T1', entry: entryId, itemId: user.itemId, cid: user.k ? CID[user.k] : null });
@@ -530,10 +540,14 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
           if (pi.tools < MAX_TOOL_USE) step('Pi: message_end assistant (toolUse)', (n) => { onAssistant(n, 'toolUse'); n.pi.tools++; n.pi.phase = 'tool'; });
           step('Pi: message_end assistant (stop)', (n) => { onAssistant(n, 'stop'); n.pi.phase = 'answered'; });
         }
-        if (answerSplit && pi.phase === 'tool' && !t.answeredTruth && s.activeTurn === 'T1') {
+        // message_user answers, the second only after a user message shown since the first: each recorded live in the turn
+        // that is active, as the App shows it.
+        if (answerSplit && pi.phase === 'tool' && s.activeTurn && t.answers < 2 && (!t.answeredTruth || t.userSinceAnswer)) {
           step('Pi: message_end toolResult (message_user -> active.answerItem)', (n) => {
-            n.t.answerItem = true;
-            n.t.answeredTruth = true;
+            if (n.activeTurn === 'T1') { n.t.answerItem = true; n.t.answeredTruth = true; }
+            n.t.answers++;
+            n.t.userSinceAnswer = false;
+            n.live.push({ answer: n.activeTurn });
             n.pi.ends++;
           });
         }
@@ -591,6 +605,17 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
     },
     invariants: [
       {
+        name: 'Inv_AnswersUnfolded',
+        check(s) {
+          for (const turn of ['T1', 'T2']) {
+            const seq = s.live.filter((i) => i.answer === turn || (i.entry && i.turn === turn)).map((i) => (i.answer ? 'A' : 'U'));
+            const first = seq.indexOf('A');
+            if (first >= 0 && seq.slice(first).join('').includes('UA')) return `in ${turn}, a message_user answer is followed by a user message and another answer, so the App folds the first away (${seq.join('')})`;
+          }
+          return null;
+        },
+      },
+      {
         name: 'Inv_UserItemOnce',
         check(s) {
           for (const e of s.pi.entries) {
@@ -629,14 +654,16 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
       {
         name: 'Inv_SteerStaysInTurn',
         check(s) {
-          if (s.t.split && !s.splitNotice) return 'a turn with only Codex input was split by nextTurn()';
+          const afterAnswer = (k) => Boolean(s.ghost.steerAfterAnswer[k]);
+          if (s.t.split && !s.splitNotice && !STEERS.some(afterAnswer)) return 'a turn with only Codex input was split by nextTurn()';
           const done = s.live.findIndex((i) => i.done === 'T1');
           for (const i of s.live) {
             if (!i.entry || !STEERS.includes(entryOf(s, i.entry).src)) continue;
             const src = entryOf(s, i.entry).src;
             if (s.fallback !== null && src === s.fallbackKey) continue;
             if (s.stranded.includes(src) && done >= 0 && s.live.indexOf(i) > done) continue;
-            const want = s.steerReturnedTurn[src] ?? ownerTurnOf(s, src);
+            // Taken after message_user answered, it starts the next turn (d5eb8a3); otherwise it shows where turn/steer said.
+            const want = afterAnswer(src) ? 'T2' : (s.steerReturnedTurn[src] ?? ownerTurnOf(s, src));
             if (i.turn !== want) return `steer ${CID[src]} shown in ${i.turn}, not the turn ${want} that turn/steer returned`;
           }
           for (const [id, m] of Object.entries(s.meta)) {
@@ -666,7 +693,7 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
             if (s.stranded.includes(e.src) && done >= 0 && items.every((i) => s.live.indexOf(i) > done) && (!m || m.turn !== 'T1')) continue;
             const wantTurn = e.src === 'EXT' ? 'T2'
               : (s.fallback !== null && e.src === s.fallbackKey) ? 'T2'
-                : STEERS.includes(e.src) ? (s.steerReturnedTurn[e.src] ?? ownerTurnOf(s, e.src)) : 'T1';
+                : STEERS.includes(e.src) ? (s.ghost.steerAfterAnswer[e.src] ? 'T2' : (s.steerReturnedTurn[e.src] ?? ownerTurnOf(s, e.src))) : 'T1';
             const wantCid = CID[e.src];
             if (items.length > 1) return `entry ${e.id} shown ${items.length} times`;
             if (items.length === 1 && (items[0].turn !== wantTurn || items[0].cid !== wantCid)) {

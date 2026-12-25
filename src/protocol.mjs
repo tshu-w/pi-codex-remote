@@ -17,6 +17,13 @@ import { queueHandlers, queueMethods } from './handlers/queue.mjs';
 import { logTokenUsage, turnsHandlers, turnsMethods } from './handlers/turns.mjs';
 import { threadsHandlers, threadsMethods } from './handlers/threads.mjs';
 
+// Each thread's active turn; one that stops being it wakes what waits for it to end (turnEnds).
+class ActiveTurns extends Map {
+  set(id, turn) { const prev = this.get(id); super.set(id, turn); if (prev !== turn) left(prev); return this; }
+  delete(id) { const prev = this.get(id), had = super.delete(id); left(prev); return had; }
+}
+const left = turn => { for (const wake of turn?.leaving?.splice(0) ?? []) wake(); };
+
 const checkSchema = (msg, method) => { const p = schemaViolation(msg, method); if (p) process.emitWarning(p, 'CodexSchemaWarning'); };
 const handlers = { ...configHandlers, ...mcpAppsHandlers, ...execHandlers, ...filesHandlers, ...processHandlers, ...turnsHandlers, ...threadsHandlers, ...historyHandlers, ...queueHandlers };
 const mutatingMethods = new Set([
@@ -27,17 +34,17 @@ const mutatingMethods = new Set([
 const barrierMethods = new Set(['turn/start', 'thread/shellCommand', 'thread/queue/start']);
 
 export class Protocol {
-  constructor({ sessions, cwd = process.cwd(), stateDir, history = { listSessions, loadSession, readHistory, readSearchText, projectHistory, projectTurns, watchSessions }, trash = sessionTrash, onResponse = () => {}, releaseDelayMs = 300_000 }) {
+  constructor({ sessions, cwd = process.cwd(), stateDir, history = { listSessions, loadSession, readHistory, readSearchText, projectHistory, projectTurns, watchSessions }, trash = sessionTrash, onResponse = () => {}, releaseDelayMs = 300_000, turnEndMs = 10_000 }) {
     this.previews = new ImagePreviews({ stateDir, loadEntries: async id => { if (!this.catalog.has(id)) await this.discover(); return (await this.entries(id)).entries; } });
     // Visuals as MCP Apps, as the switch was when the daemon started, so that every projection shows them alike.
     const mcpApps = mcpAppsOn(stateDir);
     const previewed = o => ({ ...o, mcpApps, imageMapper: o?.senderThreadId ? b => this.previews.image(b, o.senderThreadId) : undefined });
     Object.assign(this, {
-      sessions, trash, cwd: resolve(cwd), stateDir, mcpApps, attachedDir: join(stateDir, 'attached-sessions'), attachments: new Attachments({ stateDir }), onResponse, releaseDelayMs,
+      sessions, trash, cwd: resolve(cwd), stateDir, mcpApps, attachedDir: join(stateDir, 'attached-sessions'), attachments: new Attachments({ stateDir }), onResponse, releaseDelayMs, turnEndMs,
       history: { ...history, projectTurns: (e, o) => history.projectTurns(e, previewed(o)), projectHistory: (e, o) => history.projectHistory(e, previewed(o)) },
       loaded: new Map(), opening: new Map(), catalog: new Map(), diskIds: new Set(), probes: new Map(),
       inputEligibility: new Map(), subscribers: new Map(), notificationFilters: new Map(), notificationBarriers: new Map(),
-      turnHolds: new Map(), waiting: new Map(), mutating: new Set(), mutationQueues: new Map(), active: new Map(), steerSplits: new Map(), execProcesses: new Map(), spawnProcesses: new Map(), spawnGone: new WeakSet(),
+      turnHolds: new Map(), waiting: new Map(), mutating: new Set(), mutationQueues: new Map(), active: new ActiveTurns(), steerSplits: new Map(), execProcesses: new Map(), spawnProcesses: new Map(), spawnGone: new WeakSet(),
       searches: new Map(), meta: { archives: {}, entries: {}, parents: {} }, runningAgents: new Map(), entryReads: new WeakMap(), joining: new WeakMap(),
       projections: new Map(), metaRevision: 0, deletedThreads: new Set(), saving: Promise.resolve(), lastUsed: new Map(), inUse: new Map(),
       probeUsed: new Map(), releases: new Map(),
@@ -436,6 +443,7 @@ export class Protocol {
       if (message.method === 'thread/revert') this.notify(threadId, 'thread/reverted', { threadId });
       if (message.method === 'thread/archive' || message.method === 'thread/unarchive') { this.subscribe(threadId, emit); this.notify(null, message.method === 'thread/archive' ? 'thread/archived' : 'thread/unarchived', { threadId }); }
     } catch (error) {
+      if (message.method === 'turn/start') this.pausesBefore?.delete(threadId);
       if (responded) throw error;
       this.onResponse(message, error);
       try { emit({ id: message.id, error: { code: Number.isInteger(error.code) ? error.code : -32000, message: error.message, ...(error.data !== undefined ? { data: error.data } : {}) } }); }

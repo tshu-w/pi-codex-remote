@@ -5,15 +5,19 @@ import { runAnswersModel } from './answers-model.mjs';
 import { runJoinModel } from './join-model.mjs';
 import { runQuietModel } from './quiet-model.mjs';
 import { runProjectionModel } from './projection-model.mjs';
+import { runInputModel } from './input-model.mjs';
+import { SOURCES, SYNC, sourceHash } from './sync.mjs';
 
-const SYNC_COMMIT = 'e9f168d';
 const runMutations = process.argv.includes('--mutations');
+if (process.argv.includes('--sync')) { console.log(sourceHash()); process.exit(0); }
 
 // Open findings in the current code. A run lists the invariants each finding breaks there:
 // each must still fail, no other may, and every run without findings must pass. A finding
 // hides later violations of its invariant in its run, so a mutation counts only when it
 // breaks an invariant its run's baseline keeps.
 const FINDINGS = {
+  F10: 'turn/steer, also the one turn/start sends into an active turn, fails with "Pi settled before steering input could be consumed" when Pi settles between queuing the steer and taking it; Pi takes it in its next run, in a turn other than the one turn/steer named.',
+  F11: 'The App retries a turn/steer that names a turn no longer active once, with the turn the error names; when that one has ended too, as when Pi runs three turns within one round trip, the App shows the error.',
   F2: 'startExternalTurn() counts only messages as its own entries, so a compaction that ends before its first rpcEntries() returns lands in priorEntries and is never mapped ("Completed Pi compaction has no new persisted entry").',
 };
 
@@ -25,6 +29,15 @@ const runs = [
   { run: () => runSteerModel({ steers: ['S1'], startHandled: false, gateSplit: true }) },
   { run: () => runSteerModel({ steers: ['S1'], startHandled: false, answerSplit: true }) },
   { run: () => runSteerModel({ steers: ['S1', 'S2'], startHandled: false, answerSplit: true }) },
+
+  // ---- user-input (Inv_InputAccepted, Inv_InputOnce, Inv_InputSettles)
+  { run: () => runInputModel({ capable: true }) },
+  { run: () => runInputModel({ capable: false }) },
+  { run: () => runInputModel({ capable: true, interrupt: true }) },
+  { run: () => runInputModel({ capable: false, interrupt: true }) },
+  { run: () => runInputModel({ capable: true, interrupt: true, stopFails: true }) },
+  { run: () => runInputModel({ capable: true, extBudget: 3, interrupt: true }), known: { Inv_InputAccepted: 'F11' } },
+  { run: () => runInputModel({ capable: true, settleRace: true }), known: { Inv_InputAccepted: 'F10', Inv_InputOnce: 'F10' } },
 
   // ---- notice-turns
   { run: () => runNoticeModel({ actions: ['N1', 'N2', 'RUN'] }) },
@@ -38,10 +51,11 @@ const runs = [
 
   // ---- durable-queue
   { run: () => runQueueModel({ requests: ['start', 'turnStart', 'interrupt'] }) },
+  { run: () => runQueueModel({ requests: ['interrupt', 'turnStart'] }) },
   { run: () => runQueueModel({ requests: ['addB', 'reorder'] }) },
   { run: () => runQueueModel({ requests: ['addB', 'updateA', 'deleteA', 'reorder'] }) },
 
-  // ---- message-user-answers (Inv_AnswerOnceInRecordOrder)
+  // ---- message-user-answers (Inv_AnswerOnceInRecordOrder, Inv_AnswersUnfolded)
   { run: () => runAnswersModel({ scenario: 'ab-no-steer' }) },
   { run: () => runAnswersModel({ scenario: 'ab-steer-stop' }) },
   { run: () => runAnswersModel({ scenario: 'ab-steer-midturn' }) },
@@ -53,6 +67,9 @@ const runs = [
   { run: () => runAnswersModel({ scenario: 'join-between-ab' }) },
   { run: () => runAnswersModel({ scenario: 'invalid-results' }) },
   { run: () => runAnswersModel({ scenario: 'mixed-final' }) },
+  { run: () => runAnswersModel({ scenario: 'visual-steer-midturn' }) },
+  { run: () => runAnswersModel({ scenario: 'visual-join-after-steer' }) },
+  { run: () => runAnswersModel({ scenario: 'visual-then-user' }) },
 
   // ---- join-external (Inv_JoinNoGapOrReplay)
   { run: () => runJoinModel({ scenario: 'same-chunk' }) },
@@ -77,6 +94,7 @@ const runs = [
 ];
 
 const steer = (opts = {}) => (m) => runSteerModel({ steers: ['S1'], startHandled: false, ...opts, ...m });
+const input = (opts = {}) => (m) => runInputModel({ capable: true, ...opts, ...m });
 const notice = (actions, ordered = false) => (m) => runNoticeModel({ actions, ordered, ...m });
 const queue = (requests) => (m) => runQueueModel({ requests, ...m });
 const answers = (scenario) => (m) => runAnswersModel({ scenario, ...m });
@@ -103,7 +121,17 @@ const mutations = [
   { run: steer({ answerSplit: true }), mutateBug: 'awaitingSteerUserClaimsForeignUser', expect: 'Inv_InputHasOneOwner' },
   { run: steer({ answerSplit: true }), mutateBug: 'steerSplitSettleSkipsQueue', expect: 'Inv_SteerResultHonest' },
   { run: steer({ steers: ['S1', 'S2'], answerSplit: true }), mutateBug: 'closeAnsweredTurnWithCommittedSteer', expect: 'Inv_InputHasOneOwner' },
-  { run: steer({ steers: ['S1', 'S2'], answerSplit: true }), mutateBug: 'userClearsHasAnswer', expect: 'Inv_InputHasOneOwner' },
+  // Before d5eb8a3: a steer Pi took after message_user answered stayed in the turn, so its answer folded the first away.
+  { run: steer({ answerSplit: true }), mutateBug: 'steerAfterAnswerStaysInTurn', expect: 'Inv_AnswersUnfolded' },
+
+  // ---- user-input (legacy*: startTurn before this check's fix, whole or in part)
+  { run: input(), mutateBug: 'legacyStartTurn', expect: 'Inv_InputAccepted' },
+  { run: input({ capable: false }), mutateBug: 'legacyStartTurn', expect: 'Inv_InputAccepted' },
+  { run: input(), mutateBug: 'legacyAdmission', expect: 'Inv_InputAccepted' },
+  { run: input(), mutateBug: 'legacySecondCheck', expect: 'Inv_InputAccepted' },
+  { run: input({ interrupt: true }), mutateBug: 'noWakeOnLeave', expect: 'Inv_InputSettles' },
+  { run: input(), mutateBug: 'admittedSteerDropsInput', expect: 'Inv_InputOnce' },
+  { run: input({ interrupt: true, stopFails: true }), mutateBug: 'noDeadline', expect: 'Inv_InputSettles' },
 
   // ---- notice-turns
   { run: notice(['N1', 'AG', 'N2']), mutateBug: 'finishSkipsInputs', expect: 'Inv_NoItemAfterTurnCompleted' },
@@ -122,6 +150,8 @@ const mutations = [
   { run: queue(['addB', 'updateA', 'deleteA', 'reorder']), mutateBug: 'updateIgnoresIntent', expect: 'Inv_SentStaysUncertain' },
   { run: queue(['addB', 'updateA', 'deleteA', 'reorder']), mutateBug: 'deleteKeepsIntent', expect: 'Inv_IntentNamesQueuedItem' },
   { run: queue(['start', 'turnStart', 'interrupt']), mutateBug: 'queueFinishedNeverPauses', expect: 'Inv_NoAutoDispatchAfterHalt' },
+  { run: queue(['start', 'turnStart', 'interrupt']), mutateBug: 'resumeKeepsPendingPause', expect: 'Inv_PauseFollowsHalt' },
+  { run: queue(['interrupt', 'turnStart']), mutateBug: 'resumeCancelsOwnPause', expect: 'Inv_NoAutoDispatchAfterHalt' },
   { run: queue(['addB', 'reorder']), mutateBug: 'scheduleIgnoresPausing', expect: 'Inv_NoAutoDispatchAfterHalt' },
 
   // ---- message-user-answers
@@ -131,10 +161,13 @@ const mutations = [
   { run: answers('parallel-ooo'), mutateBug: 'orderByExecEnd', expect: 'Inv_AnswerOnceInRecordOrder' },
   { run: answers('invalid-results'), mutateBug: 'allowWhitespaceAnswer', expect: 'Inv_AnswerOnceInRecordOrder' },
   { run: answers('mixed-final'), mutateBug: 'summaryOnlyLastAnswer', expect: 'Inv_AnswerOnceInRecordOrder' },
-  { run: answers('ab-steer-midturn'), mutateBug: 'steerKeepsAnswerTarget', expect: 'Inv_AnswerOnceInRecordOrder' },
-  { run: answers('ab-steer-stop'), mutateBug: 'mergeAcrossUser', expect: 'Inv_AnswerOnceInRecordOrder' },
-  { run: answers('join-after-steer'), mutateBug: 'joinKeepsAnswerTarget', expect: 'Inv_AnswerOnceInRecordOrder' },
-  { run: answers('steer-then-user'), mutateBug: 'userSplitUsesAnswerTarget', expect: 'Inv_AnswerOnceInRecordOrder' },
+  // Since d5eb8a3 a steer after message_user starts the next turn, so a merge target a user message must end is a visual's.
+  { run: answers('visual-steer-midturn'), mutateBug: 'steerKeepsAnswerTarget', expect: 'Inv_AnswerOnceInRecordOrder' },
+  { run: answers('visual-then-user'), mutateBug: 'mergeAcrossUser', expect: 'Inv_AnswerOnceInRecordOrder' },
+  { run: answers('visual-join-after-steer'), mutateBug: 'joinKeepsAnswerTarget', expect: 'Inv_AnswerOnceInRecordOrder' },
+  { run: answers('visual-then-user'), mutateBug: 'userSplitUsesAnswerTarget', expect: 'Inv_AnswerOnceInRecordOrder' },
+  { run: answers('ab-steer-midturn'), mutateBug: 'steerAfterAnswerStaysInTurn', expect: 'Inv_AnswersUnfolded' },
+  { run: answers('steer-then-user'), mutateBug: 'steerAfterAnswerStaysInTurn', expect: 'Inv_AnswerOnceInRecordOrder' },
 
   // ---- join-external
   { run: join('same-chunk'), mutateBug: 'joinDropsPostWatermark', expect: 'Inv_JoinNoGapOrReplay' },
@@ -167,7 +200,12 @@ const mutations = [
 
 let failed = false;
 
-console.log(`--- FORMAL VERIFICATION (sync commit: ${SYNC_COMMIT}) ---`);
+const hash = sourceHash();
+console.log(`--- FORMAL VERIFICATION (sources ${hash}) ---`);
+if (hash !== SYNC) {
+  failed = true;
+  console.log(`DRIFT: ${SOURCES.join(', ')} changed since the models were checked against them (${SYNC || 'never'}). Bring the models up to date, then set SYNC in sync.mjs to ${hash}.`);
+}
 const baseline = new Map(); // run name -> Set of violated invariants
 for (const { run, known = {} } of runs) {
   const res = run();
