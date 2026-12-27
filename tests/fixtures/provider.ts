@@ -27,17 +27,33 @@ export default function (pi) {
   // Like an extension that finishes work as Pi settles, a reply to "settle-slow" keeps Pi settling for 1.5 seconds.
   let slowSettle = false;
   pi.on('agent_settled', async () => { if (slowSettle) { slowSettle = false; await new Promise(resolve => setTimeout(resolve, 1500)); } });
+  // Like pi-tape's `tape compact`, a reply to "compact-after" (or a prompt ending in "then-compact") compacts as Pi settles, and the compaction takes 3 seconds.
+  let compactAfter = false, slowCompact = false;
+  pi.on('agent_settled', async (_event, ctx) => {
+    if (!compactAfter) return;
+    compactAfter = false; slowCompact = true;
+    await new Promise(done => ctx.compact({ onComplete: done, onError: done }));
+  });
   // A message from the App still holds its mark here (src/via.mjs).
-  pi.on('input', event => { if (event.text.replace(/ \u2063\u200b\u2063\u200b\u2063$/, '') === 'settle-slow') slowSettle = true; });
+  pi.on('input', event => {
+    const text = event.text.replace(/ \u2063\u200b\u2063\u200b\u2063$/, '');
+    if (text === 'settle-slow') slowSettle = true;
+    if (text === 'compact-after' || text.endsWith(' then-compact')) compactAfter = true;
+  });
   // Children outlive this Pi process, which Remote releases after each turn.
   const childrenFile = process.env.FIXTURE_CALLS + '.children.json';
   const children = new Map(existsSync(childrenFile) ? JSON.parse(readFileSync(childrenFile, 'utf8')) : []);
   pi.on('tool_call', async (event, ctx) => {
     if (event.toolName === 'write' && event.input.path === 'blocked.txt' && !(await ctx.ui.confirm('Fixture permission', 'Allow write?'))) return { block: true, reason: 'Fixture write denied' };
   });
-  pi.on('session_before_compact', async event => ({ compaction: {
+  // So does any compaction of a session where the user said "compact-slowly", in whichever Pi process runs it.
+  pi.on('session_before_compact', async (event, ctx) => {
+    const asked = ctx.sessionManager.getBranch().some(e => e.type === 'message' && e.message.role === 'user' && text(e.message.content).replace(/ \u2063\u200b\u2063\u200b\u2063$/, '') === 'compact-slowly');
+    if (slowCompact || asked) { slowCompact = false; await new Promise(resolve => setTimeout(resolve, 3000)); }
+    return { compaction: {
     summary: 'Fixture compaction', firstKeptEntryId: event.preparation.firstKeptEntryId, tokensBefore: event.preparation.tokensBefore,
-  } }));
+  } };
+  });
   pi.registerTool({ name: 'mcp__fixture__lookup', label: 'Fixture lookup', description: 'Fixture MCP result',
     parameters: { type: 'object', properties: {} },
     async execute() { return { content: [{ type: 'text', text: 'lookup result' }], details: { server: 'fixture-server', tool: 'lookup-original' } }; },

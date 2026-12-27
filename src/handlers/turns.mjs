@@ -26,6 +26,12 @@ function normalizeTurnParams(p) {
   return { ...p, model: s.model ?? p.model, effort: s.reasoning_effort ?? p.effort, collaborationMode: undefined };
 }
 
+// Native Codex refuses a steer into a compacting turn this way, and the App then keeps the message and sends it once the
+// turn ends. Pi, compacting while idle, refuses a prompt or holds it until it is done, as pi-tape compacting while it
+// settles makes it; a steer it takes while it runs waits in its queue as usual.
+const compactTurn = () => invalidRequest('cannot steer a compact turn', { misalignment: null, message: 'cannot steer a compact turn', codexErrorInfo: { activeTurnNotSteerable: { turnKind: 'compact' } }, additionalDetails: null });
+const compactingFor = active => active.kind === 'compaction' || (active.rpc.state.isCompacting && !active.rpc.state.isStreaming);
+
 export const turnsHandlers = {
   async 'turn/start'(p, emit) { return { turn: await this.startTurn(p, emit) }; },
 
@@ -46,7 +52,7 @@ export const turnsHandlers = {
       }
       throw Object.assign(invalidRequest(`expected active turn id \`${p.expectedTurnId}\` but found \`${active.turn.id}\``), { reason: retried ? 'turn-mismatch-retry' : 'turn-mismatch' });
     }
-    if (active.kind === 'compaction') throw invalidRequest('cannot steer a compact turn', { misalignment: null, message: 'cannot steer a compact turn', codexErrorInfo: { activeTurnNotSteerable: { turnKind: 'compact' } }, additionalDetails: null });
+    if (compactingFor(active)) throw compactTurn();
     if (active.kind) throw invalidRequest('no active turn to steer');
     this.subscribe(p.threadId, emit);
     const prompt = inputPrompt(p.input, this.attachments, emit);
@@ -58,6 +64,9 @@ export const turnsHandlers = {
       if (!await active.acceptance) throw invalid('The initial prompt was not accepted.');
       const hasPendingSteer = () => active.users.slice(active.observedUsers ?? 0).some(u => u.steer && u.committed);
       if (active.interrupted || active.interruptRequested || active.finished || active.split || this.active.get(p.threadId) !== active) throw invalidRequest('no active turn to steer');
+      // As in steerIntoActive, events can still say it streams.
+      if (active.rpc.state.isCompacting) await active.rpc.refresh();
+      if (compactingFor(active)) throw compactTurn();
       if (active.hasAnswer && !hasPendingSteer()) {
         await this.closeAnsweredTurnForStart(active);
         throw invalidRequest('no active turn to steer');
@@ -66,6 +75,7 @@ export const turnsHandlers = {
       const ext = cmd !== undefined && (await active.rpc.request('get_commands')).commands.some(c => c.source === 'extension' && c.name === cmd);
       await active.rpc.refresh();
       if (active.interrupted || active.interruptRequested || active.finished || active.split || this.active.get(p.threadId) !== active) throw invalidRequest('no active turn to steer');
+      if (compactingFor(active)) throw compactTurn();
       if (active.hasAnswer && !hasPendingSteer()) {
         await this.closeAnsweredTurnForStart(active);
         throw invalidRequest('no active turn to steer');
@@ -75,7 +85,8 @@ export const turnsHandlers = {
       active.users.push(user);
       try {
         const sent = remotePrompt(active.rpc, prompt);
-        const res = idlePrompt ? await active.rpc.request('prompt', { ...sent, streamingBehavior: 'steer' }) : await active.rpc.request('steer', sent);
+        // Pi may start compacting after the state was read: it then refuses the prompt.
+        const res = idlePrompt ? await active.rpc.request('prompt', { ...sent, streamingBehavior: 'steer' }).catch(e => { throw /^Cannot submit a prompt while compaction is in progress/.test(e.message) ? compactTurn() : e; }) : await active.rpc.request('steer', sent);
         const target = owner();
         if (res?.disposition === 'handled' && (target.imageRejection || active.imageRejection)) {
           const msg = target.imageRejection || active.imageRejection;
@@ -313,6 +324,10 @@ export const turnsMethods = {
   /** Gives the user's input to the thread's active turn as a steer, after a turn that is ending ends; undefined once none is active. */
   async steerIntoActive(p, emit, effort) {
     for (let active; (active = this.active.get(p.threadId));) {
+      // Pi relays agent_settled only after its hooks, so while one compacts the events still say it streams.
+      if (active.rpc.state.isCompacting) await active.rpc.refresh();
+      if (this.active.get(p.threadId) !== active) continue;
+      if (compactingFor(active)) throw compactTurn();
       if (active.kind) throw invalid('Thread is already running. Use turn/steer.');
       // One that is ending ends first, as it may fold or show; a stop the user asked for, too.
       // It may not end, as when its stop failed: then this goes, so as not to hold the thread up.
