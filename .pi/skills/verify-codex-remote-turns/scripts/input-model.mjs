@@ -88,8 +88,10 @@ function completeTurn(n) {
 }
 
 // The bubbles of U the App draws.
+// A steer is a steering item in the turn its response named, which a user item of the same message in that turn
+// replaces; one in another turn the App, outside its durable host, draws as well.
 function bubbles(app) {
-  if (app.steered) return 1;
+  if (app.steered) return 1 + (app.userIn && app.userIn !== app.steered ? 1 : 0);
   let count = 0;
   for (const t of Object.values(app.turns)) {
     if (t.cid === 'U') count++;
@@ -138,17 +140,21 @@ export function runInputModel({ capable = true, extBudget = 2, interrupt = false
         notifyTurn(n, { content: n.active.id });
       });
     }
+    // What Pi says or does next, after a steer it took after message_user answered, opens the next turn (nextTurn()).
+    const opening = (n) => { if (!n.active.opensNext) return; completeTurn(n); newTurn(n, { deferred: capable }); };
     // An item of its own, as a tool call: it shows a turn waiting to show no sooner.
-    if (pi.run && !pi.prompted && active && !active.item && !active.intr && !active.finishing) {
-      step(`Pi: a tool item${active.awaiting ? ` (in ${active.awaiting}, which steerSplits keeps open)` : ''}`, (n) => {
+    if (pi.run && !pi.prompted && active && (!active.item || active.opensNext) && !active.intr && !active.finishing) {
+      step(`Pi: a tool item${active.awaiting ? ` (in ${active.awaiting}, which steerSplits keeps open)` : active.opensNext ? ' -> nextTurn()' : ''}`, (n) => {
+        opening(n);
         n.active.item = true;
         if (n.active.awaiting) return notify(n, { content: n.active.awaiting });
         notifyTurn(n, { content: n.active.id });
       });
     }
-    if (pi.run && !pi.prompted && active && !active.hasAnswer && !active.splitSaid && !active.intr && !active.finishing) {
-      step(`Pi: message_user answers${active.awaiting ? ` (in ${active.awaiting}, which steerSplits keeps open)` : ' -> showTurn()'}`, (n) => {
+    if (pi.run && !pi.prompted && active && (!active.hasAnswer || active.opensNext) && !active.splitSaid && !active.intr && !active.finishing) {
+      step(`Pi: message_user answers${active.awaiting ? ` (in ${active.awaiting}, which steerSplits keeps open)` : active.opensNext ? ' -> nextTurn(), showTurn()' : ' -> showTurn()'}`, (n) => {
         if (n.active.awaiting) { n.active.splitSaid = true; return notify(n, { content: n.active.awaiting }); }
+        opening(n);
         n.active.hasAnswer = true;
         showTurn(n);
         notifyTurn(n, { content: n.active.id });
@@ -162,11 +168,15 @@ export function runInputModel({ capable = true, extBudget = 2, interrupt = false
         if (n.steerSplit && !n.active) n.steerSplit = false;
         if (!n.active) newTurn(n, { deferred: false });
         else if (n.active.awaiting) n.active.awaiting = null;
-        else if (n.active.hasAnswer) {
-          // nextTurn(): the answered turn completes; the user message shows in the next one.
+        else if (n.active.hasAnswer && mutateBug === 'steerAfterAnswerStartsNextTurn') {
+          // d5eb8a3: the answered turn completed, and the user message showed in the next one.
           completeTurn(n);
           newTurn(n, { deferred: false });
-        } else showTurn(n);
+        } else {
+          // A steer taken after message_user answered stays in its turn; what follows opens the next.
+          if (n.active.hasAnswer) n.active.opensNext = true;
+          showTurn(n);
+        }
         n.shown.push(n.active.id);
         notifyTurn(n, { user: n.active.id });
       });
@@ -224,7 +234,7 @@ export function runInputModel({ capable = true, extBudget = 2, interrupt = false
           // turn/start: the optimistic turn merges into the turn named, which takes its params; a steer is a steering item.
           // rf() finds the optimistic turn only while no turn/started took it.
           if (n.sub === 'start') { const id = mutateBug === 'responseNamesNewId' ? `${msg.turn}*` : msg.turn; n.view = id; turn(id); if (!n.app.bound) n.app.turns[id].cid = 'U'; }
-          else n.app.steered = true;
+          else n.app.steered = msg.turn;
           n.respTurn = msg.turn;
           n.sub = 'ok';
         } else if (n.sub === 'steer' && msg.found && !n.retried) {

@@ -4,7 +4,7 @@ import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings,
 import { appItem } from './mcp-apps.mjs';
 import { canFoldQuietTurn, quietHost, summaryAnswers, turnView, shows } from '../pages.mjs';
 import { remotePrompt } from '../via.mjs';
-import { activeBranch, runningAgents, sessionAgents, sessionSettings } from '../history.mjs';
+import { activeBranch, opensTurn, runningAgents, saysNothing, sessionAgents, sessionSettings } from '../history.mjs';
 
 // As Pi counts a model answer's context, and Codex an answer's tokens, with the cached input in the input.
 const contextTokens = u => u ? u.totalTokens || u.input + u.output + u.cacheRead + u.cacheWrite : 0;
@@ -62,7 +62,8 @@ export const turnsHandlers = {
     const drop = () => { for (let t = active; t; t = t.next) { const i = t.users.indexOf(user); if (i >= 0) t.users.splice(i, 1); } };
     const steering = active.inputs.then(async () => {
       if (!await active.acceptance) throw invalid('The initial prompt was not accepted.');
-      const hasPendingSteer = () => active.users.slice(active.observedUsers ?? 0).some(u => u.steer && u.committed);
+      // One Pi took after message_user answered still waits for what opens the next turn, which would leave its answer here.
+      const hasPendingSteer = () => active.opensNext || active.users.slice(active.observedUsers ?? 0).some(u => u.steer && u.committed);
       if (active.interrupted || active.interruptRequested || active.finished || active.split || this.active.get(p.threadId) !== active) throw invalidRequest('no active turn to steer');
       // As in steerIntoActive, events can still say it streams.
       if (active.rpc.state.isCompacting) await active.rpc.refresh();
@@ -136,16 +137,30 @@ export const turnsHandlers = {
       if (!active) { if (!this.loaded.has(p.threadId)) throw invalidRequest('no active turn to interrupt'); await this.queuePause(p.threadId); return {}; }
     } else if (!active) throw invalidRequest('no active turn to interrupt');
     else if (active.turn.id !== p.turnId) throw invalidRequest(`expected active turn id ${p.turnId} but found ${active.turn.id}`);
-    await this.queuePause(p.threadId);
+    // Asked for before the pause is saved, so that a message Pi starts meanwhile waits to say something before it opens a
+    // next turn (event()).
+    const asked = active.interruptRequested;
     active.interruptRequested = true;
+    try { await this.queuePause(p.threadId); } catch (e) {
+      if (!asked && !active.stopping) for (let t = active; t; t = t.split && t.next?.opensWithoutUser ? t.next : undefined) t.interruptRequested = false;
+      throw e;
+    }
     await (active.stopping ||= (async () => {
       await active.acceptance; await active.inputs;
-      if (active.finished || active.split) return;
-      if (active.shells?.length) await active.rpc.request('abort_bash');
-      const terminal = active.stopReason != null && !['toolUse', 'pending', 'aborted'].includes(active.stopReason);
-      const busy = active.rpc.state.isStreaming || active.rpc.state.isCompacting || Boolean(active.shells?.length);
-      if (!terminal && !active.error && (busy || (!active.external && active.stopReason == null))) active.interrupted = true;
-      if (busy) await active.rpc.request('abort');
+      // What Pi said after a steer it kept may have opened the next turn meanwhile: the stop is for that one.
+      let t = active;
+      while (t.split && t.next?.opensWithoutUser) { t = t.next; t.interruptRequested = true; }
+      if (t.finished || t.split) return;
+      if (t.shells?.length) await t.rpc.request('abort_bash');
+      const terminal = t.stopReason != null && !['toolUse', 'pending', 'aborted'].includes(t.stopReason);
+      const busy = t.rpc.state.isStreaming || t.rpc.state.isCompacting || Boolean(t.shells?.length);
+      if (!terminal && !t.error && (busy || (!t.external && t.stopReason == null))) t.interrupted = true;
+      try {
+        if (busy) await t.rpc.request('abort');
+      } finally {
+        // What Pi said before it stopped, or went on to say, opened the next turn: this one completed, and the stop is that one's.
+        if (t.split && t.next?.opensWithoutUser) { t.interrupted = false; for (let n = t.next; n; n = n.split && n.next?.opensWithoutUser ? n.next : undefined) n.interruptRequested = true; }
+      }
     })());
     return {};
   },
@@ -447,7 +462,7 @@ export const turnsMethods = {
 
   reconcileEntries(active, entries) {
     if (!active.priorEntries || active.finished || (active.split && !active.endEntries)) return false;
-    let changed = false, ui = 0, mi = 0, si = 0, ni = 0, started = !active.steeredStart, skip = active.preSendUsers ?? 0;
+    let changed = false, ui = 0, mi = 0, si = 0, ni = 0, started = !active.steeredStart, skip = active.preSendUsers ?? 0, opened = !active.opensWithoutUser;
     const map = (id, v) => {
       const prev = this.meta.entries[id];
       if (prev?.turnId && v.turnId && prev.turnId !== v.turnId) return;
@@ -463,11 +478,14 @@ export const turnsMethods = {
         started = true;
       }
       if (e.type === 'custom_message' && e.display) {
+        opened = true;
         const n = active.notices?.[ni++];
         if (n) map(e.id, { itemId: n.id, turnId: active.turn.id, ...(n.steer || this.meta.entries[e.id]?.steer ? { steer: true } : {}) });
         for (const id of n?.ids ?? []) if (id !== n.id) map(e.id + id.slice(n.id.length), { itemId: id });
       }
       if (e.type !== 'message') continue;
+      // A turn a steer's answer opened, with no user message, starts at its first message, which history splits at.
+      if (!opened) { opened = true; if (e.message.role !== 'user' && e.message.role !== 'bashExecution') map(e.id, { turnId: active.turn.id }); }
       if (e.message.role === 'user') { const u = (active.users[ui++] ??= { clientId: null }); u.itemId ??= e.id; map(e.id, { turnId: active.turn.id, clientId: u.clientId, itemId: u.itemId, ...(u.textElements && { textElements: u.textElements }), ...(u.steer ? { steer: true } : {}) }); }
       else if (e.message.role === 'assistant') for (const [i, item] of active.messages[mi++] ?? []) map(`${e.id}:${i}`, { itemId: item.id });
       else if (e.message.role === 'bashExecution') { const s = active.shells?.[si++]; if (s) map(e.id, active.kind === 'shell' ? { itemId: s.id, turnId: active.turn.id } : { itemId: s.id }); }
@@ -669,8 +687,12 @@ export const turnsMethods = {
           const id = this.meta.entries[item.id]?.itemId;
           return id && id !== item.id ? { ...item, id } : item;
         };
+        // A steer Pi took after message_user answered, with nothing after it yet, waits for what opens the next turn.
+        let steerLast = false;
         for (const part of parts) {
           for (const raw of part.items) {
+            // A compaction opens no turn.
+            if (raw.type !== 'contextCompaction') steerLast = raw.type === 'userMessage' && active.hasAnswer && Boolean(this.meta.entries[raw.id]?.steer);
             if (raw.type === 'userMessage') { active.answerItem = undefined; continue; }
             // An MCP App it showed stays in the turn, as its answers do.
             if (raw.type === 'mcpToolCall' && raw.mcpAppUi) { const item = remap(raw); active.started.add(item.id); active.turn.items.push(item); active.completed.add(item.id); continue; }
@@ -685,6 +707,7 @@ export const turnsMethods = {
             }
           }
         }
+        if (steerLast) active.opensNext = true;
         // Restore items and running tools for both deferred and visible joins so in-flight tools still complete.
         for (const raw of native?.items ?? []) {
           const item = remap(raw);
@@ -756,11 +779,25 @@ export const turnsMethods = {
     }
   },
 
-  nextTurn(active) {
+  /** Maps the entries `active` has so far, once Pi has written those it ended. */
+  recordEntriesSoon(active) {
+    active.inputs = active.inputs.then(async () => {
+      if (active.finished || active.split) return;
+      if (this.reconcileEntries(active, (await this.rpcEntries(active.rpc)).entries)) {
+        // Saved again when the turn ends, should this fail, or something change after it was written.
+        const mark = active.metaDirty = {};
+        await this.saveMetadata();
+        if (active.metaDirty === mark) active.metaDirty = false;
+      }
+    }).catch(() => {});
+  },
+
+  /** `ended`: the messages Pi ended that belong to the next turn already. */
+  nextTurn(active, ended = 1) {
     const users = active.users.splice(active.observedUsers ?? 0), { id } = active.rpc;
     active.split = true;
     if (!this.turnHolds.has(id)) this.turnHolds.set(id, { turns: [{ id: active.turn.id }], pending: [] });
-    const next = Object.assign(this.startExternalTurn(active.rpc, 1), { users, external: active.external });
+    const next = Object.assign(this.startExternalTurn(active.rpc, ended), { users, external: active.external });
     active.next = next;
     const nextPrior = next.inputs;
     const closing = (async () => {
@@ -777,6 +814,8 @@ export const turnsMethods = {
         await this.saveMetadata().catch(e => { active.error ??= e.message; });
       }
       active.foldInto = await this.quietTarget(active).catch(() => undefined);
+      // A stop underway decides whether it ended interrupted.
+      await active.stopping?.catch(() => {});
       this.finishNotification(active, true);
     })();
     next.inputs = closing.catch(() => {});
@@ -996,11 +1035,24 @@ export const turnsMethods = {
       active.compactionItem = this.startItem(active, { type: 'contextCompaction', id: randomUUID() });
       return;
     }
+    // A steer Pi took after message_user answered stays in its turn, where the App shows it as sent; what Pi says or does
+    // next opens the next turn, so the answer above it stays unfolded: from its start, its first update when Remote joined
+    // after that, or its end. Once a stop is asked for, a message opens it only if it says something, as history has it.
+    if (active.opensNext && !active.kind && ['message_start', 'message_update', 'message_end'].includes(event.type)
+      && (event.type === 'message_update' || opensTurn(event.message))
+      && !(event.type === 'message_start' && event.message.role === 'assistant' && (active.interruptRequested || active.interrupted))
+      && !(event.type === 'message_end' && saysNothing(event.message))) {
+      active.opensNext = false;
+      // It completed: history, until the message that opens the next turn is there, ends with it.
+      if (!active.error) { (this.meta.completedTurns ??= {})[active.turn.id] = true; active.metaDirty = true; }
+      active = Object.assign(this.nextTurn(active, event.type === 'message_end' ? 1 : 0), { opensWithoutUser: true, interruptRequested: active.interruptRequested });
+    }
+    // Where the next turn starts, and the steer's place, are recorded at once, as a join after a restart reads them.
+    if (event.type === 'message_end' && active.opensWithoutUser && !active.openingRecorded) { active.openingRecorded = true; this.recordEntriesSoon(active); }
     let steerNotice = false;
     if (!active.kind && event.type === 'message_end') {
       const nextUser = active.users[active.observedUsers ?? 0];
-      // A steer stays in its turn, unless message_user answered before Pi took it: then it starts the next, after that answer.
-      if (event.message.role === 'user' && nextUser?.steer && !active.hasAnswer) active.answered = false;
+      if (event.message.role === 'user' && nextUser?.steer) { active.answered = false; if (active.hasAnswer) { active.opensNext = true; this.recordEntriesSoon(active); } }
       else if (event.message.role === 'user' && active.hasAnswer) active = this.nextTurn(active);
       else if (active.answered) {
         if (event.message.role === 'custom' && event.message.display && active.users.slice(active.observedUsers ?? 0).some(u => u.steer && u.committed)) {

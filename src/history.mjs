@@ -328,6 +328,11 @@ export function runningAgents(entries) {
 
 export const projectTurns = (entries, options) => projectHistory(entries, options).turns;
 
+/** Whether a message Pi says after a steer it took once message_user answered opens the next turn: what shows does. */
+export function opensTurn(msg) { return ['assistant', 'toolResult'].includes(msg.role) || (msg.role === 'custom' && Boolean(msg.display)); }
+/** A message a stop ended before it said anything, which opens nothing. */
+export function saysNothing(msg) { return msg.role === 'assistant' && msg.stopReason === 'aborted' && !msg.content?.length; }
+
 export function projectHistory(entries, { leafId, clientIds = {}, entryMappings = {}, cwd = '', senderThreadId, mcpApps = false, imageMapper = b => ({ type: 'image', url: `data:${b.mimeType};base64,${b.data}` }), previous } = {}) {
   const prevLen = previous?.branch?.length ?? 0;
   const linearAppend = Boolean(previous?.linear && leafId === undefined && prevLen > 0 && entries.length >= prevLen && entries[0] === previous.branch[0] && entries[prevLen - 1] === previous.branch[prevLen - 1] && isLinearTail(entries, prevLen));
@@ -345,6 +350,8 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
   const turns = resume ? previous.turns.slice(0, previous.frozen) : [], tools = new Map();
   const inputs = resume ? previous.inputs : new Map(), answers = resume ? previous.answers : new Set();
   let start = resume ? previous.start : 0, turn, ended = false, answered = false, notices = false, answerItem, hasAnswer = false;
+  // `opensNext`: a steer stayed in a turn that had answered through message_user; what follows it opens the next turn.
+  let opensNext = false;
   // Whether the turn of the part that starts at `start` had answered before it, which a read that resumes there carries.
   let startHasAnswer = resume ? previous.startHasAnswer : false;
   const loadout = resume && previous.loadout ? previous.loadout.clone() : messageUserLoadout();
@@ -365,20 +372,25 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
     const visibleCustom = entry.type === 'custom_message' && entry.display, notice = visibleCustom || (role === 'custom' && msg.display !== false);
     if (!msg && !visibleCustom && entry.type !== 'compaction' && entry.type !== 'branch_summary') continue;
     const mapping = entryMappings[entry.id], curTurnId = turn ? turnOf(turn.id) : undefined;
-    // A steer keeps the turn its mapping names: the one it steered, or the next, where live put one Pi took after
-    // message_user answered.
-    const newTurn = (role === 'user' && (ended || notices || (hasAnswer && !(mapping?.steer && (!mapping.turnId || mapping.turnId === curTurnId))))) || (notice && ended) || !turn
-      || ((role === 'user' || notice) && mapping?.turnId && mapping.turnId !== curTurnId)
+    // A steer keeps the turn its mapping names: the one it steered, or, in sessions recorded so before, the next, where live
+    // put one Pi took after message_user answered. Now such a steer stays, and the first message after it opens the next
+    // turn, as live: any but a user message, or a stop asked for before Pi said anything.
+    const opening = opensNext && ((msg && opensTurn(msg) && !saysNothing(msg)) || visibleCustom);
+    const newTurn = (role === 'user' && (ended || notices || (hasAnswer && !(mapping?.steer && (!mapping.turnId || mapping.turnId === curTurnId))))) || (notice && ended) || !turn || opening
+      || ((role === 'user' || notice || role === 'assistant') && mapping?.turnId && mapping.turnId !== curTurnId)
       || (role === 'bashExecution' && !(mapping && !mapping.turnId))
       || (entry.type === 'compaction' && mapping?.turnId && (mapping.compactionTurn || mapping.turnId !== curTurnId));
     if (newTurn) {
       if ((turn && !shown(turn) && answers.delete(turn.id))
         || (role === 'user' && hasAnswer && !mapping?.steer)
-        || (answered && (notice || role === 'user') && !mapping?.steer)) answers.add(entry.id);
-      if (turn?.status === 'inProgress' && hasAnswer && role === 'user') turn.status = 'completed';
+        || (answered && (notice || role === 'user') && !mapping?.steer)
+        || opening) answers.add(entry.id);
+      // A turn that answered ends where the next starts: at a user message, or after a steer it kept.
+      if (turn?.status === 'inProgress' && hasAnswer && (role === 'user' || opening || role === 'assistant')) turn.status = 'completed';
+      opensNext = false;
       // A steer after a stop opens a part that mergeTurns joins to the same turn, which still answered.
       const sameTurn = Boolean(mapping?.steer && mapping.turnId && mapping.turnId === curTurnId);
-      ended = role !== 'user' && !notice; answered = false; notices = notice; answerItem = undefined;
+      ended = role !== 'user' && !notice && !opening; answered = false; notices = notice; answerItem = undefined;
       hasAnswer = startHasAnswer = turn ? hasAnswer && sameTurn : startHasAnswer;
       if (shown(turn)) turns.push(turn);
       start = i; startLoadout = loadout.clone(); tools.clear();
@@ -390,6 +402,7 @@ export function projectHistory(entries, { leafId, clientIds = {}, entryMappings 
       // As the App sent it: its text elements show what a visualization sent in its place.
       const content = userContent(msg.content, imageMapper), els = mapping?.textElements, first = content.find(c => c.type === 'text');
       if (els && first) first.text_elements = els;
+      opensNext = Boolean(mapping?.steer && hasAnswer);
       turn.items.push({ type: 'userMessage', id: entry.id, clientId: clientIds[entry.id] ?? msg.clientId ?? null, content });
     } else if (role === 'assistant') {
       const lastText = (msg.content ?? []).findLastIndex(b => b.type === 'text');

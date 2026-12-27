@@ -72,7 +72,7 @@ function initialState(steers = STEERS) {
     intr: 'idle',
     live: [], // item/completed for user items, { started }, and { done } for turn/completed
     meta: {}, // this.meta.entries: entryId -> { turn, cid, itemId, steer }
-    ghost: { abortSent: false, steerAfterAbort: false, writeAfterDone: false, t2BeforeT1Done: false, fallbackRejectedAsBusy: false, steerSentAfterAnswer: false, steerAfterAnswer: {} },
+    ghost: { abortSent: false, steerAfterAbort: false, writeAfterDone: false, t2BeforeT1Done: false, fallbackRejectedAsBusy: false, steerSentAfterAnswer: false, opened: false, movedAtOpening: [] },
   };
 }
 
@@ -131,9 +131,6 @@ function finishNotification(n, split = false) {
 // Remote event() for message_end of a user message.
 function onUserMessage(n, entryId, opts) {
   const { t, t2 } = n;
-  // Ghost: a steer Pi takes after T1 answered through message_user belongs to the next turn (d5eb8a3).
-  const src = n.pi.entries.find((e) => e.id === entryId)?.src;
-  if (STEERS.includes(src) && t.answeredTruth) n.ghost.steerAfterAnswer[src] = true;
   if (n.activeTurn === 'T2') {
     if (t2.awaitingSteerUser) {
       if (!t2.sent && opts.mutateBug !== 'awaitingSteerUserClaimsForeignUser') return;
@@ -154,11 +151,11 @@ function onUserMessage(n, entryId, opts) {
     n.meta[entryId] ??= { turn, cid: null, itemId: `L${entryId}`, steer: false };
     return;
   }
-  // event() (turns.mjs): a steer stays in its turn unless message_user answered before Pi took it (active.hasAnswer);
-  // then, or after any answer for other input, nextTurn().
+  // event() (turns.mjs): a steer stays in its turn; taken after message_user answered (active.hasAnswer), what Pi says
+  // next opens the next turn (opensNext). After any answer, other input calls nextTurn(). (d5eb8a3 split at the steer.)
   const next = t.users[t.observed];
-  const stays = next?.steer && (!t.answerItem || opts.mutateBug === 'steerAfterAnswerStaysInTurn') && opts.mutateBug !== 'lateSteerStartsNextTurn';
-  if (stays) t.answered = false;
+  const stays = next?.steer && !(t.answerItem && opts.mutateBug === 'steerAfterAnswerStartsNextTurn') && opts.mutateBug !== 'lateSteerStartsNextTurn';
+  if (stays) { t.answered = false; if (t.answerItem && opts.mutateBug !== 'steerAfterAnswerStaysInTurn') t.opensNext = true; }
   else if (t.answerItem || t.answered) {
     {
       // nextTurn(): T1 splits, bounded by entries before this new user entry.
@@ -181,8 +178,8 @@ function onUserMessage(n, entryId, opts) {
   }
   const index = t.observed;
   t.observed = index + 1;
-  // event() clears the merge target (active.answerItem) here, but `t.answerItem` models active.hasAnswer. Since d5eb8a3 no
-  // user message stays in a turn that answered, so clearing it here would change nothing.
+  // event() clears the merge target (active.answerItem) here, but `t.answerItem` models active.hasAnswer, which a steer
+  // kept after an answer leaves set: what Pi says next opens the next turn (opening()).
   const user = (t.users[index] ??= { k: null, steer: false, itemId: null });
   user.itemId ??= `L${entryId}`;
   complete(n, { turn: 'T1', entry: entryId, itemId: user.itemId, cid: user.k ? CID[user.k] : null });
@@ -195,7 +192,25 @@ function piMessage(n, role, src, opts) {
   if (role === 'user') onUserMessage(n, id, opts);
 }
 
-function onAssistant(n, stopReason) {
+// nextTurn() at what Pi says after a steer it took after message_user answered: T1 completes with the steer, T2 starts.
+function opening(n, opts) {
+  const { t, t2 } = n;
+  if (!t.opensNext || n.activeTurn !== 'T1' || t.finished || t.split) return;
+  t.opensNext = false;
+  t2.exists = true;
+  t2.users = t.users.splice(t.observed);
+  // Ghost: steers still to come move with it (F13), which the next invariant reports apart.
+  n.ghost.movedAtOpening = t2.users.filter((u) => u.steer && u.k).map((u) => u.k);
+  t.split = true;
+  t.endEntries = n.pi.entries.map((e) => e.id);
+  n.activeTurn = 'T2';
+  n.ghost.opened = true;
+  recordUsers(n, opts);
+  finishNotification(n, true);
+}
+
+function onAssistant(n, stopReason, opts = {}) {
+  opening(n, opts);
   piMessage(n, 'assistant', null, {});
   const { t } = n;
   if (!t.exists || t.finished || n.activeTurn !== 'T1') return;
@@ -228,16 +243,19 @@ function dropInitial(n) {
 const canSteer = (n) =>
   n.t.exists && !n.t.interrupted && !n.t.interruptRequested && !n.t.finished && !n.t.split && n.activeTurn === 'T1';
 
+// One Pi took after message_user answered, still waiting for what opens the next turn, counts too.
 const hasPendingSteer = (n) =>
-  n.t.users.slice(n.t.observed).some((u) => u.steer && u.committed);
+  n.t.opensNext || n.t.users.slice(n.t.observed).some((u) => u.steer && u.committed);
 
-export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled = true, gateSplit = false, answerSplit = false } = {}) {
+// steeringAll: Pi takes every queued steer at once (its steeringMode "all"), not one at each boundary.
+export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled = true, gateSplit = false, answerSplit = false, steeringAll = false } = {}) {
   const opts = { mutateBug };
   const tag = [
     steers.length < STEERS.length ? `${steers.length} steer` : null,
     !startHandled ? 'prompt-only' : null,
     gateSplit ? 'gate-split' : null,
     answerSplit ? 'answer-split' : null,
+    steeringAll ? 'steering all' : null,
   ].filter(Boolean).join(', ');
   return explore({
     name: `turn-steer${tag ? ` [${tag}]` : ''}${mutateBug ? ` (mutation: ${mutateBug})` : ''}`,
@@ -537,13 +555,15 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
       if (pi.run) {
         if (pi.phase === 'start') step(`Pi: message_end user (${pi.promptSrc === 'P' ? 'prompt' : `prompt-steer ${CID[pi.promptSrc]}`})`, (n) => { piMessage(n, 'user', n.pi.promptSrc, opts); n.pi.promptSrc = null; n.pi.phase = 'think'; });
         if (pi.phase === 'think') {
-          if (pi.tools < MAX_TOOL_USE) step('Pi: message_end assistant (toolUse)', (n) => { onAssistant(n, 'toolUse'); n.pi.tools++; n.pi.phase = 'tool'; });
-          step('Pi: message_end assistant (stop)', (n) => { onAssistant(n, 'stop'); n.pi.phase = 'answered'; });
+          // A steer Pi takes gets a model request of its own, which may call tools again.
+          if (pi.tools < MAX_TOOL_USE + (pi.steersTaken ?? 0)) step('Pi: message_end assistant (toolUse)', (n) => { onAssistant(n, 'toolUse', opts); n.pi.tools++; n.pi.phase = 'tool'; });
+          step('Pi: message_end assistant (stop)', (n) => { onAssistant(n, 'stop', opts); n.pi.phase = 'answered'; });
         }
         // message_user answers, the second only after a user message shown since the first: each recorded live in the turn
         // that is active, as the App shows it.
         if (answerSplit && pi.phase === 'tool' && s.activeTurn && t.answers < 2 && (!t.answeredTruth || t.userSinceAnswer)) {
           step('Pi: message_end toolResult (message_user -> active.answerItem)', (n) => {
+            opening(n, opts);
             if (n.activeTurn === 'T1') { n.t.answerItem = true; n.t.answeredTruth = true; }
             n.t.answers++;
             n.t.userSinceAnswer = false;
@@ -552,10 +572,11 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
           });
         }
         if ((pi.phase === 'tool' || pi.phase === 'answered') && pi.queue.length) {
-          step(`Pi: message_end user (steer ${CID[pi.queue[0]]})`, (n) => {
-            const k = n.pi.queue.shift();
-            piMessage(n, 'user', k, opts);
-            n.pi.phase = 'tool';
+          step(`Pi: message_end user (steer ${(steeringAll ? pi.queue : pi.queue.slice(0, 1)).map((k) => CID[k]).join(', ')})`, (n) => {
+            for (const k of n.pi.queue.splice(0, steeringAll ? n.pi.queue.length : 1)) piMessage(n, 'user', k, opts);
+            n.pi.steersTaken = (n.pi.steersTaken ?? 0) + 1;
+            // Pi steers after its tool results: what it says next is a new model request.
+            n.pi.phase = 'think';
           });
         }
         if (pi.phase === 'tool' && !pi.queue.length) step('Pi: tool result -> next model request', (n) => { n.pi.phase = 'think'; });
@@ -604,6 +625,14 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
       return out;
     },
     invariants: [
+      {
+        // A steer shows in the turn turn/steer named, where the App draws its steering item.
+        name: 'Inv_SteerShownWhereNamed',
+        check(s) {
+          for (const k of s.ghost.movedAtOpening) if (s.steerReturnedTurn[k] === 'T1' && s.live.some((i) => i.entry && entryOf(s, i.entry).src === k && i.turn === 'T2')) return `steer ${CID[k]}, which turn/steer named T1 for, moved to T2 when an answer opened it`;
+          return null;
+        },
+      },
       {
         name: 'Inv_AnswersUnfolded',
         check(s) {
@@ -654,16 +683,15 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
       {
         name: 'Inv_SteerStaysInTurn',
         check(s) {
-          const afterAnswer = (k) => Boolean(s.ghost.steerAfterAnswer[k]);
-          if (s.t.split && !s.splitNotice && !STEERS.some(afterAnswer)) return 'a turn with only Codex input was split by nextTurn()';
+          if (s.t.split && !s.splitNotice && !s.ghost.opened) return 'a turn with only Codex input was split by nextTurn()';
           const done = s.live.findIndex((i) => i.done === 'T1');
           for (const i of s.live) {
             if (!i.entry || !STEERS.includes(entryOf(s, i.entry).src)) continue;
             const src = entryOf(s, i.entry).src;
             if (s.fallback !== null && src === s.fallbackKey) continue;
             if (s.stranded.includes(src) && done >= 0 && s.live.indexOf(i) > done) continue;
-            // Taken after message_user answered, it starts the next turn (d5eb8a3); otherwise it shows where turn/steer said.
-            const want = afterAnswer(src) ? 'T2' : (s.steerReturnedTurn[src] ?? ownerTurnOf(s, src));
+            // Where turn/steer said, also when Pi took it after message_user answered; one moved when an answer opened T2, there (F13).
+            const want = s.ghost.movedAtOpening.includes(src) ? 'T2' : (s.steerReturnedTurn[src] ?? ownerTurnOf(s, src));
             if (i.turn !== want) return `steer ${CID[src]} shown in ${i.turn}, not the turn ${want} that turn/steer returned`;
           }
           for (const [id, m] of Object.entries(s.meta)) {
@@ -693,7 +721,7 @@ export function runSteerModel({ mutateBug = null, steers = STEERS, startHandled 
             if (s.stranded.includes(e.src) && done >= 0 && items.every((i) => s.live.indexOf(i) > done) && (!m || m.turn !== 'T1')) continue;
             const wantTurn = e.src === 'EXT' ? 'T2'
               : (s.fallback !== null && e.src === s.fallbackKey) ? 'T2'
-                : STEERS.includes(e.src) ? (s.ghost.steerAfterAnswer[e.src] ? 'T2' : (s.steerReturnedTurn[e.src] ?? ownerTurnOf(s, e.src))) : 'T1';
+                : STEERS.includes(e.src) ? (s.ghost.movedAtOpening.includes(e.src) ? 'T2' : (s.steerReturnedTurn[e.src] ?? ownerTurnOf(s, e.src))) : 'T1';
             const wantCid = CID[e.src];
             if (items.length > 1) return `entry ${e.id} shown ${items.length} times`;
             if (items.length === 1 && (items[0].turn !== wantTurn || items[0].cid !== wantCid)) {

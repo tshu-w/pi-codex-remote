@@ -16,6 +16,7 @@ if (process.argv.includes('--sync')) { console.log(sourceHash()); process.exit(0
 // hides later violations of its invariant in its run, so a mutation counts only when it
 // breaks an invariant its run's baseline keeps.
 const FINDINGS = {
+  F13: 'Two steers turn/steer named a turn for, the first taken after message_user answered: when Pi says something after the first before it takes the second (it takes queued steers one at a time by default, or the second reached it late), that message opens the next turn, and the second shows there, not in the turn turn/steer named; the App, outside its durable host, draws it twice. Steers Pi takes together all stay.',
   F10: 'turn/steer, also the one turn/start sends into an active turn, fails with "Pi settled before steering input could be consumed" when Pi settles between queuing the steer and taking it; Pi takes it in its next run, in a turn other than the one turn/steer named. The steer turn/start sends from steerSplits meets the same.',
   F12: 'The App draws a message turn/start sent twice when it gives the message\'s params to a turn other than, or as well as, the one whose user item it is, which shows after what that turn held: (a) turn/started of a turn Pi started crossed turn/start, so the App made that turn its optimistic one, and the message shows after that turn\'s items (a1) or in another turn (a2); (b) turn/start steered into a turn waiting to show, which shows with what it held before the message; (c) Pi started a turn while turn/start set up, and turn/start steered into it. The App binds its optimistic turn to the next turn/started and opens a turn with params.input, so Remote cannot avoid (a); it could avoid (b) and (c) only by ending the turn and starting one of its own, which loses streamed text in plain sessions and races turn/steer. Nothing is lost: history shows the message once.',
   F11: 'The App retries a turn/steer that names a turn no longer active once, with the turn the error names; when that one has ended too, as when Pi runs three turns within one round trip, the App shows the error.',
@@ -29,7 +30,9 @@ const runs = [
   { run: () => runSteerModel({ steers: ['S1', 'S2'], startHandled: false }) },
   { run: () => runSteerModel({ steers: ['S1'], startHandled: false, gateSplit: true }) },
   { run: () => runSteerModel({ steers: ['S1'], startHandled: false, answerSplit: true }) },
-  { run: () => runSteerModel({ steers: ['S1', 'S2'], startHandled: false, answerSplit: true }) },
+  // Two steers, the second taken after what Pi says after the first: F13, whether Pi takes queued steers one at a time or all at once.
+  { run: () => runSteerModel({ steers: ['S1', 'S2'], startHandled: false, answerSplit: true }), known: { Inv_SteerShownWhereNamed: 'F13' } },
+  { run: () => runSteerModel({ steers: ['S1', 'S2'], startHandled: false, answerSplit: true, steeringAll: true }), known: { Inv_SteerShownWhereNamed: 'F13' } },
 
   // ---- user-input (Inv_InputAccepted, Inv_InputOnce, Inv_DrawnOnce and Inv_DrawnOnceDespiteAppBinding over the
   // bubbles the App draws, Inv_InputSettles)
@@ -128,9 +131,11 @@ const mutations = [
   { run: steer({ answerSplit: true }), mutateBug: 'skipPostRefreshAnswerCheck', expect: 'Inv_InputHasOneOwner' },
   { run: steer({ answerSplit: true }), mutateBug: 'awaitingSteerUserClaimsForeignUser', expect: 'Inv_InputHasOneOwner' },
   { run: steer({ answerSplit: true }), mutateBug: 'steerSplitSettleSkipsQueue', expect: 'Inv_SteerResultHonest' },
-  { run: steer({ steers: ['S1', 'S2'], answerSplit: true }), mutateBug: 'closeAnsweredTurnWithCommittedSteer', expect: 'Inv_InputHasOneOwner' },
+  { run: steer({ steers: ['S1', 'S2'], answerSplit: true, steeringAll: true }), mutateBug: 'closeAnsweredTurnWithCommittedSteer', expect: 'Inv_InputHasOneOwner' },
   // Before d5eb8a3: a steer Pi took after message_user answered stayed in the turn, so its answer folded the first away.
   { run: steer({ answerSplit: true }), mutateBug: 'steerAfterAnswerStaysInTurn', expect: 'Inv_AnswersUnfolded' },
+  // d5eb8a3: the steer itself started the next turn, away from the steering item the App drew where turn/steer said.
+  { run: steer({ answerSplit: true }), mutateBug: 'steerAfterAnswerStartsNextTurn', expect: 'Inv_SteerStaysInTurn' },
 
   // ---- user-input (legacy*: startTurn before this check's fix, whole or in part)
   { run: input(), mutateBug: 'legacyStartTurn', expect: 'Inv_InputAccepted' },
@@ -141,6 +146,7 @@ const mutations = [
   { run: input(), mutateBug: 'admittedSteerDropsInput', expect: 'Inv_InputOnce' },
   { run: input(), mutateBug: 'startDropsInput', expect: 'Inv_InputOnce' },
   { run: input({ capable: false, extBudget: 0 }), mutateBug: 'responseNamesNewId', expect: 'Inv_DrawnOnce' },
+  { run: input({ capable: false }), mutateBug: 'steerAfterAnswerStartsNextTurn', expect: 'Inv_DrawnOnce' },
   { run: input({ interrupt: true, stopFails: true }), mutateBug: 'noDeadline', expect: 'Inv_InputSettles' },
 
   // ---- notice-turns
@@ -177,7 +183,7 @@ const mutations = [
   { run: answers('visual-join-after-steer'), mutateBug: 'joinKeepsAnswerTarget', expect: 'Inv_AnswerOnceInRecordOrder' },
   { run: answers('visual-then-user'), mutateBug: 'userSplitUsesAnswerTarget', expect: 'Inv_AnswerOnceInRecordOrder' },
   { run: answers('ab-steer-midturn'), mutateBug: 'steerAfterAnswerStaysInTurn', expect: 'Inv_AnswersUnfolded' },
-  { run: answers('steer-then-user'), mutateBug: 'steerAfterAnswerStaysInTurn', expect: 'Inv_AnswerOnceInRecordOrder' },
+  { run: answers('steer-then-user'), mutateBug: 'steerAfterAnswerStartsNextTurn', expect: 'Inv_AnswerOnceInRecordOrder' },
 
   // ---- join-external
   { run: join('same-chunk'), mutateBug: 'joinDropsPostWatermark', expect: 'Inv_JoinNoGapOrReplay' },

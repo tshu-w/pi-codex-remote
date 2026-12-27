@@ -50,11 +50,11 @@ const SCENARIOS = {
     ],
   },
   'ab-steer-stop': {
-    // A steer Pi takes after message_user(A) and a closing stop starts the next turn, mapped with { turnId: 'u2', steer: true }.
+    // A steer Pi takes after message_user(A) and a closing stop stays in u1; the message after it opens the next turn.
     startCapable: true,
     expectedTurns: [
-      { id: 'u1', answers: [['muA', 'A']], order: ['u1', 'muA'] },
-      { id: 'u2', answers: [['muB', 'B']], order: ['u2', 'muB'] },
+      { id: 'u1', answers: [['muA', 'A']], order: ['u1', 'muA', 'u2'] },
+      { id: 'a3', answers: [['muB', 'B']], order: ['muB'] },
     ],
     expectedInvalid: [],
     steps: [
@@ -91,12 +91,12 @@ const SCENARIOS = {
     ],
   },
   'ab-steer-midturn': {
-    // Steer Pi takes mid-run (between tool calls, no stop) after message_user(A): it starts the next turn, where the
-    // answers to it (B, C) merge with each other, never into muA.
+    // Steer Pi takes mid-run (between tool calls, no stop) after message_user(A): it stays in u1, and the message after it
+    // opens the next turn, where the answers to it (B, C) merge with each other, never into muA.
     startCapable: true,
     expectedTurns: [
-      { id: 'u1', answers: [['muA', 'A']], order: ['u1', 'muA'] },
-      { id: 'u2', answers: [['muB', 'B\n\nC']], order: ['u2', 'muB'] },
+      { id: 'u1', answers: [['muA', 'A']], order: ['u1', 'muA', 'u2'] },
+      { id: 'a2', answers: [['muB', 'B\n\nC']], order: ['muB'] },
     ],
     expectedInvalid: [],
     steps: [
@@ -115,12 +115,13 @@ const SCENARIOS = {
     ],
   },
   'join-after-steer': {
-    // Remote joins after Pi took the steer, which started the next turn: muA is not its merge target.
+    // Remote joins after Pi took the steer, which stays in u1: what Pi says next still opens the next turn, and muA is not
+    // its merge target.
     startCapable: true,
-    expectedAtJoin: [],
+    expectedAtJoin: [['muA', 'A']],
     expectedTurns: [
-      { id: 'u1', answers: [['muA', 'A']], order: ['u1', 'muA'] },
-      { id: 'u2', answers: [['muB', 'B']], order: ['u2', 'muB'] },
+      { id: 'u1', answers: [['muA', 'A']], order: ['u1', 'muA', 'u2'] },
+      { id: 'a2', answers: [['muB', 'B']], order: ['muB'] },
     ],
     expectedInvalid: [],
     steps: [
@@ -137,11 +138,11 @@ const SCENARIOS = {
     ],
   },
   'steer-then-user': {
-    // The steer after message_user(A) starts the next turn, which has not answered: the user message after it stays there.
+    // The steer after message_user(A) stays in u1, which answered: an ordinary user message after it starts the next turn.
     startCapable: true,
     expectedTurns: [
-      { id: 'u1', answers: [['muA', 'A']], order: ['u1', 'muA'] },
-      { id: 'u2', answers: [['muC', 'C']], order: ['u2', 'u3', 'muC'] },
+      { id: 'u1', answers: [['muA', 'A']], order: ['u1', 'muA', 'u2'] },
+      { id: 'u3', answers: [['muC', 'C']], order: ['u3', 'muC'] },
     ],
     expectedInvalid: [],
     steps: [
@@ -161,8 +162,8 @@ const SCENARIOS = {
     // As steer-then-user, but Pi stopped before taking the steer.
     startCapable: true,
     expectedTurns: [
-      { id: 'u1', answers: [['muA', 'A']], order: ['u1', 'muA'] },
-      { id: 'u2', answers: [['muC', 'C']], order: ['u2', 'u3', 'muC'] },
+      { id: 'u1', answers: [['muA', 'A']], order: ['u1', 'muA', 'u2'] },
+      { id: 'u3', answers: [['muC', 'C']], order: ['u3', 'muC'] },
     ],
     expectedInvalid: [],
     steps: [
@@ -401,12 +402,21 @@ function recordLiveMessageUser(n, id, text, mutateBug, said = true) {
   }
 }
 
+// nextTurn() at the message Pi starts after such a steer: the next turn, named after that message. History opens it there
+// without the mapping reconcileEntries writes later, as a join before then reads it.
+function opening(n, id) {
+  if (!n.opensNext) return;
+  n.opensNext = false;
+  n.liveTurns.push({ id, answers: [], answerIdx: null, order: [], hasAnswer: false });
+}
+
 function applyStep(n, st, mutateBug) {
   if (st.type === 'user') {
     appendEntry(n.entries, st.id, { role: 'user', content: st.text });
     // Non-steer user message starts a new turn when no turn exists or current turn answered (active.hasAnswer), even
     // when a steer since ended its merge target.
     const cur = curLiveTurn(n);
+    n.opensNext = false;
     if (!cur || (mutateBug === 'userSplitUsesAnswerTarget' ? cur.answerIdx !== null : cur.hasAnswer)) {
       n.liveTurns.push({ id: st.id, answers: [], answerIdx: null, order: [], hasAnswer: false });
     } else n.maps.push({ id: st.id, turnId: cur.id });
@@ -417,15 +427,18 @@ function applyStep(n, st, mutateBug) {
   }
   if (st.type === 'steer') {
     appendEntry(n.entries, st.id, { role: 'user', content: st.text });
-    // event(): a steer Pi takes after message_user answered starts the next turn (d5eb8a3); otherwise it stays.
-    const next = curLiveTurn(n).hasAnswer && mutateBug !== 'steerAfterAnswerStaysInTurn';
+    // event(): a steer stays in its turn; taken after message_user answered, what Pi says next opens the next turn.
+    // (d5eb8a3 started the next turn with the steer itself.)
+    const next = curLiveTurn(n).hasAnswer && mutateBug === 'steerAfterAnswerStartsNextTurn';
     if (next) n.liveTurns.push({ id: st.id, answers: [], answerIdx: null, order: [], hasAnswer: false });
+    else if (curLiveTurn(n).hasAnswer && mutateBug !== 'steerAfterAnswerStaysInTurn') n.opensNext = true;
     const cur = curLiveTurn(n);
     n.maps.push({ id: st.id, turnId: cur.id, steer: true });
     if (mutateBug !== 'steerKeepsAnswerTarget') cur.answerIdx = null;
     cur.order.push(st.id);
     return;
   }
+  if (st.type === 'assistant_calls' || st.type === 'assistant_stop') opening(n, st.id);
   if (st.type === 'assistant_calls') {
     const content = st.calls.map((c) => ({ type: 'toolCall', id: c.id, name: c.tool ?? 'message_user', arguments: c.tool === 'visualize' ? { name: c.name } : { text: c.text } }));
     appendEntry(n.entries, st.id, { role: 'assistant', stopReason: 'toolUse', content });
@@ -495,6 +508,9 @@ function applyStep(n, st, mutateBug) {
       : { id: t.id, answers: finalAnswers(t.items).map((i) => ({ id: i.id, text: i.text })), answerIdx: null, order: shownOrder(t.items) });
     const loadout = messageUserLoadout(n.entries.map((e) => e.message));
     n.capable = loadout.capable;
+    // joinExternalTurn: a steer last in its turn, after message_user answered, still waits for what opens the next.
+    const lastItem = turn?.items.at(-1);
+    n.opensNext = Boolean(lastItem?.type === 'userMessage' && n.liveTurns.at(-1).hasAnswer && n.maps.some((m) => m.id === lastItem.id && m.steer));
   }
 }
 
@@ -513,7 +529,7 @@ export function runAnswersModel({ scenario = 'ab-no-steer', mutateBug = null } =
       liveTurns: [],
       liveToolCards: [],
     },
-    serialize: (s) => JSON.stringify({ pc: s.pc, pendingExec: s.pendingExec, liveTurns: s.liveTurns, liveToolCards: s.liveToolCards, joined: s.joined }),
+    serialize: (s) => JSON.stringify({ pc: s.pc, pendingExec: s.pendingExec, liveTurns: s.liveTurns, liveToolCards: s.liveToolCards, joined: s.joined, opensNext: s.opensNext }),
     transitions(s) {
       if (s.pc >= spec.steps.length) return [];
       const out = [];
