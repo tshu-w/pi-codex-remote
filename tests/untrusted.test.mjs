@@ -56,6 +56,27 @@ test('the App\'s follow-up from a visualization: the model gets the untrusted in
   assert.deepEqual(user.content[0], { type: 'text', text, text_elements });
 });
 
+test('a visualization\'s follow-up while Pi works: the item is taken, and the model gets it before the follow-up, in the same turn', { timeout: 120000 }, async t => {
+  const f = await setup(t);
+  const { protocol, client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  await client.turn(thread.id, 'first');
+  const { turn } = await client.request('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'hold' }] });
+  const rpc = protocol.loaded.get(thread.id);
+  await client.notification('item/agentMessage/delta', params => params.turnId === turn.id);
+  assert.deepEqual(await client.request('thread/inject_items', { threadId: thread.id, items: sent(message) }), {});
+  const text = 'Respond to the user input in the context of our conversation.';
+  const { turn: steered } = await client.request('turn/start', { threadId: thread.id, input: [{ type: 'text', text }] });
+  assert.equal(steered.id, turn.id);
+  await rpc.request('prompt', { message: '/fixture-release' });
+  await client.notification('turn/completed', params => params.turn.id === turn.id);
+  const seen = (await f.calls()).filter(c => c.users).at(-1).users;
+  const input = seen.findIndex(u => u.startsWith('<untrusted-input source="visualization">\n'));
+  assert.ok(input >= 0 && seen.findIndex(u => u.includes(text)) > input, JSON.stringify(seen));
+  const entries = readFileSync(thread.path, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
+  assert.equal(entries.filter(e => e.type === 'custom_message' && e.customType === 'codex-remote.injected' && e.display === false).length, 1);
+});
+
 // What ChatGPT.app injects before a message once a visualization saved its state (509236, module Yk7i `g`): the saved
 // `modelContent` under `state`, or under `interaction` for one in the interaction store, with no kind or source.
 test('a visualization\'s saved state reaches the model as untrusted input from it, as any object the App sends there', () => {

@@ -438,6 +438,59 @@ const queuedByApp = response => {
   assert.equal(response.error?.data?.codexErrorInfo?.activeTurnNotSteerable?.turnKind, 'compact', JSON.stringify(response.error));
 };
 
+test('items the App adds while Pi works are taken, and one Pi never writes shows as a line in the log', async t => {
+  for (const end of ['agent_settled', 'process_exit']) {
+    const { protocol, rpc, client, id } = await setup(t);
+    rpc.message('s1', { role: 'system', content: '', timestamp: 0 });
+    await writeFile(rpc.sessionFile, rpc.entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+    protocol.catalog.get(id).path = rpc.sessionFile;
+    rpc.commands = [{ name: 'codex-remote-inject', source: 'extension' }];
+    const request = rpc.request.bind(rpc);
+    // Pi takes the command, and keeps the message for after its current step, which never ends here.
+    rpc.request = async (type, params) => type === 'prompt' && params.message.startsWith('/codex-remote-inject') ? { disposition: 'handled' } : request(type, params);
+    rpc.emit({ type: 'agent_start' });
+    const logged = [];
+    t.mock.method(console, 'error', (...args) => logged.push(args.join(' ')));
+    assert.deepEqual(await client.request('thread/inject_items', { threadId: id, items: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'context' }] }] }), {});
+    assert.deepEqual(logged.filter(l => l.includes('inject_items')), []);
+    rpc.emit({ type: end });
+    await waitFor(() => logged.some(l => / thread\/inject_items unconfirmed thread:/.test(l)), end);
+    t.mock.restoreAll();
+  }
+});
+
+test('items Pi writes as Remote checks whether it still works are taken, and a run that ends before Pi takes them logs nothing', async t => {
+  for (const when of ['refresh', 'earlier run']) {
+    const { protocol, rpc, client, id } = await setup(t);
+    rpc.message('s1', { role: 'system', content: '', timestamp: 0 });
+    await writeFile(rpc.sessionFile, rpc.entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+    protocol.catalog.get(id).path = rpc.sessionFile;
+    rpc.commands = [{ name: 'codex-remote-inject', source: 'extension' }];
+    const request = rpc.request.bind(rpc);
+    let operationId;
+    const write = () => rpc.emit({ type: 'message_end', message: { role: 'custom', customType: 'codex-remote.injected', content: [{ type: 'text', text: 'context' }], display: false, details: { operationId } } });
+    rpc.request = async (type, params) => {
+      if (type === 'prompt' && params.message.startsWith('/codex-remote-inject')) {
+        operationId = JSON.parse(params.message.slice(params.message.indexOf(' ') + 1)).operationId;
+        // The run before ends as Pi takes the command; another begins, which keeps the items.
+        if (when === 'earlier run') { rpc.emit({ type: 'agent_settled' }); rpc.emit({ type: 'agent_start' }); }
+        return { disposition: 'handled' };
+      }
+      // Pi writes them, and stops, as Remote asks how it is.
+      if (type === 'get_state' && operationId && when === 'refresh') { write(); rpc.emit({ type: 'agent_settled' }); }
+      return request(type, params);
+    };
+    rpc.emit({ type: 'agent_start' });
+    const logged = [];
+    t.mock.method(console, 'error', (...args) => logged.push(args.join(' ')));
+    assert.deepEqual(await client.request('thread/inject_items', { threadId: id, items: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'context' }] }] }), {}, when);
+    if (when === 'earlier run') { write(); rpc.emit({ type: 'agent_settled' }); }
+    await new Promise(r => setTimeout(r, 50));
+    assert.deepEqual(logged.filter(l => l.includes('inject_items')), [], when);
+    t.mock.restoreAll();
+  }
+});
+
 test('a message the App sends while a turn whose stop failed holds on is left in the App\'s queue, in time, and leaves the thread free', async t => {
   const { protocol, rpc, client, id } = await setup(t);
   protocol.turnEndMs = 50;

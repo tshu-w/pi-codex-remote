@@ -361,7 +361,7 @@ export const threadsHandlers = {
     } finally { unsub(); }
   },
 
-  /** User message items the model sees from the next turn on, as the App copies a Side Chat's context in; not shown as turns. */
+  /** User message items the model sees from its next model call on, as the App copies a Side Chat's context in; not shown as turns. */
   async 'thread/inject_items'(p) {
     reqStr(p.threadId, 'threadId');
     const content = injectedContent(p.items);
@@ -376,21 +376,45 @@ export const threadsHandlers = {
     const record = this.catalog.get(p.threadId);
     if (!record?.path || !(await stat(record.path).then(() => true, () => false))) throw invalid('Send a message in this thread before adding items.');
     const rpc = await this.rpc(p.threadId);
-    if (this.active.has(p.threadId) || rpc.state.isStreaming || rpc.state.isCompacting || rpc.state.pendingMessageCount > 0) throw invalid('Wait for Pi to finish active work, compaction, and queued messages before adding items.');
     const command = texts.length !== content.length ? injectContentCommand : injectCommand;
     if (!(await rpc.request('get_commands')).commands.some(c => c.name === command && c.source === 'extension')) throw invalid('The Codex Remote item command is unavailable. Reload the Codex Remote RPC extension before adding items.');
     // What Pi appends is read from the file's tail alone, through a handle opened before, which a rename leaves valid.
     const handle = await open(rpc.sessionFile, 'r'), offset = (await handle.stat()).size;
-    const operationId = randomUUID(); let commandError;
-    const unsub = rpc.onEvent(e => { if (e.type === 'extension_error' && e.extensionPath === `command:${command}`) commandError = e.error; });
+    const operationId = randomUUID(); let commandError, written, later = false;
+    const isOurs = m => m?.role === 'custom' && m.customType === injectedType && m.details?.operationId === operationId;
+    let settle;
+    const done = new Promise(r => { settle = r; });
+    const unsub = rpc.onEvent(e => {
+      if (e.type === 'extension_error' && e.extensionPath === `command:${command}`) commandError = e.error;
+      if (e.type === 'message_end' && isOurs(e.message)) { written = true; settle(); }
+      // Pi's end, whenever it comes; once the items wait for Pi, the end of the run or compaction they wait in.
+      if (e.type === 'process_exit' || (later && (e.type === 'agent_settled' || (e.type === 'compaction_end' && !rpc.state.isStreaming)))) settle();
+    });
+    const added = async () => {
+      const entry = (await readEntriesFrom(handle, offset)).findLast(e => e.type === 'custom_message' && e.customType === injectedType && e.details?.operationId === operationId);
+      return entry?.type === 'custom_message' && entry.customType === injectedType && entry.details?.operationId === operationId && JSON.stringify(entry.content) === JSON.stringify(content);
+    };
     try {
       const result = await rpc.request('prompt', { message: `/${command} ${JSON.stringify({ operationId, threadId: p.threadId, texts, ...(command === injectContentCommand && { content }) })}` });
       if (commandError) throw new Error(commandError);
       if (result?.disposition !== 'handled') throw new Error('Pi did not handle the Codex Remote item command.');
-      const added = (await readEntriesFrom(handle, offset)).findLast(e => e.type === 'custom_message' && e.customType === injectedType && e.details?.operationId === operationId);
-      if (added?.type !== 'custom_message' || added.customType !== injectedType || added.details?.operationId !== operationId
-        || JSON.stringify(added.content) !== JSON.stringify(content)) throw new Error('Pi did not add the items.');
-    } finally { unsub(); await handle.close(); }
+      // What the file holds, or what Pi said while it was read.
+      const found = async () => (await added()) || written;
+      if (!(await found())) {
+        // While Pi works it writes the items once its current step ends, before its next model call, where a steer sent
+        // after them follows them: they are taken now, and their writing is checked then.
+        // Should Pi end meanwhile, what it wrote before decides.
+        const refreshed = await rpc.refresh().then(() => true, async e => { if (await found()) return false; throw e; });
+        if (refreshed && !(await found())) {
+          if (!rpc.state.isStreaming && !rpc.state.isCompacting) throw new Error('Pi did not add the items.');
+          later = true;
+          void done.then(async () => {
+            const logged = await found().catch(() => false);
+            if (!logged) console.error(`${new Date().toISOString()} thread/inject_items unconfirmed thread:${p.threadId}`);
+          }).finally(() => { unsub(); void handle.close().catch(() => {}); });
+        }
+      }
+    } finally { if (!later) { unsub(); await handle.close(); } }
     return {};
   },
 
