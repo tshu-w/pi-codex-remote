@@ -231,8 +231,9 @@ test('visualize takes the fragment from a file at an absolute path instead, as i
   assert.deepEqual((await rd(dir)).sort(), ['board.html']);
 });
 
-test('visualize tells the model what to do, and each parameter what it takes', () => {
-  assert.match(VISUALIZE_DESCRIPTION, /^Save an HTML fragment/);
-  for (const name of ['name', 'html', 'path']) assert.equal(typeof VISUALIZE_PARAMETERS.properties[name].description, 'string', name);
+test('visualize tells the model what to do, and what the name and path take', () => {
+  assert.match(VISUALIZE_DESCRIPTION, /^Show an HTML fragment/);
+  for (const name of ['name', 'path']) assert.equal(typeof VISUALIZE_PARAMETERS.properties[name].description, 'string', name);
+  assert.equal(VISUALIZE_PARAMETERS.properties.html.description, undefined);
   assert.deepEqual(VISUALIZE_PARAMETERS.required, ['name']);
 });

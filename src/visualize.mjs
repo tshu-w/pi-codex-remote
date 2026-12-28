@@ -8,12 +8,12 @@ import * as files from './handlers/files.mjs';
 const { dateOf, htmlName, uuidV7, visualization } = files;
 
 export const VISUALIZE_TOOL = 'visualize';
-export const VISUALIZE_DESCRIPTION = "Save an HTML fragment, given as `html` or in the file at `path`, as `<name>.html` in this conversation's visualization folder; where the conversation is viewed in the ChatGPT app, it is shown at this point of the conversation. The fragment has no `<html>`, `<head>`, or `<body>`, loads scripts, styles, and fonts only from `cdnjs.cloudflare.com`, `cdn.jsdelivr.net`, `esm.sh`, `unpkg.com`, `fonts.googleapis.com`, `fonts.gstatic.com`, and `fonts.bunny.net`, as no other request goes through, and is at most 5 MB.";
+export const VISUALIZE_DESCRIPTION = "Show an HTML fragment from `html` or `path` in the ChatGPT app at this point in the conversation, and save it as `<name>.html`. The fragment has no `<html>`, `<head>`, or `<body>` and is at most 5 MB. It loads scripts, styles, and fonts only from `cdnjs.cloudflare.com`, `cdn.jsdelivr.net`, `esm.sh`, `unpkg.com`, `fonts.googleapis.com`, `fonts.gstatic.com`, and `fonts.bunny.net`; no other network request goes through.";
 export const VISUALIZE_PARAMETERS = {
   type: 'object',
   properties: {
     name: { type: 'string', description: 'Lowercase letters, digits, and hyphens; the same name replaces that visual, also where it was shown earlier.' },
-    html: { type: 'string', description: 'The fragment, instead of `path`.' },
+    html: { type: 'string' },
     path: { type: 'string', description: 'Absolute path of a file that holds the fragment, instead of `html`.' },
   },
   required: ['name'],
