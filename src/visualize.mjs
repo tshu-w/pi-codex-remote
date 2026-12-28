@@ -8,7 +8,7 @@ import * as files from './handlers/files.mjs';
 const { dateOf, htmlName, uuidV7, visualization } = files;
 
 export const VISUALIZE_TOOL = 'visualize';
-export const VISUALIZE_DESCRIPTION = "Save an HTML fragment, given as `html` or in the file at `path`, as <name>.html in this conversation's visualization folder; where the conversation is viewed in the ChatGPT app, it is shown at this point of the conversation. The fragment has no <html>, <head>, or <body>, loads scripts, styles, and fonts only from cdnjs.cloudflare.com, cdn.jsdelivr.net, esm.sh, unpkg.com, fonts.googleapis.com, fonts.gstatic.com, and fonts.bunny.net, as no other request goes through, and is at most 5 MB.";
+export const VISUALIZE_DESCRIPTION = "Save an HTML fragment, given as `html` or in the file at `path`, as `<name>.html` in this conversation's visualization folder; where the conversation is viewed in the ChatGPT app, it is shown at this point of the conversation. The fragment has no `<html>`, `<head>`, or `<body>`, loads scripts, styles, and fonts only from `cdnjs.cloudflare.com`, `cdn.jsdelivr.net`, `esm.sh`, `unpkg.com`, `fonts.googleapis.com`, `fonts.gstatic.com`, and `fonts.bunny.net`, as no other request goes through, and is at most 5 MB.";
 export const VISUALIZE_PARAMETERS = {
   type: 'object',
   properties: {
@@ -89,7 +89,8 @@ export async function readFragment(stateDir, path) {
   let handle;
   try { handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0)); }
   catch (e) {
-    if (e.code === 'ENOENT') throw new Error(`No file at ${path}.`);
+    // In code, in one more backtick than the longest run the path holds.
+    if (e.code === 'ENOENT') { const fence = '`'.repeat(Math.max(0, ...(path.match(/`+/g) ?? []).map(r => r.length)) + 1); throw new Error(`No file at ${fence}${path}${fence}.`); }
     if (e.code === 'ELOOP') throw new Error('`path` must name the file itself, not a link to it.');
     throw e;
   }
