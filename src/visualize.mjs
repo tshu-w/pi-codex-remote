@@ -89,8 +89,7 @@ export async function readFragment(stateDir, path) {
   let handle;
   try { handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0)); }
   catch (e) {
-    // In code, in one more backtick than the longest run the path holds.
-    if (e.code === 'ENOENT') { const fence = '`'.repeat(Math.max(0, ...(path.match(/`+/g) ?? []).map(r => r.length)) + 1); throw new Error(`No file at ${fence}${path}${fence}.`); }
+    if (e.code === 'ENOENT') throw new Error(`No file at ${path}.`);
     if (e.code === 'ELOOP') throw new Error('`path` must name the file itself, not a link to it.');
     throw e;
   }
