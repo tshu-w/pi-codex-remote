@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { Remote, remotePaths } from './remote.mjs';
 import { Sessions } from './sessions.mjs';
+import { templateOf } from './error-templates.mjs';
 import { Protocol } from './protocol.mjs';
 import { spawnRuns } from './handlers/process.mjs';
 
@@ -78,12 +79,17 @@ export function pathKind(path, { stateDir, home }) {
 // A method for the log: as the App names one, or `other`, so that a request cannot write a line of its own.
 export const logMethod = m => (typeof m === 'string' && /^[A-Za-z0-9_./-]{1,80}$/.test(m) ? m : 'other');
 
+// Should the sources not read, the line keeps the code alone.
+const errorTemplate = message => { try { return templateOf(message); } catch { return undefined; } };
+
 export function responseLine(req, err, res, places) {
   const tid = req.params?.threadId ?? res?.thread?.id;
-  // A file request's message may name what it read; its kind of path stands in for it.
-  const said = [-32601, -32602].includes(err?.code) && !(String(req.method).startsWith('fs/') && err.reason);
-  // On one line, as a request's values may hold line breaks.
-  const outcome = !err ? 'ok' : err.expected ? 'refused' : `error:${err.code ?? -32000}${said ? ` ${String(err.message).replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ')}` : ''}`;
+  // Of an error's message, whatever its code, only the fixed text of the Codex Remote or Pi error it is, up to the first
+  // value it names (a path, ID, or what a request or conversation holds), and nothing of one that is none. One with a
+  // reason of Codex Remote's keeps none: the reason says it, and a file request's kind of path stands in for the path.
+  const code = err?.code ?? -32000, template = err && !err.reason ? errorTemplate(String(err.message)) : undefined;
+  // On one line.
+  const outcome = !err ? 'ok' : err.expected ? 'refused' : `error:${code}${template ? ` ${template.replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ')}` : ''}`;
   const file = req.method === 'fs/copy' ? req.params?.sourcePath : String(req.method).startsWith('fs/') ? req.params?.path
     : req.method === 'process/spawn' && req.params?.command?.[0] === 'cat' ? req.params.command[1] : undefined;
   const kind = places && file !== undefined ? pathKind(file, places) : undefined;

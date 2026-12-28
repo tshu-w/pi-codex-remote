@@ -77,7 +77,8 @@ function checkConfigOverrides(config, { ignoreDeveloperInstructions = false } = 
   for (const k of unknown) {
     if (!loggedIgnoredConfigKeys.has(k) && loggedIgnoredConfigKeys.size < 256) {
       loggedIgnoredConfigKeys.add(k);
-      console.error(`${new Date().toISOString()} ignoring unknown config override: ${k.replace(/[\r\n\t]+/g, ' ').slice(0, 128)}`);
+      // By its name when it is a plain one, as config keys are, and as other otherwise.
+      console.error(`${new Date().toISOString()} ignoring unknown config override: ${/^[a-z][a-z0-9_.-]{0,63}$/i.test(k) ? k : 'other'}`);
     }
   }
 }

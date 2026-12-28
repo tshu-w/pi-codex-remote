@@ -1,6 +1,7 @@
 // Counts the errors the user met in the App over the last days, from the daemon's log (it and the file it rotated to),
-// one line per day, method, code and message template. It reads only the response lines' method, code, our message
-// and reason, and prints no thread ID, path, value a request named, or text of a conversation.
+// one line per day, method, code and message template. It reads only the response lines' method, code, message and
+// reason, shows a message only as a template of Codex Remote's or Pi's source, and prints no thread ID, path, value a
+// request named, or text of a conversation.
 //
 //   node scripts/user-errors.mjs [days] [--log <file>]...
 //
@@ -11,6 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { remotePaths } from '../src/remote.mjs';
 import { protocolMethods } from '../src/schema.mjs';
+import { errorTemplates, templateOf } from '../src/error-templates.mjs';
 
 // Methods the App probes, which Codex Remote lacks and the App does without.
 const PROBES = ['fs/watch', 'threadSection/list', 'experimentalFeature/enablement/set', 'rollout/compress', 'remoteControl/status/read'];
@@ -35,19 +37,8 @@ export function parse(line) {
   return { time, method: m[2], code: m[3], message: m[4] ?? '', reason: m[5] };
 }
 
-// The messages Codex Remote's source gives its errors, each up to the first value it puts in: a message shows only as
-// one of these, so that nothing a request or a forged log line carries can.
-const src = fileURLToPath(new URL('../src/', import.meta.url));
-export const MESSAGES = [...new Set(readdirSync(src, { recursive: true }).filter(f => f.endsWith('.mjs')).flatMap(f => {
-  const code = readFileSync(join(src, f), 'utf8'), found = [];
-  for (const m of code.matchAll(/\b(?:invalid(?:Request)?|Error)\(\s*(?:'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"|`((?:\\.|[^`\\])*)`)/g)) {
-    const text = (m[1] ?? m[2] ?? m[3]).replace(/\\(.)/g, '$1'), fixed = m[3] !== undefined ? text.split('${')[0] : text;
-    if (fixed.trim().length >= 8) found.push(fixed.length < text.length ? `${fixed.trimEnd()}…` : text);
-  }
-  // And sentences the source keeps elsewhere, as in tables of checks.
-  for (const m of code.matchAll(/(['"])([A-Z][^'"\\\n]{10,}\.)\1/g)) found.push(m[2]);
-  return found;
-}))].sort((a, b) => b.length - a.length);
+// A message shows only as one of Codex Remote's or Pi's templates, so that nothing a request or a forged log line carries can.
+export const MESSAGES = errorTemplates({ loose: true });
 
 // The codes and reasons a line may show; any other shows as `other`.
 const ERRNO = ['ENOENT', 'EACCES', 'EPERM', 'EEXIST', 'ENOTDIR', 'EISDIR', 'ETIMEDOUT', 'ECONNREFUSED', 'ECONNRESET', 'EPIPE'];
@@ -60,7 +51,7 @@ const REASONS = ['missing', 'state-dir', 'changed', 'not-file', 'sensitive', 'to
 export function row(e) {
   const method = Object.hasOwn(protocolMethods.requests, e.method) ? e.method : 'other method';
   const code = CODES.includes(e.code) ? e.code : 'other';
-  const known = e.message && MESSAGES.find(m => m.endsWith('…') ? e.message.startsWith(m.slice(0, -1).trimEnd()) : e.message === m);
+  const known = templateOf(e.message, { loose: true });
   const reason = e.reason && (REASONS.find(r => e.reason === r || e.reason.startsWith(`${r}:`)) ?? 'other');
   const text = e.message ? known ?? 'other message' : reason ? `reason:${reason}` : '';
   return [method, code, text];

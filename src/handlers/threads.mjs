@@ -584,7 +584,7 @@ export const threadsMethods = {
       // Its history shows the source's visualizations, from its own folder.
       await copyVisualizations(this.stateDir, p.threadId, childId).catch(e => console.error(`${new Date().toISOString()} Side Chat visualizations not copied: ${e.code ?? 'error'}`));
       rpc.sideChat = !p.attachToSource;
-      if (rpc.sideChat) void rpc.exited.then(forget, forget).catch(e => console.error(`${new Date().toISOString()} Side Chat cleanup failed: ${e.message}`));
+      if (rpc.sideChat) void rpc.exited.then(forget, forget).catch(e => console.error(`${new Date().toISOString()} Side Chat cleanup failed: ${e.code ?? 'error'}`));
       // Its Pi started without holding up the source; it is published under the source's mutation, so a deletion of the
       // source either finished before, and it fails here, or comes after and takes it along.
       releaseSource = await this.acquireThreadMutation(p.threadId);

@@ -203,7 +203,7 @@ export class Sessions {
         if (!ephemeral && exists) this.persistedPaths.set(file, rpc);
       },
       onClose: rpc => {
-        if (ephemeral && sessionDir) try { rmSync(sessionDir, { recursive: true, force: true }); } catch (e) { console.error(`${new Date().toISOString()} could not remove ${sessionDir}: ${e.message}`); }
+        if (ephemeral && sessionDir) try { rmSync(sessionDir, { recursive: true, force: true }); } catch (e) { console.error(`${new Date().toISOString()} could not remove a Side Chat session folder: ${e.code ?? 'error'}`); }
         this.sessions.delete(rpc); drop(this.paths, rpc); drop(this.persistedPaths, rpc);
         for (const [alias, file] of this.aliases) if (!this.paths.has(file)) this.aliases.delete(alias);
       },
