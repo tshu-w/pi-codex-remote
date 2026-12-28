@@ -509,77 +509,7 @@ test('a message the App sends while a turn whose stop failed holds on is left in
   assert.equal((await client.notification('turn/completed', params => params.turn.id === turn.id)).params.turn.status, 'interrupted');
 });
 
-test('a message the App sends with other settings into a turn it does not know steers into it; the settings wait for the turn to end, or apply at once to a Remote turn', async t => {
-  // A turn started elsewhere keeps its settings: they take effect once it ends.
-  {
-    const { rpc, client, id } = await setup(t);
-    rpc.emit({ type: 'agent_start' });
-    const { params: { turn } } = await client.notification('turn/started');
-    const before = rpc.requests.length;
-    const { turn: steered } = await client.request('turn/start', { threadId: id, model: 'fixture/other', clientUserMessageId: 'c-more', input: [{ type: 'text', text: 'more', text_elements: [] }] });
-    assert.equal(steered.id, turn.id);
-    assert.ok(rpc.requests.slice(before).includes('steer'));
-    assert.ok(!rpc.requests.slice(before).includes('set_model'), rpc.requests.slice(before).join());
-    rpc.user('u-more', 'more');
-    rpc.answer('a-more', 'done');
-    rpc.emit({ type: 'agent_settled' });
-    await client.notification('turn/completed', params => params.turn.id === turn.id);
-    await waitFor(() => rpc.requests.slice(before).includes('set_model'), 'settings applied after the turn');
-  }
-  // A Remote turn takes them mid-turn, as thread/settings/update gives them.
-  {
-    const { rpc, client, id } = await setup(t);
-    const { turn } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'one', text_elements: [] }] });
-    rpc.emit({ type: 'agent_start' });
-    rpc.user('u1', 'one');
-    const before = rpc.requests.length;
-    const { turn: steered } = await client.request('turn/start', { threadId: id, model: 'fixture/other', effort: 'off', input: [{ type: 'text', text: 'more', text_elements: [] }] });
-    assert.equal(steered.id, turn.id);
-    const sent = rpc.requests.slice(before);
-    // The level asked for is set again after the model, which brings its own.
-    assert.ok(sent.includes('set_model') && sent.indexOf('set_model') < sent.indexOf('set_thinking_level') && sent.indexOf('set_thinking_level') < sent.indexOf('steer'), sent.join());
-    rpc.user('u2', 'more');
-    rpc.answer('a1', 'done');
-    rpc.emit({ type: 'agent_settled' });
-    await client.notification('turn/completed', params => params.turn.id === turn.id);
-  }
-});
-
-test('a message with other settings keeps them for once Pi is idle when Pi compacts, or when it continues a run past an answer', async t => {
-  for (const mode of ['compacting', 'answered']) {
-    const { rpc, client, id } = await setup(t);
-    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
-    const request = rpc.request.bind(rpc);
-    rpc.request = async (type, params) => type === 'steer' ? (rpc.requests.push(type), { disposition: 'queued' }) : request(type, params);
-    let turn;
-    if (mode === 'compacting') {
-      ({ turn } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'one', text_elements: [] }] }));
-      rpc.emit({ type: 'agent_start' });
-      rpc.user('u1', 'one');
-      rpc.state.isCompacting = true;
-    } else {
-      // A turn started elsewhere answered through message_user, and Pi goes on.
-      rpc.emit({ type: 'agent_start' });
-      rpc.user('u1', 'one');
-      rpc.message('a1', messageUserCall('m1', 'A'));
-      rpc.message('r1', messageUserResult('m1', 'A'));
-      turn = (await client.notification('turn/started')).params.turn;
-    }
-    const before = rpc.requests.length;
-    const response = await client.raw('turn/start', { threadId: id, model: 'fixture/other', input: [{ type: 'text', text: 'more', text_elements: [] }] });
-    assert.equal(response.error, undefined, mode + JSON.stringify(response.error));
-    assert.ok(rpc.requests.slice(before).includes('steer'), mode);
-    assert.ok(!rpc.requests.slice(before).includes('set_model'), mode + rpc.requests.slice(before).join());
-    rpc.state.isCompacting = false;
-    rpc.user('u2', 'more');
-    rpc.answer('a2', 'done');
-    rpc.emit({ type: 'agent_settled' });
-    await waitFor(() => rpc.requests.slice(before).includes('set_model'), mode + ': applied once idle');
-    void turn;
-  }
-});
-
-test('a message with other settings the App sends as Pi starts a run Remote hears of while it checks steers in, the settings waiting', async t => {
+test('a message with other settings the App sends as Pi starts a run Remote hears of while it checks changes nothing of that run', async t => {
   const { rpc, client, id } = await setup(t);
   const request = rpc.request.bind(rpc);
   let started = false;
@@ -590,13 +520,11 @@ test('a message with other settings the App sends as Pi starts a run Remote hear
   };
   const before = rpc.requests.length;
   const response = await client.raw('turn/start', { threadId: id, model: 'fixture/other', input: [{ type: 'text', text: 'hi', text_elements: [] }] });
-  assert.equal(response.error, undefined, JSON.stringify(response.error));
+  // The run started elsewhere keeps its model, as before: the message is refused, and nothing of the run changed.
+  assert.equal(response.error?.message, 'Cannot change model or thinking effort while its turn is active.');
   const sent = rpc.requests.slice(before);
-  assert.ok(started && sent.includes('steer') && !sent.includes('set_model'), sent.join());
-  rpc.user('u1', 'hi');
-  rpc.answer('a1', 'done');
+  assert.ok(started && !sent.includes('steer') && !sent.includes('set_model'), sent.join());
   rpc.emit({ type: 'agent_settled' });
-  await waitFor(() => rpc.requests.slice(before).includes('set_model'), 'applied once idle');
 });
 
 test('a message the App sends as Pi starts a run while Remote sets up its turn stays in the App\'s queue, and the turn is the run\'s, its messages not the App\'s; a queued submission stays queued', async t => {
@@ -647,21 +575,6 @@ test('a message the App sends as Pi starts a run while Remote sets up its turn s
     await waitFor(() => !protocol.meta.queues[id].items.length, 'dispatched');
     assert.deepEqual((await client.turns(id, { sortDirection: 'asc' })).flatMap(x => x.items.filter(i => i.type === 'userMessage').map(i => [i.content[0].text, i.clientId])), [['from elsewhere', null]]);
   }
-});
-
-test('settings left for once Pi is idle: each one asked for replaces what was left, also with what it is now, and one not asked for stays', async t => {
-  const { protocol, rpc } = await setup(t);
-  const left = () => { const { model, effort } = protocol.deferredSettings.get(rpc.id); return { model, effort }; };
-  protocol.deferSettings(rpc, 'fixture/other', 'high');
-  protocol.deferSettings(rpc, undefined, undefined);
-  assert.deepEqual(left(), { model: 'fixture/other', effort: 'high' });
-  protocol.deferSettings(rpc, 'fixture/scripted', undefined);
-  assert.deepEqual(left(), { model: 'fixture/scripted', effort: 'high' });
-  protocol.deferSettings(rpc, undefined, 'off');
-  assert.deepEqual(left(), { model: 'fixture/scripted', effort: 'off' });
-  // A level asked for stays though only another model is asked for later, which brings its own.
-  protocol.deferSettings(rpc, 'fixture/other', undefined);
-  assert.deepEqual(left(), { model: 'fixture/other', effort: 'off' });
 });
 
 test('a compaction Pi runs on its own, then goes on with a run, ends its turn, and a message the App sends then steers into the run', async t => {
@@ -1924,16 +1837,24 @@ test('an item of a waiting turn stays with it after another turn starts', async 
   protocol.active.set(id, waiting);
 });
 
-test('input for a waiting turn may not change its workspace; a model it asks for waits for the turn to end', async t => {
+test('a turn of its own that switches the model sets the level asked for again after it, though it is the current one', async t => {
+  const { rpc, client, id } = await setup(t);
+  const before = rpc.requests.length;
+  await client.request('turn/start', { threadId: id, model: 'fixture/other', effort: 'off', input: [{ type: 'text', text: 'hi', text_elements: [] }] });
+  const sent = rpc.requests.slice(before);
+  assert.ok(sent.indexOf('set_model') >= 0 && sent.indexOf('set_model') < sent.indexOf('set_thinking_level') && sent.indexOf('set_thinking_level') < sent.indexOf('prompt'), sent.join());
+  rpc.emit({ type: 'agent_settled' });
+});
+
+test('input for a waiting turn may not change its workspace or model', async t => {
   const s = await quietSession(t);
   const { rpc, client, id } = s;
   await s.answered('First.');
   rpc.emit({ type: 'agent_start' });
   rpc.notice('n7', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
   assert.equal((await client.raw('turn/start', { threadId: id, cwd: '/elsewhere', input: [{ type: 'text', text: 'x' }] })).error?.code, -32602);
-  assert.ok(!rpc.requests.includes('steer'));
-  assert.equal((await client.raw('turn/start', { threadId: id, model: 'other/model', input: [{ type: 'text', text: 'x' }] })).error, undefined);
-  assert.ok(rpc.requests.includes('steer') && !rpc.requests.includes('set_model'));
+  assert.equal((await client.raw('turn/start', { threadId: id, model: 'other/model', input: [{ type: 'text', text: 'x' }] })).error?.code, -32602);
+  assert.ok(!rpc.requests.includes('steer') && !rpc.requests.includes('set_model'));
 });
 
 test('joining a quiet turn while it edits a file shows the edit as one when it ends', async t => {
