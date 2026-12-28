@@ -150,6 +150,7 @@ const mutations = [
   { run: input({ capable: false, extBudget: 0 }), mutateBug: 'responseNamesNewId', expect: 'Inv_DrawnOnce' },
   { run: input({ capable: false }), mutateBug: 'steerAfterAnswerStartsNextTurn', expect: 'Inv_DrawnOnce' },
   { run: input({ interrupt: true, stopFails: true }), mutateBug: 'noDeadline', expect: 'Inv_InputSettles' },
+  { run: input({ interrupt: true, stopFails: true }), mutateBug: 'busyAtDeadline', expect: 'Inv_RefusedKept' },
 
   // ---- notice-turns
   { run: notice(['N1', 'AG', 'N2']), mutateBug: 'finishSkipsInputs', expect: 'Inv_NoItemAfterTurnCompleted' },

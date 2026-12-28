@@ -79,8 +79,10 @@ export class Protocol {
     }
     if (validate) await selectModel(rpc, model ? modelIdentity(model) : rpc.state.model, effort);
     // Pi RPC has no atomic model+level command; set_model already refreshes the level Pi picks for the new model.
-    if (force ? model : modelChanged) { guard?.(rpc); await rpc.request('set_model', modelIdentity(model)); }
-    if (effort != null && (force || (validate ? effort !== rpc.state.thinkingLevel : effortChanged))) { guard?.(rpc); await applyEffort(rpc, effort); }
+    const switching = force ? model : modelChanged;
+    if (switching) { guard?.(rpc); await rpc.request('set_model', modelIdentity(model)); }
+    // A new model brings its own level: one asked for is set again.
+    if (effort != null && (force || switching || (validate ? effort !== rpc.state.thinkingLevel : effortChanged))) { guard?.(rpc); await applyEffort(rpc, effort); }
   }
 
   backwardsCursors(threadId, turns) {

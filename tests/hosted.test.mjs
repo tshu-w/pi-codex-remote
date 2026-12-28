@@ -432,7 +432,13 @@ test('a message the App starts a turn with while a turn ends waits for it and st
   }
 });
 
-test('a message the App sends while a turn whose stop failed holds on is refused in time, and leaves the thread free', async t => {
+// What the App keeps in its queue, as for a compaction.
+const queuedByApp = response => {
+  assert.equal(response.error?.code, -32600, JSON.stringify(response.error));
+  assert.equal(response.error?.data?.codexErrorInfo?.activeTurnNotSteerable?.turnKind, 'compact', JSON.stringify(response.error));
+};
+
+test('a message the App sends while a turn whose stop failed holds on is left in the App\'s queue, in time, and leaves the thread free', async t => {
   const { protocol, rpc, client, id } = await setup(t);
   protocol.turnEndMs = 50;
   rpc.emit({ type: 'agent_start' });
@@ -442,12 +448,331 @@ test('a message the App sends while a turn whose stop failed holds on is refused
   rpc.request = async (type, params) => type === 'abort' ? undefined : request(type, params);
   await client.request('turn/interrupt', { threadId: id, turnId: turn.id });
   const response = await client.raw('turn/start', { threadId: id, input: [{ type: 'text', text: 'more', text_elements: [] }] });
-  assert.equal(response.error?.message, 'Thread is already running. Use turn/steer.');
+  queuedByApp(response);
   assert.ok(!rpc.requests.some(type => ['prompt', 'steer'].includes(type)), rpc.requests.join());
   // Neither the thread's mutation nor its notifications stay held.
   await client.request('turn/interrupt', { threadId: id, turnId: turn.id });
   rpc.emit({ type: 'agent_settled' });
   assert.equal((await client.notification('turn/completed', params => params.turn.id === turn.id)).params.turn.status, 'interrupted');
+});
+
+test('a message the App sends with other settings into a turn it does not know steers into it; the settings wait for the turn to end, or apply at once to a Remote turn', async t => {
+  // A turn started elsewhere keeps its settings: they take effect once it ends.
+  {
+    const { rpc, client, id } = await setup(t);
+    rpc.emit({ type: 'agent_start' });
+    const { params: { turn } } = await client.notification('turn/started');
+    const before = rpc.requests.length;
+    const { turn: steered } = await client.request('turn/start', { threadId: id, model: 'fixture/other', clientUserMessageId: 'c-more', input: [{ type: 'text', text: 'more', text_elements: [] }] });
+    assert.equal(steered.id, turn.id);
+    assert.ok(rpc.requests.slice(before).includes('steer'));
+    assert.ok(!rpc.requests.slice(before).includes('set_model'), rpc.requests.slice(before).join());
+    rpc.user('u-more', 'more');
+    rpc.answer('a-more', 'done');
+    rpc.emit({ type: 'agent_settled' });
+    await client.notification('turn/completed', params => params.turn.id === turn.id);
+    await waitFor(() => rpc.requests.slice(before).includes('set_model'), 'settings applied after the turn');
+  }
+  // A Remote turn takes them mid-turn, as thread/settings/update gives them.
+  {
+    const { rpc, client, id } = await setup(t);
+    const { turn } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'one', text_elements: [] }] });
+    rpc.emit({ type: 'agent_start' });
+    rpc.user('u1', 'one');
+    const before = rpc.requests.length;
+    const { turn: steered } = await client.request('turn/start', { threadId: id, model: 'fixture/other', effort: 'off', input: [{ type: 'text', text: 'more', text_elements: [] }] });
+    assert.equal(steered.id, turn.id);
+    const sent = rpc.requests.slice(before);
+    // The level asked for is set again after the model, which brings its own.
+    assert.ok(sent.includes('set_model') && sent.indexOf('set_model') < sent.indexOf('set_thinking_level') && sent.indexOf('set_thinking_level') < sent.indexOf('steer'), sent.join());
+    rpc.user('u2', 'more');
+    rpc.answer('a1', 'done');
+    rpc.emit({ type: 'agent_settled' });
+    await client.notification('turn/completed', params => params.turn.id === turn.id);
+  }
+});
+
+test('a message with other settings keeps them for once Pi is idle when Pi compacts, or when it continues a run past an answer', async t => {
+  for (const mode of ['compacting', 'answered']) {
+    const { rpc, client, id } = await setup(t);
+    rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+    const request = rpc.request.bind(rpc);
+    rpc.request = async (type, params) => type === 'steer' ? (rpc.requests.push(type), { disposition: 'queued' }) : request(type, params);
+    let turn;
+    if (mode === 'compacting') {
+      ({ turn } = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: 'one', text_elements: [] }] }));
+      rpc.emit({ type: 'agent_start' });
+      rpc.user('u1', 'one');
+      rpc.state.isCompacting = true;
+    } else {
+      // A turn started elsewhere answered through message_user, and Pi goes on.
+      rpc.emit({ type: 'agent_start' });
+      rpc.user('u1', 'one');
+      rpc.message('a1', messageUserCall('m1', 'A'));
+      rpc.message('r1', messageUserResult('m1', 'A'));
+      turn = (await client.notification('turn/started')).params.turn;
+    }
+    const before = rpc.requests.length;
+    const response = await client.raw('turn/start', { threadId: id, model: 'fixture/other', input: [{ type: 'text', text: 'more', text_elements: [] }] });
+    assert.equal(response.error, undefined, mode + JSON.stringify(response.error));
+    assert.ok(rpc.requests.slice(before).includes('steer'), mode);
+    assert.ok(!rpc.requests.slice(before).includes('set_model'), mode + rpc.requests.slice(before).join());
+    rpc.state.isCompacting = false;
+    rpc.user('u2', 'more');
+    rpc.answer('a2', 'done');
+    rpc.emit({ type: 'agent_settled' });
+    await waitFor(() => rpc.requests.slice(before).includes('set_model'), mode + ': applied once idle');
+    void turn;
+  }
+});
+
+test('a message with other settings the App sends as Pi starts a run Remote hears of while it checks steers in, the settings waiting', async t => {
+  const { rpc, client, id } = await setup(t);
+  const request = rpc.request.bind(rpc);
+  let started = false;
+  rpc.request = async (type, params) => {
+    if (type === 'get_state' && !started) { started = true; rpc.state.isStreaming = true; rpc.emit({ type: 'agent_start' }); }
+    if (type === 'steer') { rpc.requests.push(type); return { disposition: 'queued' }; }
+    return request(type, params);
+  };
+  const before = rpc.requests.length;
+  const response = await client.raw('turn/start', { threadId: id, model: 'fixture/other', input: [{ type: 'text', text: 'hi', text_elements: [] }] });
+  assert.equal(response.error, undefined, JSON.stringify(response.error));
+  const sent = rpc.requests.slice(before);
+  assert.ok(started && sent.includes('steer') && !sent.includes('set_model'), sent.join());
+  rpc.user('u1', 'hi');
+  rpc.answer('a1', 'done');
+  rpc.emit({ type: 'agent_settled' });
+  await waitFor(() => rpc.requests.slice(before).includes('set_model'), 'applied once idle');
+});
+
+test('a message the App sends as Pi starts a run while Remote sets up its turn stays in the App\'s queue, and the turn is the run\'s, its messages not the App\'s; a queued submission stays queued', async t => {
+  // Pi starts a run, with messages of its own or none, as Remote reads its entries for the turn, or once it sent the prompt.
+  for (const when of ['get_entries', 'get_entries quiet', 'prompt', 'prompt twice']) {
+    const { protocol, rpc, client, id } = await setup(t);
+    const request = rpc.request.bind(rpc);
+    let started = false;
+    const others = when === 'prompt twice' ? [['x1', 'from elsewhere'], ['x2', 'again']] : when.endsWith('quiet') ? [] : [['x1', 'from elsewhere']];
+    rpc.request = async (type, params) => {
+      if (type === when.split(' ')[0] && protocol.active.has(id) && !started) { started = true; rpc.state.isStreaming = true; if (others.length) rpc.emit({ type: 'agent_start' }); for (const [k, v] of others) rpc.user(k, v); }
+      if (type === 'prompt' && rpc.state.isStreaming && !params?.streamingBehavior) { rpc.requests.push(type); throw new Error("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."); }
+      if (type === 'steer') { rpc.requests.push(type); return { disposition: 'queued' }; }
+      return request(type, params);
+    };
+    queuedByApp(await client.raw('turn/start', { threadId: id, clientUserMessageId: 'c-u', input: [{ type: 'text', text: 'hi', text_elements: [] }] }));
+    assert.ok(!rpc.requests.includes('steer'), when);
+    if (!others.length) rpc.emit({ type: 'agent_start' });
+    rpc.answer('a1', 'done');
+    rpc.emit({ type: 'agent_settled' });
+    await waitFor(() => !protocol.active.has(id), 'settled');
+    // Every turn that started completed, none failed.
+    assert.ok(client.records.filter(r => r.method === 'turn/completed').every(r => r.params.turn.status === 'completed'), when);
+    const users = items => items.filter(i => i.type === 'userMessage').map(i => [i.content[0].text, i.clientId]);
+    const expected = others.map(([, v]) => [v, null]);
+    assert.deepEqual(users(client.completedItems()), expected, when);
+    assert.deepEqual((await client.turns(id, { sortDirection: 'asc' })).flatMap(x => users(x.items)), expected, when);
+  }
+  {
+    const { protocol, rpc, client, id } = await setup(t);
+    await client.request('thread/queue/add', { threadId: id, clientUserMessageId: 'q1', input: [{ type: 'text', text: 'later' }] });
+    const request = rpc.request.bind(rpc);
+    let reads = 0;
+    rpc.request = async (type, params) => {
+      // Pi starts a run with a message of its own once Remote sent the queued prompt.
+      if (type === 'prompt' && protocol.active.has(id) && !reads++) { rpc.state.isStreaming = true; rpc.emit({ type: 'agent_start' }); rpc.user('x1', 'from elsewhere'); }
+      if (type === 'prompt' && rpc.state.isStreaming && !params?.streamingBehavior) throw new Error("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.");
+      if (type === 'steer') { rpc.requests.push(type); return { disposition: 'queued' }; }
+      return request(type, params);
+    };
+    assert.ok((await client.raw('thread/queue/start', { threadId: id })).error);
+    assert.ok(!rpc.requests.includes('steer'));
+    assert.equal(protocol.meta.queues[id].items.length, 1);
+    assert.deepEqual(client.completedItems().filter(i => i.type === 'userMessage').map(i => [i.content[0].text, i.clientId]), [['from elsewhere', null]]);
+    rpc.answer('a1', 'done');
+    rpc.emit({ type: 'agent_settled' });
+    // Once Pi is done, the queue sends it.
+    await waitFor(() => !protocol.meta.queues[id].items.length, 'dispatched');
+    assert.deepEqual((await client.turns(id, { sortDirection: 'asc' })).flatMap(x => x.items.filter(i => i.type === 'userMessage').map(i => [i.content[0].text, i.clientId])), [['from elsewhere', null]]);
+  }
+});
+
+test('settings left for once Pi is idle: each one asked for replaces what was left, also with what it is now, and one not asked for stays', async t => {
+  const { protocol, rpc } = await setup(t);
+  const left = () => { const { model, effort } = protocol.deferredSettings.get(rpc.id); return { model, effort }; };
+  protocol.deferSettings(rpc, 'fixture/other', 'high');
+  protocol.deferSettings(rpc, undefined, undefined);
+  assert.deepEqual(left(), { model: 'fixture/other', effort: 'high' });
+  protocol.deferSettings(rpc, 'fixture/scripted', undefined);
+  assert.deepEqual(left(), { model: 'fixture/scripted', effort: 'high' });
+  protocol.deferSettings(rpc, undefined, 'off');
+  assert.deepEqual(left(), { model: 'fixture/scripted', effort: 'off' });
+  // A level asked for stays though only another model is asked for later, which brings its own.
+  protocol.deferSettings(rpc, 'fixture/other', undefined);
+  assert.deepEqual(left(), { model: 'fixture/other', effort: 'off' });
+});
+
+test('a compaction Pi runs on its own, then goes on with a run, ends its turn, and a message the App sends then steers into the run', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  const request = rpc.request.bind(rpc);
+  rpc.request = async (type, params) => type === 'steer' ? (rpc.requests.push(type), { disposition: 'queued' }) : request(type, params);
+  rpc.emit({ type: 'compaction_start', reason: 'threshold' });
+  const compaction = protocol.active.get(id);
+  assert.equal(compaction.kind, 'compaction');
+  await waitFor(() => compaction.priorEntries, 'read');
+  // Another Agent's report arrives as it compacts, which shows once Remote has read who sent it.
+  rpc.notice('n1', { customType: 'pi-agents', content: '<agent-result name="w" id="0w" status="done">\nok\n</agent-result>', details: { results: [{ name: 'w', id: '0w', status: 'done', body: 'ok' }] } });
+  rpc.state.isStreaming = true;
+  const result = { summary: 'Earlier', firstKeptEntryId: 'none', tokensBefore: 1 };
+  rpc.append({ type: 'compaction', id: 'c1', ...result });
+  rpc.emit({ type: 'compaction_end', reason: 'threshold', result });
+  assert.equal((await client.notification('turn/completed', params => params.turn.id === compaction.turn.id)).params.turn.status, 'completed');
+  // The report shows in the compaction's turn, before it completes, as history has it.
+  const completedAt = client.records.findIndex(r => r.method === 'turn/completed' && r.params.turn.id === compaction.turn.id);
+  const reportAt = client.records.findIndex(r => r.method === 'item/completed' && r.params.turnId === compaction.turn.id && r.params.item.type !== 'contextCompaction');
+  assert.ok(reportAt >= 0 && reportAt < completedAt, JSON.stringify(client.records.filter(r => r.params?.turnId === compaction.turn.id).map(r => [r.method, r.params.item?.type])));
+  const run = protocol.active.get(id);
+  // A run started elsewhere, which keeps its settings.
+  assert.ok(run && run !== compaction && !run.kind && run.external);
+  const response = await client.raw('turn/start', { threadId: id, input: [{ type: 'text', text: 'more', text_elements: [] }] });
+  assert.equal(response.error, undefined, JSON.stringify(response.error));
+  assert.equal(response.result.turn.id, run.turn.id);
+  assert.ok(rpc.requests.includes('steer'));
+  rpc.user('u1', 'more');
+  rpc.answer('a1', 'done');
+  rpc.emit({ type: 'agent_settled' });
+  await client.notification('turn/completed', params => params.turn.id === run.turn.id);
+});
+
+test('a message the App sends as Pi begins compacting while Remote sets up its turn stays in the App\'s queue, and the compaction has its turn', async t => {
+  // Pi begins compacting as Remote reads its entries for a queued submission: once the compaction ends, the queue sends it.
+  {
+    const { protocol, rpc, client, id } = await setup(t);
+    await client.request('thread/queue/add', { threadId: id, clientUserMessageId: 'q1', input: [{ type: 'text', text: 'later' }] });
+    const request = rpc.request.bind(rpc);
+    let started = false;
+    rpc.request = async (type, params) => {
+      if (type === 'get_entries' && protocol.active.has(id) && !started) { started = true; rpc.state.isCompacting = true; rpc.emit({ type: 'compaction_start', reason: 'threshold' }); }
+      if (type === 'prompt' && rpc.state.isCompacting) throw new Error('Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.');
+      return request(type, params);
+    };
+    assert.ok((await client.raw('thread/queue/start', { threadId: id })).error);
+    assert.equal(protocol.meta.queues[id].items.length, 1);
+    assert.equal(protocol.active.get(id)?.kind, 'compaction');
+    rpc.state.isCompacting = false;
+    const result = { summary: 'Earlier', firstKeptEntryId: 'none', tokensBefore: 1 };
+    rpc.append({ type: 'compaction', id: 'c1', ...result });
+    rpc.emit({ type: 'compaction_end', reason: 'threshold', result });
+    await waitFor(() => !protocol.meta.queues[id].items.length, 'queue sends it once the compaction ends');
+  }
+  for (const idle of [false, true]) {
+    const { protocol, rpc, client, id } = await setup(t);
+    if (idle) await client.request('thread/queue/add', { threadId: id, clientUserMessageId: 'q1', input: [{ type: 'text', text: 'later' }] });
+    const request = rpc.request.bind(rpc);
+    let started = false;
+    rpc.request = async (type, params) => {
+      if (type === 'prompt' && protocol.active.has(id) && !started) {
+        started = true; rpc.state.isCompacting = true; rpc.emit({ type: 'compaction_start', reason: 'threshold' });
+        throw new Error('Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.');
+      }
+      return request(type, params);
+    };
+    const response = idle ? await client.raw('thread/queue/start', { threadId: id }) : await client.raw('turn/start', { threadId: id, input: [{ type: 'text', text: 'hi', text_elements: [] }] });
+    if (idle) { assert.ok(response.error); assert.equal(protocol.meta.queues[id].items.length, 1); }
+    else queuedByApp(response);
+    const compaction = protocol.active.get(id);
+    assert.equal(compaction?.kind, 'compaction', String(idle));
+    const mine = client.records.find(r => r.method === 'turn/started').params.turn.id;
+    assert.equal(client.records.find(r => r.method === 'turn/completed' && r.params.turn.id === mine)?.params.turn.status, 'completed');
+    rpc.state.isCompacting = false;
+    rpc.emit({ type: 'compaction_end', reason: 'threshold', aborted: true });
+    await waitFor(() => !protocol.active.has(id) || protocol.active.get(id) !== compaction, 'compaction ends');
+  }
+});
+
+test('a run Pi starts and ends as Remote reads its entries for a turn shows on its own, and the App keeps the message', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  const request = rpc.request.bind(rpc);
+  let started = false;
+  rpc.request = async (type, params) => {
+    if (type === 'get_entries' && protocol.active.has(id) && !started) {
+      started = true;
+      rpc.emit({ type: 'agent_start' }); rpc.user('x1', 'from elsewhere'); rpc.answer('a0', 'ok'); rpc.emit({ type: 'agent_settled' });
+    }
+    return request(type, params);
+  };
+  queuedByApp(await client.raw('turn/start', { threadId: id, clientUserMessageId: 'c-u', input: [{ type: 'text', text: 'hi', text_elements: [] }] }));
+  assert.ok(!rpc.requests.includes('prompt'));
+  await waitFor(() => !protocol.active.has(id), 'settled');
+  const users = items => items.filter(i => i.type === 'userMessage').map(i => [i.content[0].text, i.clientId]);
+  assert.deepEqual(users(client.completedItems()), [['from elsewhere', null]]);
+  assert.deepEqual((await client.turns(id, { sortDirection: 'asc' })).flatMap(x => users(x.items)), [['from elsewhere', null]]);
+});
+
+test('events Pi sends while it refuses the prompt replay as they came: what follows an answer in them opens the next turn, live and in history', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  rpc.message('s1', { role: 'system', content: '', toolsAdded: [{ name: 'message_user' }], timestamp: 0 });
+  const request = rpc.request.bind(rpc);
+  let started = false;
+  rpc.request = async (type, params) => {
+    if (type === 'prompt' && protocol.active.has(id) && !started) {
+      started = true; rpc.state.isStreaming = true;
+      rpc.emit({ type: 'agent_start' });
+      rpc.user('x1', 'one');
+      rpc.message('c1', messageUserCall('m1', 'A'));
+      rpc.message('r1', messageUserResult('m1', 'A'));
+      rpc.user('x2', 'two');
+      rpc.message('c2', messageUserCall('m2', 'B'));
+      rpc.message('r2', messageUserResult('m2', 'B'));
+      throw new Error("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.");
+    }
+    return request(type, params);
+  };
+  queuedByApp(await client.raw('turn/start', { threadId: id, input: [{ type: 'text', text: 'hi', text_elements: [] }] }));
+  rpc.answer('a3', 'done');
+  rpc.emit({ type: 'agent_settled' });
+  await waitFor(() => !protocol.active.has(id), 'settled');
+  const view = items => items.filter(i => ['userMessage', 'agentMessage'].includes(i.type) && (i.type === 'userMessage' || i.phase === 'final_answer')).map(i => i.text ?? i.content[0].text);
+  const live = [...new Set(client.records.filter(r => r.method === 'turn/started').map(r => r.params.turn.id))].map(turnId => view(client.completedItems(turnId)));
+  const read = (await phone(protocol).turns(id, { sortDirection: 'asc' })).map(x => view(x.items));
+  assert.deepEqual(live, [['one', 'A'], ['two', 'B']]);
+  assert.deepEqual(read, live);
+});
+
+test('a message the App sends while Remote runs a shell command of its own is left in the App\'s queue', async t => {
+  const { protocol, rpc, client, id } = await setup(t);
+  protocol.turnEndMs = 50;
+  let release;
+  const request = rpc.request.bind(rpc);
+  rpc.request = async (type, params) => type === 'bash' ? new Promise(r => { release = () => r({ output: '', exitCode: 0, cancelled: false }); }) : request(type, params);
+  await client.request('thread/shellCommand', { threadId: id, command: 'sleep 9' });
+  await waitFor(() => release, 'shell runs');
+  queuedByApp(await client.raw('turn/start', { threadId: id, input: [{ type: 'text', text: 'more', text_elements: [] }] }));
+  release();
+  await waitFor(() => !protocol.active.has(id), 'shell done');
+});
+
+test('a message the App sends as Pi starts a run Remote has not heard of yet steers into it, or is left in the App\'s queue', async t => {
+  for (const heard of [true, false]) {
+    const { protocol, rpc, client, id } = await setup(t);
+    protocol.turnEndMs = 200;
+    const request = rpc.request.bind(rpc);
+    // Pi refuses a prompt while it runs, as Pi does.
+    rpc.request = async (type, params) => {
+      if (type === 'prompt' && rpc.state.isStreaming && !params?.streamingBehavior) throw new Error("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.");
+      if (type === 'steer') { rpc.requests.push(type); return { disposition: 'queued' }; }
+      return request(type, params);
+    };
+    // Another Agent's report started a run, whose events are still on their way.
+    rpc.state.isStreaming = true;
+    if (heard) setTimeout(() => rpc.emit({ type: 'agent_start' }), 20);
+    const response = await client.raw('turn/start', { threadId: id, clientUserMessageId: 'c-u', input: [{ type: 'text', text: 'hi', text_elements: [] }] });
+    if (heard) {
+      assert.equal(response.error, undefined, JSON.stringify(response.error));
+      assert.equal(response.result.turn.id, protocol.active.get(id).turn.id);
+      assert.ok(rpc.requests.includes('steer'));
+    } else queuedByApp(response);
+    rpc.emit({ type: 'agent_settled' });
+  }
 });
 
 test('a message the App sends after a stop resumes the queue, which the stopped turn paused as it ended', async t => {
@@ -1546,15 +1871,16 @@ test('an item of a waiting turn stays with it after another turn starts', async 
   protocol.active.set(id, waiting);
 });
 
-test('input for a waiting turn may not change its workspace or model', async t => {
+test('input for a waiting turn may not change its workspace; a model it asks for waits for the turn to end', async t => {
   const s = await quietSession(t);
   const { rpc, client, id } = s;
   await s.answered('First.');
   rpc.emit({ type: 'agent_start' });
   rpc.notice('n7', { customType: 'pi-agents', content: '<agent-message name="w" id="0w">\nwork\n</agent-message>', details: { delivery: 'followUp', sender: { id: '0w', name: 'w' } } });
   assert.equal((await client.raw('turn/start', { threadId: id, cwd: '/elsewhere', input: [{ type: 'text', text: 'x' }] })).error?.code, -32602);
-  assert.equal((await client.raw('turn/start', { threadId: id, model: 'other/model', input: [{ type: 'text', text: 'x' }] })).error?.code, -32602);
-  assert.ok(!rpc.requests.includes('steer') && !rpc.requests.includes('set_model'));
+  assert.ok(!rpc.requests.includes('steer'));
+  assert.equal((await client.raw('turn/start', { threadId: id, model: 'other/model', input: [{ type: 'text', text: 'x' }] })).error, undefined);
+  assert.ok(rpc.requests.includes('steer') && !rpc.requests.includes('set_model'));
 });
 
 test('joining a quiet turn while it edits a file shows the edit as one when it ends', async t => {

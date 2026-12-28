@@ -249,6 +249,8 @@ export function runInputModel({ capable = true, extBudget = 2, interrupt = false
         } else {
           n.sub = 'err';
           n.site = msg.site;
+          // An error the App knows, as for a compaction, keeps U in its queue.
+          n.appKeeps = Boolean(msg.appKeeps);
         }
       });
     }
@@ -334,8 +336,8 @@ export function runInputModel({ capable = true, extBudget = 2, interrupt = false
           Object.assign(n.st, { pc: 'waitEnd', target: cur.id, viaFinishing: cur.finishing });
         }));
       } else {
-        // applyRpcSettings() changes nothing while a turn is active (it refuses a change), so it settles in microtasks,
-        // and turn/steer's checks run in this step.
+        // U carries no other settings, so applyRpcSettings() changes nothing and settles in microtasks, and turn/steer's
+        // checks run in this step.
         step(cur ? `steerIntoActive: ${cur.id} is active -> turn/steer(${cur.id})` : 'steerIntoActive: no active turn -> rpc()/takeover()', holding((n) => {
           if (!cur) return check1(n);
           n.st.pc = 'steering';
@@ -353,7 +355,7 @@ export function runInputModel({ capable = true, extBudget = 2, interrupt = false
       }
       // turnEndMs passes; modeled only where nothing else can end the wait.
       if (s.pi.stuck && !left && mutateBug !== 'noDeadline') {
-        step(`steerIntoActive: turnEnds(${st.target}) times out -> busy`, (n) => finishStart(n, { ok: false, site: 'deadline' }));
+        step(`steerIntoActive: turnEnds(${st.target}) times out -> compactTurn()`, (n) => finishStart(n, { ok: false, site: 'deadline', appKeeps: mutateBug !== 'busyAtDeadline' }));
       }
     }
     if (st?.pc === 'await') {
@@ -436,6 +438,11 @@ export function runInputModel({ capable = true, extBudget = 2, interrupt = false
         name: 'Inv_InputAccepted',
         // A Pi stuck after a failed stop takes no input.
         check: (s) => (s.sub === 'err' && !(s.site === 'deadline' && s.pi.stuck) ? `the App's message was refused at the ${s.site}` : null),
+      },
+      {
+        // (b) A message refused because the turn did not end in time stays in the App's queue.
+        name: 'Inv_RefusedKept',
+        check: (s) => (s.sub === 'err' && s.site === 'deadline' && !s.appKeeps ? 'the App\'s message was refused as busy, and the App drops it' : null),
       },
       {
         // (c) A message the App sent is taken and shown exactly once; a refused one never.

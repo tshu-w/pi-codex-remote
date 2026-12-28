@@ -101,7 +101,7 @@ export const queueMethods = {
     if (q?.paused) await this.saveQueue(threadId, { ...q, paused: false });
     this.scheduleQueue(threadId);
   },
-  queueFinished(active) { this.scheduleQueue(active.rpc.id, !active.external && (active.interrupted || Boolean(active.error))); },
+  queueFinished(active) { this.applyDeferredSettings(active.rpc.id); this.scheduleQueue(active.rpc.id, !active.external && (active.interrupted || Boolean(active.error))); },
   scheduleQueue(threadId, pause = false) {
     if (this.queueClosing || !this.meta.queues?.[threadId]) return;
     const token = pause ? {} : undefined;

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { commandOutputDelta, failToolItem, noticeItems, toolItem, updateToolItem } from '../items.mjs';
-import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, textElementsOf, agentItem, textPhase, completedTextPhase, messageUserLoadout, answerText, answerOnly, answerId, toUserText, appOf } from '../codex.mjs';
+import { seconds, invalid, invalidRequest, workspaceSettings, executionSettings, providerSettings, modelIdentity, inputPrompt, textElementsOf, agentItem, textPhase, completedTextPhase, messageUserLoadout, answerText, answerOnly, answerId, toUserText, appOf, modelKey } from '../codex.mjs';
 import { appItem } from './mcp-apps.mjs';
 import { canFoldQuietTurn, quietHost, summaryAnswers, turnView, shows } from '../pages.mjs';
 import { remotePrompt } from '../via.mjs';
@@ -260,7 +260,7 @@ export const turnsMethods = {
     const effort = executionSettings(p), prompt = inputPrompt(p.input, this.attachments, emit);
     if (p.model) modelIdentity(p.model);
     if (emit) this.subscribe(p.threadId, emit);
-    let rpc, split;
+    let rpc, split, deferAfter = false;
     const busy = () => Object.assign(invalid('Thread is already running. Use turn/steer.'), { unsent: true });
     // A turn Pi started while the App sent this, or one the App does not see yet, takes it as a steer.
     for (;;) {
@@ -272,17 +272,27 @@ export const turnsMethods = {
       const external = !this.meta.owned?.[p.threadId];
       rpc = split ? await this.rpc(p.threadId) : external ? await this.takeover(p, effort, prompt, { join: !idle }) : await this.rpc(p.threadId);
       workspaceSettings(p, rpc.cwd); providerSettings(p, rpc);
+      // Pi may run already, as for another Agent's report, before Remote hears of it: the turn that starts takes this as a
+      // steer, or, should none show in time, the App keeps it in its queue.
+      if (!idle && !split) {
+        if (!this.active.has(p.threadId)) await rpc.refresh();
+        if (this.active.has(p.threadId)) continue;
+        if (rpc.state.isStreaming) { if (await this.turnShows(p.threadId)) continue; throw compactTurn(); }
+      }
       if (split) {
-        if (rpc.state.isStreaming) await this.applyRpcSettings(rpc, p.model, effort, { checkActive: true, checkBusy: true });
-        else await this.applyRpcSettings(rpc, p.model, effort, { force: true });
+        // The run the message continues keeps its settings, which take effect once Pi is idle.
+        deferAfter = rpc.state.isStreaming;
+        if (!deferAfter && await this.ownSettings(rpc, p, effort)) continue;
         if (external) { (this.meta.owned ??= {})[p.threadId] = true; await this.saveMetadata(); }
-      } else if (!external) await this.applyRpcSettings(rpc, p.model, effort, { force: true });
+      } else if (!external && await this.ownSettings(rpc, p, effort)) continue;
       if (prompt.images?.length && !rpc.state.model?.input?.includes('image')) throw invalid('The selected Pi model does not support image input.');
       // Pi went on meanwhile: in a turn, or after one that answered.
       if (!this.active.has(p.threadId) && this.steerSplits.get(p.threadId) === split) break;
       if (idle) throw busy();
     }
     if (!idle) this.notePausesBefore(p.threadId);
+    // This message's settings supersede those an earlier one left for once Pi is idle.
+    if (!deferAfter) this.deferredSettings?.delete(p.threadId);
     const initialUser = { clientId: p.clientUserMessageId ?? null, textElements: textElementsOf(p.input) };
     const active = this.startOperationTurn(rpc, undefined, turnId, { users: [initialUser], notify: false });
     if (split) {
@@ -293,21 +303,72 @@ export const turnsMethods = {
     }
     active.acceptance = new Promise(r => { active.accept = r; });
     const dropInitial = () => { const i = active.users.indexOf(initialUser); if (i >= (active.observedUsers ?? 0)) active.users.splice(i, 1); };
+    // What Pi sends until it answers a prompt waits for the answer: Pi refuses the prompt while a run it started after its
+    // state was read, as for another Agent's report, or a compaction, takes messages of its own. Replayed as they came, with
+    // the counts Pi had then, as a join replays what it buffered.
+    if (!split) active.heldEvents = [];
+    const release = () => {
+      const held = active.heldEvents ?? [], seq = rpc.eventSeq;
+      active.heldEvents = undefined;
+      for (const h of held) {
+        rpc.replayMessageEnds = h.messageEnds; rpc.eventSeq = h.seq;
+        try { this.event(rpc, h.event); } finally { rpc.replayMessageEnds = undefined; rpc.eventSeq = seq; }
+      }
+    };
+    // Messages Pi ends from here on are this turn's, as those of a run Pi starts meanwhile, which the snapshot may hold.
+    const ends = rpc.replayMessageEnds ?? rpc.messageEnds;
     try {
       const snap = await this.rpcEntries(rpc), { entries } = snap;
       this.rememberAgents(rpc, entries);
-      active.priorEntries = new Set(entries.map(e => e.id));
+      const msgs = entries.filter(e => e.type === 'message' || e.type === 'custom_message'), late = Math.max(0, (rpc.messageEndsAt?.get(snap) ?? ends) - ends);
+      const own = new Set(late ? msgs.slice(-late).map(e => e.id) : []);
+      active.priorEntries = new Set(entries.filter(e => !own.has(e.id)).map(e => e.id));
       active.priorSeq = rpc.eventSeqAt?.get(snap) ?? (rpc.eventSeq ?? 0);
       active.startCapable = rpc.loadout?.capable;
       this.notify(rpc.id, 'thread/status/changed', { threadId: rpc.id, status: { type: 'active', activeFlags: [] } });
       this.notify(rpc.id, 'turn/started', { threadId: rpc.id, turn: { ...active.turn, items: [], itemsView: 'notLoaded' } });
       const interrupted = Boolean(active.interrupted || active.interruptRequested);
       if (!interrupted && split) await rpc.refresh();
-      const useSteer = Boolean(split && rpc.state.isStreaming);
+      let useSteer = Boolean(split && rpc.state.isStreaming);
       if (split) active.preSendUsers = (active.preSendUserSeqs ?? []).filter(s => s > active.priorSeq).length;
       if (!useSteer) { active.awaitingSteerUser = false; if (split) active.startCapable = rpc.loadout?.capable; }
+      if (!useSteer && !interrupted) active.heldEvents ??= [];
+      // The run the message was to continue ended: a turn of its own takes the settings asked for.
+      // Should Pi start a run meanwhile, they wait for it, and Pi refuses the prompt (below).
+      if (deferAfter && !useSteer) {
+        const raced = {};
+        try { await this.applyRpcSettings(rpc, p.model, effort, { force: true, guard: r => { if (r.state.isStreaming || r.state.isCompacting || r.compacting) throw raced; } }); deferAfter = false; this.deferredSettings?.delete(p.threadId); }
+        catch (e) { if (e !== raced) throw e; }
+      }
+      // Pi ran or compacted before Remote sent anything, as for another Agent's report: this turn ends with nothing, what
+      // Pi did shows on its own, and the input stays with the App, or in the queue.
+      if (!useSteer && !interrupted && active.heldEvents?.some(h => ['agent_start', 'message_start', 'message_end', 'compaction_start'].includes(h.event.type))) {
+        dropInitial(); active.accept(true);
+        this.finishNotification(active);
+        release();
+        throw Object.assign(idle ? busy() : compactTurn(), { handedOver: true });
+      }
       active.sent = useSteer ? 'steer' : 'prompt';
-      const res = interrupted ? { disposition: 'handled' } : await rpc.request(useSteer ? 'steer' : 'prompt', remotePrompt(rpc, prompt));
+      const send = steer => rpc.request(steer ? 'steer' : 'prompt', remotePrompt(rpc, prompt));
+      let res;
+      try { res = interrupted ? { disposition: 'handled' } : await send(useSteer); } catch (e) {
+        // Pi began compacting after its state was read: this turn ends with nothing, the compaction has a turn of its own, and
+        // the input stays with the App, or in the queue.
+        if (!useSteer && /^Cannot submit a prompt while compaction is in progress/.test(e.message)) {
+          dropInitial(); active.accept(true);
+          this.finishNotification(active);
+          release();
+          throw Object.assign(idle ? busy() : compactTurn(), { handedOver: true });
+        }
+        if (useSteer || !/^Agent is already processing/.test(e.message)) { release(); throw e; }
+        // Then this turn is that run's, as one started elsewhere, and the input stays with the App, or in the queue.
+        dropInitial();
+        Object.assign(active, { sent: undefined, external: true });
+        active.accept(true);
+        release();
+        throw Object.assign(idle ? busy() : compactTurn(), { handedOver: true });
+      }
+      release();
       if (interrupted) active.interrupted = true;
       if (res?.disposition === 'handled' && active.imageRejection) throw invalid(active.imageRejection);
       if (res?.disposition === 'handled') { active.awaitingSteerUser = false; dropInitial(); }
@@ -318,6 +379,7 @@ export const turnsMethods = {
         }
       }
       active.accept(true);
+      if (deferAfter) this.deferSettings(rpc, p.model, effort);
       if (res?.disposition === 'handled') await this.finish(active);
       else if (!active.finished && !active.split) {
         const { entries: after } = await this.rpcEntries(rpc);
@@ -328,6 +390,8 @@ export const turnsMethods = {
       }
       return structuredClone(turnView(active.turn, 'notLoaded'));
     } catch (e) {
+      if (e.handedOver) throw e;
+      release();
       dropInitial();
       active.accept(false); active.error = e.message;
       if (rpc.failure) { await rpc.close(); this.finishNotification(active); }
@@ -343,19 +407,24 @@ export const turnsMethods = {
       // Pi relays agent_settled only after its hooks, so while one compacts the events still say it streams.
       if (active.rpc.state.isCompacting) await active.rpc.refresh();
       if (this.active.get(p.threadId) !== active) continue;
-      if (compactingFor(active)) throw compactTurn();
-      if (active.kind) throw invalid('Thread is already running. Use turn/steer.');
+      // A turn that takes no input, as a shell command of Remote's own, or one that does not end in time, as when its stop
+      // failed, leaves the message to the App, which keeps it in its queue, as for a compaction.
+      if (compactingFor(active) || active.kind) throw compactTurn();
       // One that is ending ends first, as it may fold or show; a stop the user asked for, too.
-      // It may not end, as when its stop failed: then this goes, so as not to hold the thread up.
       if (active.finishing || active.interrupted || active.interruptRequested) {
         if (await this.turnEnds(active)) continue;
-        throw invalid('Thread is already running. Use turn/steer.');
+        throw compactTurn();
       }
       workspaceSettings(p, active.rpc.cwd); providerSettings(p, active.rpc);
-      await this.applyRpcSettings(active.rpc, p.model, effort, { checkActive: true });
+      // As in Codex, a Remote turn takes other settings from Pi's next model call; one started elsewhere, or a compaction,
+      // which sized its context for the current model, keeps its own: they take effect once Pi is idle.
+      const compacting = rpc => rpc.compacting || rpc.state.isCompacting;
+      const now = !active.external && !compacting(active.rpc);
+      if (now) { await this.applyRpcSettings(active.rpc, p.model, effort, { guard: rpc => { if (this.active.get(p.threadId) !== active || compacting(rpc)) throw compactTurn(); } }); this.supersedeSettings(p.threadId, p.model, effort); }
       this.notePausesBefore(p.threadId);
       try {
         const { turnId: targetId } = await turnsHandlers['turn/steer'].call(this, { threadId: p.threadId, expectedTurnId: active.turn.id, input: p.input, clientUserMessageId: p.clientUserMessageId }, emit);
+        if (!now) this.deferSettings(active.rpc, p.model, effort);
         let target = active;
         for (let t = active; t; t = t.next) if (t.turn.id === targetId) { target = t; break; }
         return structuredClone(turnView(target.turn, 'notLoaded'));
@@ -368,6 +437,63 @@ export const turnsMethods = {
 
   /** The queue pause a turn that ended asked for, which the turn/start sending input now supersedes (queueResume). */
   notePausesBefore(threadId) { (this.pausesBefore ??= new Map()).set(threadId, this.queuePausing?.get(threadId)); },
+
+  /** Sets the settings a turn of its own asks for; true when Pi started a run meanwhile, which the input then goes to. */
+  async ownSettings(rpc, p, effort) {
+    const raced = Object.assign(new Error('raced'), { raced: true });
+    try {
+      await this.applyRpcSettings(rpc, p.model, effort, { force: true, guard: () => {
+        if (this.active.has(p.threadId) || rpc.state.isStreaming) throw raced;
+        // A compaction, which sized its context for the current model, keeps it: the App keeps the input.
+        if (rpc.state.isCompacting || rpc.compacting) throw compactTurn();
+      } });
+    }
+    catch (e) { if (e !== raced) throw e; return true; }
+    return false;
+  },
+
+  /** Whether a turn becomes the thread's active one within `turnEndMs`. */
+  async turnShows(threadId) {
+    for (const end = Date.now() + this.turnEndMs; !this.active.has(threadId) && Date.now() < end;) await new Promise(r => setTimeout(r, 10));
+    return this.active.has(threadId);
+  },
+
+  /** Settings a message sent into a turn started elsewhere asked for, which apply once the thread is idle. */
+  deferSettings(rpc, model, effort) {
+    // Each one asked for replaces what was left before, also with what it is now, which applying compares; one not asked
+    // for stays.
+    const prev = this.deferredSettings?.get(rpc.id), next = { rpc, model: model ?? prev?.model, effort: effort ?? prev?.effort };
+    if (next.model == null && next.effort == null) return;
+    (this.deferredSettings ??= new Map()).set(rpc.id, next);
+  },
+
+  /** Drops what settings left for once Pi is idle those just applied replace. */
+  supersedeSettings(threadId, model, effort) {
+    const left = this.deferredSettings?.get(threadId);
+    if (!left) return;
+    if (model != null) left.model = undefined;
+    if (effort != null) left.effort = undefined;
+    if (left.model == null && left.effort == null) this.deferredSettings.delete(threadId);
+  },
+
+  applyDeferredSettings(threadId) {
+    const settings = this.deferredSettings?.get(threadId);
+    if (!settings) return;
+    void (async () => {
+      let release;
+      try {
+        release = await this.acquireThreadMutation(threadId);
+        const { rpc } = settings;
+        // A message since brought its own; or Pi went on, which keeps them for when it is done.
+        const busy = () => this.loaded.get(threadId) !== rpc || this.active.has(threadId) || rpc.state.isStreaming || rpc.state.isCompacting || rpc.compacting;
+        if (this.deferredSettings?.get(threadId) !== settings || busy()) return;
+        this.deferredSettings.delete(threadId);
+        try { await this.applyRpcSettings(rpc, settings.model, settings.effort, { guard: () => { if (busy()) throw Object.assign(new Error('busy'), { busy: true }); } }); }
+        catch (e) { if (!e.busy) throw e; if (!this.deferredSettings.has(threadId)) this.deferredSettings.set(threadId, settings); }
+      } catch (e) { this.notifyError(threadId, '', e.message); }
+      finally { release?.(); }
+    })();
+  },
 
   /** Whether `active` stops being its thread's active turn, or the finish() it is in returns, within `turnEndMs`. */
   async turnEnds(active) {
@@ -1016,7 +1142,7 @@ export const turnsMethods = {
       }
     };
     if (!active && this.steerSplits.has(rpc.id)) {
-      if (event.type === 'agent_settled') { this.steerSplits.delete(rpc.id); this.scheduleQueue(rpc.id); void this.releaseIdle(); return; }
+      if (event.type === 'agent_settled') { this.steerSplits.delete(rpc.id); this.applyDeferredSettings(rpc.id); this.scheduleQueue(rpc.id); void this.releaseIdle(); return; }
       if (event.type === 'agent_start') this.steerSplits.delete(rpc.id);
       else if (event.type === 'message_end' && event.message.role === 'user') { this.steerSplits.delete(rpc.id); active = this.startExternalTurn(rpc, 1); }
       else {
@@ -1033,6 +1159,7 @@ export const turnsMethods = {
     }
     if (event.type === 'message_end' && !active && event.message.role === 'custom' && event.message.display && noticeItems('', event.message).length) active = this.startExternalTurn(rpc, 1);
     if (!active) return;
+    if (active.heldEvents) return void active.heldEvents.push({ event, seq: rpc.eventSeq ?? 0, messageEnds: rpc.messageEnds });
     // As the App shows Codex reconnecting, until what the next attempt streams.
     if (event.type === 'auto_retry_start') return void this.notifyError(rpc.id, active.turn.id, `Reconnecting ${event.attempt}/${event.maxAttempts}`, true, event.errorMessage);
     if (active.awaitingSteerUser) {
@@ -1095,6 +1222,9 @@ export const turnsMethods = {
         if (active.kind === 'compaction') { active.interrupted ||= event.aborted; active.error = event.errorMessage ?? (event.aborted ? undefined : 'Pi compaction did not produce a result.'); }
         if (event.errorMessage) { active.compactionErrorReported = true; this.notifyError(rpc.id, active.turn.id, event.errorMessage, Boolean(event.willRetry)); }
       }
+      // Pi goes on with a run after compacting, as Remote had no turn for it: the compaction's turn ends once what it shows is
+      // out, and the run has a turn of its own, which takes input.
+      if (active.kind === 'compaction' && rpc.state.isStreaming) { this.nextTurn(active, 0).external = true; return; }
       if (active.kind === 'compaction' || active.finishAfterCompaction) this.finishSafe(active);
       return;
     }
