@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { model, setup, waitFor } from './harness.mjs';
 import { dateOf } from '../src/handlers/files.mjs';
-import { saveVisualization } from '../src/visualize.mjs';
+import { saveVisualization, VISUALIZE_DESCRIPTION, VISUALIZE_PARAMETERS } from '../src/visualize.mjs';
 
 // The items of a turn as the App ends up with them: an item completed again, as an answer that grows, counts once.
 const itemsOf = (client, turn) => [...new Map(client.records.filter(r => r.method === 'item/completed' && r.params.turnId === turn.id).map(r => [r.params.item.id, r.params.item])).values()];
@@ -81,7 +81,7 @@ test('saving writes only into the thread\'s own private folder', async t => {
   assert.deepEqual(await readdir(join(root, 'real/state')), []);
   const dir = join(state, 'visualizations', ...dateOf(id), id);
   assert.equal(await saveVisualization(state, id, 'a-1', 'x'), join(dir, 'a-1.html'));
-  await assert.rejects(saveVisualization(state, '6f9619ff-8b86-4011-b42d-00c04fc964ff', 'a', 'x'), /has no date/);
+  await assert.rejects(saveVisualization(state, '6f9619ff-8b86-4011-b42d-00c04fc964ff', 'a', 'x'), { message: 'This conversation has no visualization folder.' });
   // A name as long as a file name may be still fits beside its temporary file.
   assert.ok(await saveVisualization(state, id, 'a'.repeat(250), 'x'));
   for (const name of ['A', 'a_b', '../a', 'a/b', '', 'a.html']) await assert.rejects(saveVisualization(state, id, name, 'x'), /lowercase letters/, name);
@@ -229,4 +229,10 @@ test('visualize takes the fragment from a file at an absolute path instead, as i
     assert.match(r.content[0].text, error, JSON.stringify(args));
   }
   assert.deepEqual((await rd(dir)).sort(), ['board.html']);
+});
+
+test('visualize tells the model what to do, and each parameter what it takes', () => {
+  assert.match(VISUALIZE_DESCRIPTION, /^Save an HTML fragment/);
+  for (const name of ['name', 'html', 'path']) assert.equal(typeof VISUALIZE_PARAMETERS.properties[name].description, 'string', name);
+  assert.deepEqual(VISUALIZE_PARAMETERS.required, ['name']);
 });

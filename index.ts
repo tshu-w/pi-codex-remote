@@ -31,10 +31,8 @@ export default function codexRemote(pi: ExtensionAPI) {
   // that loaded files.mjs before it could check visualization folders keeps that module, and gets the tool when it restarts.
   if (existsSync(paths().enabled) && typeof (files as { visualization?: unknown }).visualization === "function") pi.registerTool({
     name: VISUALIZE_TOOL, label: "Visualize", description: VISUALIZE_DESCRIPTION,
-    parameters: { type: "object", properties: {
-      name: { type: "string" }, html: { type: "string" },
-      path: { type: "string", description: "Absolute path of a file that holds the fragment, instead of `html`." },
-    }, required: ["name"], additionalProperties: false } as never,
+    // A Pi that loaded visualize.mjs before the parameters moved there keeps that module until it restarts.
+    parameters: ((visualize as { VISUALIZE_PARAMETERS?: unknown }).VISUALIZE_PARAMETERS ?? { type: "object", properties: { name: { type: "string" }, html: { type: "string" }, path: { type: "string", description: "Absolute path of a file that holds the fragment, instead of `html`." } }, required: ["name"], additionalProperties: false }) as never,
     async execute(_id, params: { name: string; html?: string; path?: string }, _signal, _update, ctx) {
       if ((params.html === undefined) === (params.path === undefined)) throw new Error("Give exactly one of `html` and `path`.");
       // A Pi that loaded visualize.mjs before it read files keeps that module until it restarts.

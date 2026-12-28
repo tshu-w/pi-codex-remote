@@ -8,7 +8,17 @@ import * as files from './handlers/files.mjs';
 const { dateOf, htmlName, uuidV7, visualization } = files;
 
 export const VISUALIZE_TOOL = 'visualize';
-export const VISUALIZE_DESCRIPTION = "Saves an HTML fragment, given as `html` or in the file at `path`, as <name>.html in this conversation's visualization folder; where the conversation is viewed in the ChatGPT app, it is shown at this point of the conversation. `name` is lowercase letters, digits, and hyphens; the same name replaces that visual, also where it was shown earlier. The fragment has no <html>, <head>, or <body>, loads scripts, styles, and fonts only from cdnjs.cloudflare.com, cdn.jsdelivr.net, esm.sh, unpkg.com, fonts.googleapis.com, fonts.gstatic.com, and fonts.bunny.net, as no other request goes through, and is at most 5 MB. The result gives the file's path.";
+export const VISUALIZE_DESCRIPTION = "Save an HTML fragment, given as `html` or in the file at `path`, as <name>.html in this conversation's visualization folder; where the conversation is viewed in the ChatGPT app, it is shown at this point of the conversation. The fragment has no <html>, <head>, or <body>, loads scripts, styles, and fonts only from cdnjs.cloudflare.com, cdn.jsdelivr.net, esm.sh, unpkg.com, fonts.googleapis.com, fonts.gstatic.com, and fonts.bunny.net, as no other request goes through, and is at most 5 MB.";
+export const VISUALIZE_PARAMETERS = {
+  type: 'object',
+  properties: {
+    name: { type: 'string', description: 'Lowercase letters, digits, and hyphens; the same name replaces that visual, also where it was shown earlier.' },
+    html: { type: 'string', description: 'The fragment, instead of `path`.' },
+    path: { type: 'string', description: 'Absolute path of a file that holds the fragment, instead of `html`.' },
+  },
+  required: ['name'],
+  additionalProperties: false,
+};
 // As the daemon serves them (src/handlers/files.mjs).
 const maxBytes = 5 * 1000 * 1000;
 
@@ -21,7 +31,7 @@ const ours = info => info.isDirectory() && info.uid === process.getuid?.() && !(
  * so a link in its place is replaced, never followed.
  */
 export async function saveVisualization(stateDir, threadId, name, html) {
-  if (typeof threadId !== 'string' || !uuidV7.test(threadId)) throw new Error("This conversation's ID has no date, so it has no visualization folder.");
+  if (typeof threadId !== 'string' || !uuidV7.test(threadId)) throw new Error('This conversation has no visualization folder.');
   if (typeof name !== 'string' || !htmlName.test(`${name}.html`)) throw new Error('`name` must be lowercase letters, digits, and hyphens.');
   if (typeof html !== 'string') throw new Error('The fragment must be text.');
   if (Buffer.byteLength(html) > maxBytes) throw new Error('The fragment is over 5 MB.');
