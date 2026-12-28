@@ -35,7 +35,8 @@ const CHUNKS = [
     mkEntry('u1b', 'a3', { role: 'user', content: 'delta steer' }),
     mkEntry('a3b', 'u1b', { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'after-steer' }] }),
   ],
-  // 2: quiet external turn (notice + assistant thinking & hidden text stop) -> folds into Turn 1
+  // 2: quiet external turn (notice + assistant thinking & hidden text stop) -> folds into the turn the steer opened, which
+  // shows though it answered nothing
   [
     { id: 'n1', parentId: 'a3b', type: 'custom_message', customType: 'notice', display: true, timestamp: TS, content: 'bg check' },
     mkEntry('q1', 'n1', { role: 'assistant', stopReason: 'stop', content: [{ type: 'thinking', thinking: 'quiet-thought' }, { type: 'text', text: 'quiet-note' }] }),
@@ -48,7 +49,10 @@ const CHUNKS = [
     mkEntry('a4b', 'u2b', { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'muC', name: 'message_user', arguments: { text: 'needle-three' } }] }),
     mkEntry('rC', 'a4b', { role: 'toolResult', toolCallId: 'muC', toolName: 'message_user', isError: false, details: { toUser: { text: 'needle-three' } }, content: [{ type: 'text', text: 'needle-three' }] }),
     mkEntry('a5', 'rC', { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'done' }] }),
-    { id: 'ag1', parentId: 'a5', type: 'custom', customType: 'pi-agents-agent', timestamp: TS, data: { id: 'sub-1', name: 'helper' } },
+    // A quiet external turn after it folds into Turn 2, which answered: its notice is the last agent message there.
+    { id: 'n2', parentId: 'a5', type: 'custom_message', customType: 'notice', display: true, timestamp: TS, content: 'bg check two' },
+    mkEntry('q2', 'n2', { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'quiet-note-two' }] }),
+    { id: 'ag1', parentId: 'q2', type: 'custom', customType: 'pi-agents-agent', timestamp: TS, data: { id: 'sub-1', name: 'helper' } },
   ],
 ];
 

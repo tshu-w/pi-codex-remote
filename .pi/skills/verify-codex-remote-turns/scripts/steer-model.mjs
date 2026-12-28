@@ -179,10 +179,13 @@ function onUserMessage(n, entryId, opts) {
   const index = t.observed;
   t.observed = index + 1;
   // event() clears the merge target (active.answerItem) here, but `t.answerItem` models active.hasAnswer, which a steer
-  // kept after an answer leaves set: what Pi says next opens the next turn (opening()).
+  // kept after an answer leaves set.
   const user = (t.users[index] ??= { k: null, steer: false, itemId: null });
   user.itemId ??= `L${entryId}`;
   complete(n, { turn: 'T1', entry: entryId, itemId: user.itemId, cid: user.k ? CID[user.k] : null });
+  // Once Pi has taken the steers committed with it, the next turn opens and shows at once (openNext()); a steer that reaches
+  // Pi later leaves it to what Pi says next (opening()).
+  if (t.opensNext && !t.users.slice(t.observed).some((u) => u.steer && u.committed) && opts.mutateBug !== 'openAtNextMessage') opening(n, opts);
 }
 
 function piMessage(n, role, src, opts) {
@@ -192,7 +195,7 @@ function piMessage(n, role, src, opts) {
   if (role === 'user') onUserMessage(n, id, opts);
 }
 
-// nextTurn() at what Pi says after a steer it took after message_user answered: T1 completes with the steer, T2 starts.
+// openNext(): T1 completes with the steer Pi took after message_user answered, and T2 starts.
 function opening(n, opts) {
   const { t, t2 } = n;
   if (!t.opensNext || n.activeTurn !== 'T1' || t.finished || t.split) return;

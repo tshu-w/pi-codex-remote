@@ -173,12 +173,13 @@ export function runInputModel({ capable = true, extBudget = 2, interrupt = false
           completeTurn(n);
           newTurn(n, { deferred: false });
         } else {
-          // A steer taken after message_user answered stays in its turn; what follows opens the next.
+          // A steer taken after message_user answered stays in its turn; the next opens and shows at once (openNext()).
           if (n.active.hasAnswer) n.active.opensNext = true;
           showTurn(n);
         }
         n.shown.push(n.active.id);
         notifyTurn(n, { user: n.active.id });
+        if (n.active.opensNext && mutateBug !== 'openAtNextMessage') { completeTurn(n); newTurn(n, { deferred: false }); }
       });
     }
     // Only before turn/steer reads the state after its steer was queued can Pi settle with it untaken.

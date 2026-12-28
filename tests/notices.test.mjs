@@ -459,11 +459,24 @@ test("same-run user input splits after a valid message_user answer unless alread
   assert.deepEqual(coldSteer.turns[0].items.filter(i => ['userMessage', 'agentMessage'].includes(i.type)).map(i => i.id), ['u1', 'm1', 'u2']);
   assert.equal(coldSteer.answers.has('u2'), false);
   assert.ok(coldSteer.answers.has('a-m2'));
-  // A shell the turn ran after the steer, whose result Pi writes after a stop, stays in it and opens nothing.
+  // The turn the steer opened holds what follows it, as live: the shell result Pi writes after a stop, and that stop.
   const shellAfterSteer = chain([user('u1', 'First'), ...told('m1', 'A'), user('u2', 'Steer'), assistant('a9', 'aborted', []),
     { type: 'message', id: 'b1', timestamp, message: { role: 'bashExecution', command: 'ls', output: '', exitCode: 0, cwd: '/' } }]);
   const shellTurns = projectHistory(shellAfterSteer, { entryMappings: { ...committedSteer, b1: { itemId: 'shell-1' } } }).turns;
-  assert.deepEqual(shellTurns.map(t => [t.id, t.status, t.items.filter(i => ['userMessage', 'commandExecution'].includes(i.type)).map(i => i.id)]), [['u1', 'interrupted', ['u1', 'u2', 'b1']]]);
+  assert.deepEqual(shellTurns.map(t => [t.id, t.status, t.items.filter(i => ['userMessage', 'commandExecution'].includes(i.type)).map(i => i.id)]), [['u1', 'completed', ['u1', 'u2']], ['a9', 'interrupted', ['b1']]]);
+  // A session recorded before the next turn opened with the steer keeps what live put in the steer's turn there.
+  const recorded = chain([user('u1', 'First'), ...told('m1', 'A'), user('u2', 'Steer'), { type: 'compaction', id: 'c1', timestamp, summary: 's', firstKeptEntryId: 'u1', tokensBefore: 1 }, ...told('m2', 'B')]);
+  const recordedTurns = projectHistory(recorded, { entryMappings: { ...committedSteer, c1: { itemId: 'cmp', turnId: 't1' }, 'a-m2': { turnId: 't2' } } }).turns;
+  assert.deepEqual(recordedTurns.map(t => [t.id, t.items.map(i => i.id)]), [['u1', ['u1', 'm1', 'u2', 'c1']], ['a-m2', ['m2']]]);
+  // Read as it grows, as read at once: a turn the steer opened stays one part, whatever starts it.
+  const grows = chain([user('u1', 'First'), ...told('m1', 'A'), user('u2', 'Steer'),
+    { type: 'message', id: 'r-x', timestamp, message: { role: 'toolResult', toolCallId: 'x', toolName: 'read', content: [text('ok')], isError: false } },
+    user('u3', 'Then'), ...told('m3', 'C')]);
+  let prevGrows;
+  for (let len = 1; len <= grows.length; len++) prevGrows = projectHistory(grows.slice(0, len), { entryMappings: committedSteer, previous: prevGrows });
+  const coldGrows = projectHistory(grows, { entryMappings: committedSteer });
+  assert.deepEqual(prevGrows.turns, coldGrows.turns);
+  assert.deepEqual(coldGrows.turns.map(t => t.items.filter(i => ['userMessage', 'agentMessage'].includes(i.type)).map(i => i.id)), [['u1', 'm1', 'u2'], ['u3', 'm3']]);
   // The turn still answered after the steer: an ordinary user message then starts a new turn.
   const afterSteer = chain([user('u1', 'First'), ...told('m1', 'A'), user('u2', 'Steer'), user('u3', 'Third'), ...told('m3', 'C'), assistant('a1', 'stop', [text('Done')])]);
   let prevAfter;
