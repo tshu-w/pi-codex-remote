@@ -49,7 +49,7 @@ export async function acquireLock(dir, pid = process.pid) {
 
 export async function codeVersion(dir = root) {
   return existsSync(join(dir, '.git'))
-    ? (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: dir })).stdout.trim()
+    ? (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: dir, timeout: 10_000 })).stdout.trim()
     : JSON.parse(await readFile(join(dir, 'package.json'), 'utf8')).version;
 }
 
@@ -139,7 +139,7 @@ export function createRetirement({ initial, current = codeVersion, runtimeExists
     } finally { checking = false; }
   };
   const timer = setInterval(() => void check().catch(e => log(`update check failed: ${e.message}`)), intervalMs).unref();
-  return async version => {
+  const request = async version => {
     // A Pi's request for other code than the pending update replaces it, and makes a runtime-only target its own; one
     // for the pending update reaffirms it against reads made before.
     if (stale(version) || await current() !== version || stale(version)) return false;
@@ -148,6 +148,9 @@ export function createRetirement({ initial, current = codeVersion, runtimeExists
     log('code updated; handing over to a new daemon once idle');
     return true;
   };
+  /** Whether the daemon waits to hand over to this code. */
+  request.pending = version => version === target && !missing;
+  return request;
 }
 
 export function nodeCommand(executable = process.execPath, path = process.env.PATH ?? '') {
@@ -231,7 +234,7 @@ export async function serve({ auto = false } = {}) {
   const log = msg => console.error(`${new Date().toISOString()} daemon pid:${process.pid} version:${code} ${msg}`);
   log(`sessions ${hosted ? 'pi-agents hosts' : 'pi'}`);
   const sessions = new Sessions({ hosted: hosted ? { command: 'pi-agents' } : undefined });
-  const protocol = new Protocol({ sessions, cwd: process.env.HOME, stateDir: p.state, onResponse: (req, err, res) => console.error(responseLine(req, err, res, { stateDir: p.state, home: process.env.HOME })) });
+  const protocol = new Protocol({ sessions, cwd: process.env.HOME, stateDir: p.state, code: { running: code, current: () => codeVersion(), update: async v => retire.pending?.(v) === true || await retire(v) }, onResponse: (req, err, res) => console.error(responseLine(req, err, res, { stateDir: p.state, home: process.env.HOME })) });
   let requests = 0, server, running, stopping, handingOver = false, stopRequested = false, onSignal, retire = async () => false;
   const pairings = new Map();
   const remote = new Remote({

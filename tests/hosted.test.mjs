@@ -4342,7 +4342,7 @@ test('without message_user, a steer queued before a plain answer and taken after
   assert.deepEqual(turns[0].items.filter(i => i.type === 'userMessage').map(i => [i.content[0].text, i.clientId]), [['u1', 'c-u1'], ['s1', 'c-s1']]);
 });
 
-test('items, with images or without, go through one command, and a Pi whose Codex Remote code predates it is told to reload', async t => {
+test('items, with images or without, go through one command, and a Pi without it is told which side runs older code', async t => {
   const text = [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'context' }] }];
   // A visualization's follow-up with an image, as the App sends it.
   const image = [
@@ -4364,8 +4364,21 @@ test('items, with images or without, go through one command, and a Pi whose Code
     };
     // The commands of the code before, which would keep only the text of these.
     rpc.commands = [{ name: 'codex-remote-inject', source: 'extension' }, { name: 'codex-remote-inject-content', source: 'extension' }];
-    assert.equal((await client.raw('thread/inject_items', { threadId: id, items })).error?.message,
-      'The Codex Remote item command is unavailable. Reload the Codex Remote RPC extension before adding items.');
+    const lines = [];
+    protocol.onResponse = (req, err, res) => lines.push(responseLine(req, err, res).replace(/^\S+ /, ''));
+    protocol.code = { running: 'a', current: async () => 'a' };
+    const refused = await client.raw('thread/inject_items', { threadId: id, items });
+    assert.deepEqual([refused.error?.code, refused.error?.message], [-32602, 'This session started before a Codex Remote update. Restart it in Pi, then try again.']);
+    // A daemon behind the code on disk is the older side, which hands over to it once idle.
+    protocol.code = { running: 'a', current: async () => 'b', update: async () => true };
+    assert.equal((await client.raw('thread/inject_items', { threadId: id, items })).error?.message, 'Codex Remote is updating. Try again shortly.');
+    // The log says which, by the fixed text alone.
+    assert.deepEqual(lines.filter(l => l.startsWith('thread/inject_items')).map(l => l.replace(/ thread:\S+/, '')), [
+      'thread/inject_items error:-32602 This session started before a Codex Remote update. Restart it in Pi, then try again.',
+      'thread/inject_items error:-32602 Codex Remote is updating. Try again shortly.',
+    ]);
+    delete protocol.code;
+    protocol.onResponse = () => {};
     assert.deepEqual(sent, []);
     rpc.commands = [{ name: 'codex-remote-add-items', source: 'extension' }];
     rpc.emit({ type: 'agent_start' });

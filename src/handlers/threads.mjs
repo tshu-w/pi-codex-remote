@@ -12,6 +12,18 @@ import { modelKey, invalid, reqStr, applyEffort, selectModel, workspaceSettings,
 import { offsetPage, historyCursor, historyPage, pageLimit, turnView } from '../pages.mjs';
 import { matches, sliceScalars } from './history.mjs';
 
+// A Pi without a Codex Remote command runs other code than the daemon. The daemon runs the code it started with: when
+// the code on disk moved on since, it hands over to that once idle, asked to here; otherwise the session runs older code,
+// which only a restart of its Pi replaces, as a reload keeps the modules it imported.
+const updating = async protocol => {
+  const now = await protocol.code?.current().catch(() => undefined);
+  return now !== undefined && now !== protocol.code.running && ((await protocol.code.update?.(now).catch(() => false)) ?? true);
+};
+const olderSide = async protocol => (await updating(protocol)) ? invalid('Codex Remote is updating. Try again shortly.')
+  : invalid('This session started before a Codex Remote update. Restart it in Pi, then try again.');
+// A Side Chat's Pi is new, and loads the code on disk.
+const sideChatNotice = async protocol => (await updating(protocol)) ? new Error('Codex Remote is updating. Try again shortly.') : new Error('Side Chat could not start in Pi. Try again.');
+
 const imageUrl = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/]+={0,2})$/;
 /**
  * What thread/inject_items adds, as Pi message content, or undefined: user messages of text, or the App's report of what a
@@ -338,7 +350,7 @@ export const threadsHandlers = {
     const targetTurn = this.history.projectTurns(entries, { leafId }).find(t => (this.meta.entries[t.id]?.turnId ?? t.id) === beforeTurnId);
     const target = entries.find(e => e.id === targetTurn?.id);
     if (target?.type !== 'message' || target.message.role !== 'user') throw invalid('Revert boundary is not an active user turn. Refresh the thread before retrying.');
-    if (!(await rpc.request('get_commands')).commands.some(c => c.name === revertCommand && c.source === 'extension')) throw invalid('The Codex Remote history command is unavailable. Reload the Codex Remote RPC extension before editing.');
+    if (!(await rpc.request('get_commands')).commands.some(c => c.name === revertCommand && c.source === 'extension')) throw await olderSide(this);
     const operationId = randomUUID(); let commandError;
     const unsub = rpc.onEvent(e => { if (e.type === 'extension_error' && e.extensionPath === `command:${revertCommand}`) commandError = e.error; });
     try {
@@ -376,7 +388,7 @@ export const threadsHandlers = {
     if (!record?.path || !(await stat(record.path).then(() => true, () => false))) throw invalid('Send a message in this thread before adding items.');
     const rpc = await this.rpc(p.threadId);
     // Pi's Codex Remote code from before this command, which would keep only the text, has not got it.
-    if (!(await rpc.request('get_commands')).commands.some(c => c.name === injectCommand && c.source === 'extension')) throw invalid('The Codex Remote item command is unavailable. Reload the Codex Remote RPC extension before adding items.');
+    if (!(await rpc.request('get_commands')).commands.some(c => c.name === injectCommand && c.source === 'extension')) throw await olderSide(this);
     // What Pi appends is read from the file's tail alone, through a handle opened before, which a rename leaves valid.
     const handle = await open(rpc.sessionFile, 'r'), offset = (await handle.stat()).size;
     const operationId = randomUUID(); let commandError, written, later = false;
@@ -539,16 +551,17 @@ export const threadsMethods = {
     lap('pi');
     // Its Pi writes the copy, as Pi writes sessions, under an ID chosen here, and opens it.
     const copyId = uuidv7();
-    let commandError;
+    // `notice`: the error the App shows as it is, for a Pi without the command or that does not take it.
+    let commandError, notice;
     const unsub = rpc.onEvent(e => { if (e.type === 'extension_error' && e.extensionPath === `command:${forkCommand}`) commandError = e.error; });
     // No one answers a dialog an extension opens meanwhile: as at startup, it fails the copy.
     rpc.initializing = true;
     try {
       // Without the command, the prompt would go to the model.
-      if (!(await rpc.request('get_commands')).commands.some(c => c.name === forkCommand && c.source === 'extension')) commandError = 'The Codex Remote Side Chat command is unavailable. Reload the Codex Remote RPC extension.';
+      if (!(await rpc.request('get_commands')).commands.some(c => c.name === forkCommand && c.source === 'extension')) commandError = (notice = await sideChatNotice(this)).message;
       else {
         const result = await rpc.request('prompt', { message: `/${forkCommand} ${JSON.stringify({ source: source.path, threadId: p.threadId, id: copyId })}` });
-        if (!commandError && result?.disposition !== 'handled') commandError = 'Pi did not handle the Codex Remote Side Chat command. Reload the Codex Remote RPC extension.';
+        if (!commandError && result?.disposition !== 'handled') commandError = (notice = await sideChatNotice(this)).message;
         if (!commandError) {
           await rpc.refresh();
           const copied = rpc.id === copyId && rpc.sessionFile ? await readHeader(rpc.sessionFile).catch(() => undefined) : undefined;
@@ -564,7 +577,7 @@ export const threadsMethods = {
       const release = await this.acquireThreadMutation(p.threadId);
       const gone = this.deletedThreads.has(p.threadId) || !this.catalog.has(p.threadId);
       release();
-      throw gone ? invalid('Thread not found.') : new Error(`Pi could not start the Side Chat: ${commandError}`);
+      throw gone ? invalid('Thread not found.') : notice ?? new Error(`Pi could not start the Side Chat: ${commandError}`);
     }
     lap('fork');
     const childId = rpc.id, forget = async () => {

@@ -261,24 +261,45 @@ test('opening a Side Chat holds no lock on its source, and one whose source goes
   }
 });
 
-test('a Side Chat whose Pi lacks the copy command sends it nothing and leaves nothing behind', { timeout: 60000 }, async t => {
+test('a Side Chat whose Pi lacks the copy command, or does not take it, sends it nothing more and leaves nothing behind', { timeout: 60000 }, async t => {
   const f = await setup(t);
   const { protocol, client } = f.start();
   const parent = (await client.request('thread/start', { cwd: f.cwd })).thread;
   await client.turn(parent.id, 'first');
-  const open = protocol.sessions.open.bind(protocol.sessions), sent = [];
-  protocol.sessions.open = async options => {
-    if (!options.plain) return open(options);
-    protocol.sessions.open = open;
-    const rpc = await open(options), request = rpc.request.bind(rpc);
-    rpc.request = async (type, params) => {
-      sent.push(type);
-      return type === 'get_commands' ? { commands: [] } : request(type, params);
+  const open = protocol.sessions.open.bind(protocol.sessions);
+  // The next Side Chat's Pi: without the command, or one that does not handle it.
+  const opened = [];
+  const lacking = (how, sent) => {
+    protocol.sessions.open = async options => {
+      if (!options.plain) return open(options);
+      protocol.sessions.open = open;
+      const rpc = await open(options), request = rpc.request.bind(rpc);
+      opened.push(rpc);
+      rpc.request = async (type, params) => {
+        sent.push(type);
+        if (type === 'get_commands') return how === 'missing' ? { commands: [] } : request(type, params);
+        return type === 'prompt' ? { disposition: 'queued' } : request(type, params);
+      };
+      return rpc;
     };
-    return rpc;
   };
-  const forked = await client.raw('thread/fork', sideChat(parent.id, { attachToSource: true }));
-  assert.equal(forked.error?.message, 'Pi could not start the Side Chat: The Codex Remote Side Chat command is unavailable. Reload the Codex Remote RPC extension.');
-  assert.equal(sent.includes('prompt'), false);
-  assert.deepEqual(protocol.meta.attached ?? {}, {});
+  for (const [i, [how, code, expected]] of [
+    ['missing', undefined, 'Side Chat could not start in Pi. Try again.'],
+    ['missing', { running: 'a', current: async () => 'a' }, 'Side Chat could not start in Pi. Try again.'],
+    ['unhandled', undefined, 'Side Chat could not start in Pi. Try again.'],
+    // A daemon behind the code on disk hands over once idle; the Side Chat's Pi, new, loads what is on disk.
+    ['missing', { running: 'a', current: async () => 'b' }, 'Codex Remote is updating. Try again shortly.'],
+    ['unhandled', { running: 'a', current: async () => 'b' }, 'Codex Remote is updating. Try again shortly.'],
+  ].entries()) {
+    const sent = [];
+    protocol.code = code;
+    lacking(how, sent);
+    const forked = await client.raw('thread/fork', sideChat(parent.id, { attachToSource: true }));
+    assert.equal(forked.error?.message, expected, `case ${i}`);
+    assert.equal(forked.error?.code, -32000);
+    // Its Pi goes with it.
+    assert.ok(opened.at(-1).closing);
+    assert.equal(sent.filter(type => type === 'prompt').length, how === 'missing' ? 0 : 1);
+    assert.deepEqual(protocol.meta.attached ?? {}, {});
+  }
 });

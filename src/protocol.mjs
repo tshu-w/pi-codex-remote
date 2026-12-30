@@ -34,13 +34,13 @@ const mutatingMethods = new Set([
 const barrierMethods = new Set(['turn/start', 'thread/shellCommand', 'thread/queue/start']);
 
 export class Protocol {
-  constructor({ sessions, cwd = process.cwd(), stateDir, history = { listSessions, loadSession, readHistory, readSearchText, projectHistory, projectTurns, watchSessions }, trash = sessionTrash, onResponse = () => {}, releaseDelayMs = 300_000, turnEndMs = 10_000 }) {
+  constructor({ sessions, cwd = process.cwd(), stateDir, history = { listSessions, loadSession, readHistory, readSearchText, projectHistory, projectTurns, watchSessions }, trash = sessionTrash, onResponse = () => {}, code, releaseDelayMs = 300_000, turnEndMs = 10_000 }) {
     this.previews = new ImagePreviews({ stateDir, loadEntries: async id => { if (!this.catalog.has(id)) await this.discover(); return (await this.entries(id)).entries; } });
     // Visuals as MCP Apps, as the switch was when the daemon started, so that every projection shows them alike.
     const mcpApps = mcpAppsOn(stateDir);
     const previewed = o => ({ ...o, mcpApps, imageMapper: o?.senderThreadId ? b => this.previews.image(b, o.senderThreadId) : undefined });
     Object.assign(this, {
-      sessions, trash, cwd: resolve(cwd), stateDir, mcpApps, attachedDir: join(stateDir, 'attached-sessions'), attachments: new Attachments({ stateDir }), onResponse, releaseDelayMs, turnEndMs,
+      sessions, trash, cwd: resolve(cwd), stateDir, mcpApps, attachedDir: join(stateDir, 'attached-sessions'), attachments: new Attachments({ stateDir }), onResponse, code, releaseDelayMs, turnEndMs,
       history: { ...history, projectTurns: (e, o) => history.projectTurns(e, previewed(o)), projectHistory: (e, o) => history.projectHistory(e, previewed(o)) },
       loaded: new Map(), opening: new Map(), catalog: new Map(), diskIds: new Set(), probes: new Map(),
       inputEligibility: new Map(), subscribers: new Map(), notificationFilters: new Map(), notificationBarriers: new Map(),

@@ -30,3 +30,43 @@ test('editing an earlier message reverts Pi context, keeps the old branch on dis
   assert.deepEqual(resumed.initialTurnsPage.data.map(turn => turn.id), [edited.id, one.id]);
   assert.equal((await restarted.client.raw('thread/revert', { threadId: thread.id, beforeTurnId: two.id })).error?.code, -32602);
 });
+
+test('a revert a Pi cannot make says which side runs older code', { timeout: 120000 }, async t => {
+  const f = await setup(t);
+  const { protocol, client } = f.start();
+  const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
+  await client.turn(thread.id, 'first');
+  const two = await client.turn(thread.id, 'second');
+  // A Pi whose Codex Remote code has no history command.
+  const rpcOf = protocol.rpc.bind(protocol), sent = [];
+  protocol.rpc = async id => {
+    const rpc = await rpcOf(id);
+    if (!rpc.lacking) {
+      const request = rpc.request.bind(rpc);
+      rpc.lacking = true;
+      rpc.request = async (type, params) => { sent.push(type); return type === 'get_commands' ? { commands: [] } : request(type, params); };
+    }
+    return rpc;
+  };
+  const revert = async () => (await client.raw('thread/revert', { threadId: thread.id, beforeTurnId: two.id })).error?.message;
+  // The daemon runs the code on disk: the session is the older side.
+  assert.equal(await revert(), 'This session started before a Codex Remote update. Restart it in Pi, then try again.');
+  const session = 'This session started before a Codex Remote update. Restart it in Pi, then try again.';
+  const asked = [];
+  protocol.code = { running: 'a', current: async () => 'a', update: async v => { asked.push(v); return true; } };
+  assert.equal((await client.raw('thread/revert', { threadId: thread.id, beforeTurnId: two.id })).error?.code, -32602);
+  assert.equal(await revert(), session);
+  assert.deepEqual(asked, [], 'the same code is no update');
+  // The code on disk moved on since the daemon started: the daemon hands over to it once idle.
+  protocol.code = { running: 'a', current: async () => 'b', update: async v => { asked.push(v); return true; } };
+  assert.equal(await revert(), 'Codex Remote is updating. Try again shortly.');
+  assert.deepEqual(asked, ['b']);
+  // Code it will not hand over to, as code that does not load.
+  protocol.code = { running: 'a', current: async () => 'b', update: async () => false };
+  assert.equal(await revert(), session);
+  // One it cannot read says nothing of the daemon.
+  protocol.code = { running: 'a', current: async () => { throw new Error('no git'); } };
+  assert.equal(await revert(), 'This session started before a Codex Remote update. Restart it in Pi, then try again.');
+  assert.equal(sent.filter(type => type === 'get_commands').length, 6);
+  assert.equal(sent.includes('prompt'), false);
+});

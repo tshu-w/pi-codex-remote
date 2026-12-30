@@ -109,11 +109,13 @@ test('a retiring daemon hands over once idle, only to code on disk that loads, a
   await assert.rejects(retire('new'), versionError);
   versionError = undefined;
   assert.deepEqual(await Promise.all([retire('new'), retire('new')]), [true, false], 'concurrent requests retire once');
+  assert.deepEqual([retire.pending('new'), retire.pending('other')], [true, false], 'the update the daemon waits to hand over to');
   await settle();
   assert.deepEqual([loaded, handovers], [[], 0], 'a busy daemon waits');
   idle = true;
   await settle();
   assert.deepEqual([loaded, handovers], [['new'], 0], 'code that does not load is tried once');
+  assert.equal(retire.pending('new'), false, 'and is no update to wait for');
   assert.equal(await retire('new'), false);
   await settle();
   assert.deepEqual([loaded, handovers], [['new'], 0]);
