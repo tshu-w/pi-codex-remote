@@ -75,7 +75,11 @@ export default function codexRemote(pi: ExtensionAPI) {
   // A user message from the App arrives marked; the mark comes out before Pi stores or shows it, and stays on the
   // message, which the model sees in a <user-message> tag. The live-session record says this Pi takes it out.
   pi.on("message_start", e => takeMark(e.message));
-  pi.on("context", e => e.messages.some(m => (m as { via?: unknown }).via === VIA) ? { messages: e.messages.map(wrapForModel) } : undefined);
+  // On the request as Pi sends it, the other messages as they are and where they are: a `context` change would fold Pi's
+  // system messages into the first; and the hooks of extensions loaded before this one, as pi-tape's, find each message
+  // as the session stores it. One loaded after gets the App's messages in their tag: pi-tape, loaded so, would put a
+  // memory update that follows such a message before it.
+  pi.on("context_with_system", e => e.messages.some(m => (m as { via?: unknown }).via === VIA) ? { messages: e.messages.map(wrapForModel) } : undefined);
   pi.on("input", async (e, ctx) => {
     const own = e.source === "rpc" ? undefined : unmarked(e.text);
     if (own !== undefined) return { action: "transform", text: own, images: e.images };

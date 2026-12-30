@@ -755,3 +755,20 @@ test('/codex-remote without an action shows the status; status is not an action 
   assert.deepEqual(notices, [['info', 'Codex Remote: connected\nLog: log'], ['error', 'Usage: /codex-remote start|pair|stop']]);
   assert.deepEqual(command().getArgumentCompletions('').map(a => a.value), ['start', 'pair', 'stop']);
 });
+
+test('the model sees the App\'s messages in their tag on the request as Pi sends it, the rest as they are', async t => {
+  const codexRemote = await loadExtension(t);
+  const { handlers } = register(codexRemote);
+  assert.equal(handlers.get('context'), undefined, 'a `context` change would fold Pi\'s system messages into the first');
+  const [wrap] = handlers.get('context_with_system');
+  const ctx = {};
+  // The prompt, an App message, a system message in the middle (a prompt or tools changed), and another client's.
+  const system = { role: 'system', content: 'prompt' }, patch = { role: 'system', content: 'tools changed' };
+  const mine = { role: 'user', via: 'codex-remote', content: 'from the App' }, other = { role: 'user', content: 'from the terminal' };
+  const messages = [system, mine, patch, other];
+  const seen = (await wrap({ messages }, ctx)).messages;
+  for (const [at, message] of [[0, system], [2, patch], [3, other]]) assert.strictEqual(seen[at], message, 'each where it was, as it was');
+  assert.equal(seen[1].content, '<user-message via="codex-remote">\nfrom the App\n</user-message>');
+  // With none of the App's, the messages Pi built.
+  assert.equal(await wrap({ messages: [system, other] }, ctx), undefined);
+});
