@@ -107,13 +107,14 @@ test('text elements are kept only when they fit the text and a bounded size', ()
   assert.equal(textElementsOf([{ type: 'text', text: 'a', text_elements: [el(0, 1, 'é'.repeat(40 * 1024))] }]), undefined);
 });
 
-test('a follow-up with an image reaches Pi whole, through the command for items with images', { timeout: 120000 }, async t => {
+test('a follow-up with an image reaches Pi whole', { timeout: 120000 }, async t => {
   const f = await setup(t);
   const { client } = f.start();
   const { thread } = await client.request('thread/start', { cwd: f.cwd, model });
   await client.turn(thread.id, 'first');
   await client.request('thread/inject_items', { threadId: thread.id, items: sent(message, [png]) });
   const added = readFileSync(thread.path, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(e => e.type === 'custom_message' && e.customType === 'codex-remote.injected');
+  assert.deepEqual(added.at(-1).content, injectedContent(sent(message, [png])));
   assert.deepEqual(added.at(-1).content.map(c => c.type), ['text', 'image', 'text']);
 });
 

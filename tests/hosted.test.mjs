@@ -11,6 +11,7 @@ import { projectHistory, projectTurns } from '../src/history.mjs';
 import { Protocol } from '../src/protocol.mjs';
 import { RpcSession } from '../src/sessions.mjs';
 import { responseLine } from '../src/daemon.mjs';
+import { injectedContent } from '../src/handlers/threads.mjs';
 import { phone, tempDir, waitFor } from './harness.mjs';
 
 const model = { provider: 'fixture', id: 'scripted', input: ['text'] };
@@ -444,10 +445,10 @@ test('items the App adds while Pi works are taken, and one Pi never writes shows
     rpc.message('s1', { role: 'system', content: '', timestamp: 0 });
     await writeFile(rpc.sessionFile, rpc.entries.map(e => JSON.stringify(e)).join('\n') + '\n');
     protocol.catalog.get(id).path = rpc.sessionFile;
-    rpc.commands = [{ name: 'codex-remote-inject', source: 'extension' }];
+    rpc.commands = [{ name: 'codex-remote-add-items', source: 'extension' }];
     const request = rpc.request.bind(rpc);
     // Pi takes the command, and keeps the message for after its current step, which never ends here.
-    rpc.request = async (type, params) => type === 'prompt' && params.message.startsWith('/codex-remote-inject') ? { disposition: 'handled' } : request(type, params);
+    rpc.request = async (type, params) => type === 'prompt' && params.message.startsWith('/codex-remote-add-items') ? { disposition: 'handled' } : request(type, params);
     rpc.emit({ type: 'agent_start' });
     const logged = [];
     t.mock.method(console, 'error', (...args) => logged.push(args.join(' ')));
@@ -465,12 +466,12 @@ test('items Pi writes as Remote checks whether it still works are taken, and a r
     rpc.message('s1', { role: 'system', content: '', timestamp: 0 });
     await writeFile(rpc.sessionFile, rpc.entries.map(e => JSON.stringify(e)).join('\n') + '\n');
     protocol.catalog.get(id).path = rpc.sessionFile;
-    rpc.commands = [{ name: 'codex-remote-inject', source: 'extension' }];
+    rpc.commands = [{ name: 'codex-remote-add-items', source: 'extension' }];
     const request = rpc.request.bind(rpc);
     let operationId;
     const write = () => rpc.emit({ type: 'message_end', message: { role: 'custom', customType: 'codex-remote.injected', content: [{ type: 'text', text: 'context' }], display: false, details: { operationId } } });
     rpc.request = async (type, params) => {
-      if (type === 'prompt' && params.message.startsWith('/codex-remote-inject')) {
+      if (type === 'prompt' && params.message.startsWith('/codex-remote-add-items')) {
         operationId = JSON.parse(params.message.slice(params.message.indexOf(' ') + 1)).operationId;
         // The run before ends as Pi takes the command; another begins, which keeps the items.
         if (when === 'earlier run') { rpc.emit({ type: 'agent_settled' }); rpc.emit({ type: 'agent_start' }); }
@@ -4339,4 +4340,53 @@ test('without message_user, a steer queued before a plain answer and taken after
   const turns = await client.turns(id, { sortDirection: 'asc' });
   assert.deepEqual(turns.map(x => x.id), [t1.id]);
   assert.deepEqual(turns[0].items.filter(i => i.type === 'userMessage').map(i => [i.content[0].text, i.clientId]), [['u1', 'c-u1'], ['s1', 'c-s1']]);
+});
+
+test('items, with images or without, go through one command, and a Pi whose Codex Remote code predates it is told to reload', async t => {
+  const text = [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'context' }] }];
+  // A visualization's follow-up with an image, as the App sends it.
+  const image = [
+    { type: 'function_call', call_id: 'call_1', name: 'untrusted_input', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'call_1', output: [{ type: 'input_text', text: JSON.stringify({ kind: 'message', source: 'visualization', text: 'June' }) }, { type: 'input_image', image_url: 'data:image/png;base64,iVBORw0KGgo=' }] },
+  ];
+  for (const items of [text, image]) {
+    const { protocol, rpc, client, id } = await setup(t);
+    rpc.message('s1', { role: 'system', content: '', timestamp: 0 });
+    await writeFile(rpc.sessionFile, rpc.entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+    protocol.catalog.get(id).path = rpc.sessionFile;
+    const sent = [];
+    const request = rpc.request.bind(rpc);
+    rpc.request = async (type, params) => {
+      if (type !== 'prompt') return request(type, params);
+      const at = params.message.indexOf(' ');
+      sent.push([params.message.slice(0, at), JSON.parse(params.message.slice(at + 1))]);
+      return { disposition: 'handled' };
+    };
+    // The commands of the code before, which would keep only the text of these.
+    rpc.commands = [{ name: 'codex-remote-inject', source: 'extension' }, { name: 'codex-remote-inject-content', source: 'extension' }];
+    assert.equal((await client.raw('thread/inject_items', { threadId: id, items })).error?.message,
+      'The Codex Remote item command is unavailable. Reload the Codex Remote RPC extension before adding items.');
+    assert.deepEqual(sent, []);
+    rpc.commands = [{ name: 'codex-remote-add-items', source: 'extension' }];
+    rpc.emit({ type: 'agent_start' });
+    t.mock.method(console, 'error', () => {});
+    assert.deepEqual(await client.request('thread/inject_items', { threadId: id, items }), {});
+    const [[name, { operationId, ...args }]] = sent;
+    assert.equal(name, '/codex-remote-add-items');
+    assert.equal(typeof operationId, 'string');
+    assert.deepEqual(args, { threadId: id, content: injectedContent(items) });
+    rpc.emit({ type: 'agent_settled' });
+    t.mock.restoreAll();
+  }
+});
+
+test('Codex Remote registers one item command, which adds the items it gets, images included', async () => {
+  const { registerInjectCommand } = await import('../src/inject-command.mjs');
+  const commands = new Map(), sent = [];
+  registerInjectCommand({ registerCommand: (name, options) => commands.set(name, options), sendMessage: (...args) => sent.push(args) });
+  assert.deepEqual([...commands.keys()], ['codex-remote-add-items']);
+  assert.equal(commands.get('codex-remote-add-items').description, 'Add Codex Remote context items');
+  const content = [{ type: 'text', text: 'a' }, { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' }];
+  await commands.get('codex-remote-add-items').handler(JSON.stringify({ operationId: 'op', threadId: 's', content }), { sessionManager: { getSessionId: () => 's' } });
+  assert.deepEqual(sent, [[{ customType: 'codex-remote.injected', content, display: false, details: { operationId: 'op' } }, { triggerTurn: false }]]);
 });

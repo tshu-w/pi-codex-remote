@@ -6,7 +6,7 @@ import { historyPath, readEntriesFrom, readFirstUserText, readHeader, sessionSet
 import { forkCommand } from '../fork-command.mjs';
 import { removeVisualizations } from './files.mjs';
 import { copyVisualizations } from '../visualize.mjs';
-import { injectCommand, injectContentCommand, injectedType } from '../inject-command.mjs';
+import { injectCommand, injectedType } from '../inject-command.mjs';
 import { revertCommand, revertEntryType } from '../revert-command.mjs';
 import { modelKey, invalid, reqStr, applyEffort, selectModel, workspaceSettings, executionSettings, providerSettings, modelIdentity } from '../codex.mjs';
 import { offsetPage, historyCursor, historyPage, pageLimit, turnView } from '../pages.mjs';
@@ -369,15 +369,14 @@ export const threadsHandlers = {
       console.error(`${new Date().toISOString()} thread/inject_items refused: ${injectedShape(p.items)}`);
       throw invalid('Codex Remote adds only user message items with input_text content, and what a visualization sends.');
     }
-    const texts = content.filter(c => c.type === 'text').map(c => c.text);
     if (!this.meta.owned?.[p.threadId]) throw invalid('Externally created Pi sessions are read-only in Codex Remote. Fork before adding items.');
     // Pi writes a session file with its first message; items before it would not be kept.
     if (!this.catalog.has(p.threadId)) await this.discover();
     const record = this.catalog.get(p.threadId);
     if (!record?.path || !(await stat(record.path).then(() => true, () => false))) throw invalid('Send a message in this thread before adding items.');
     const rpc = await this.rpc(p.threadId);
-    const command = texts.length !== content.length ? injectContentCommand : injectCommand;
-    if (!(await rpc.request('get_commands')).commands.some(c => c.name === command && c.source === 'extension')) throw invalid('The Codex Remote item command is unavailable. Reload the Codex Remote RPC extension before adding items.');
+    // Pi's Codex Remote code from before this command, which would keep only the text, has not got it.
+    if (!(await rpc.request('get_commands')).commands.some(c => c.name === injectCommand && c.source === 'extension')) throw invalid('The Codex Remote item command is unavailable. Reload the Codex Remote RPC extension before adding items.');
     // What Pi appends is read from the file's tail alone, through a handle opened before, which a rename leaves valid.
     const handle = await open(rpc.sessionFile, 'r'), offset = (await handle.stat()).size;
     const operationId = randomUUID(); let commandError, written, later = false;
@@ -385,7 +384,7 @@ export const threadsHandlers = {
     let settle;
     const done = new Promise(r => { settle = r; });
     const unsub = rpc.onEvent(e => {
-      if (e.type === 'extension_error' && e.extensionPath === `command:${command}`) commandError = e.error;
+      if (e.type === 'extension_error' && e.extensionPath === `command:${injectCommand}`) commandError = e.error;
       if (e.type === 'message_end' && isOurs(e.message)) { written = true; settle(); }
       // Pi's end, whenever it comes; once the items wait for Pi, the end of the run or compaction they wait in.
       if (e.type === 'process_exit' || (later && (e.type === 'agent_settled' || (e.type === 'compaction_end' && !rpc.state.isStreaming)))) settle();
@@ -395,7 +394,7 @@ export const threadsHandlers = {
       return entry?.type === 'custom_message' && entry.customType === injectedType && entry.details?.operationId === operationId && JSON.stringify(entry.content) === JSON.stringify(content);
     };
     try {
-      const result = await rpc.request('prompt', { message: `/${command} ${JSON.stringify({ operationId, threadId: p.threadId, texts, ...(command === injectContentCommand && { content }) })}` });
+      const result = await rpc.request('prompt', { message: `/${injectCommand} ${JSON.stringify({ operationId, threadId: p.threadId, content })}` });
       if (commandError) throw new Error(commandError);
       if (result?.disposition !== 'handled') throw new Error('Pi did not handle the Codex Remote item command.');
       // What the file holds, or what Pi said while it was read.
