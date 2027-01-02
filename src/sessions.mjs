@@ -32,7 +32,7 @@ export class RpcSession {
         fragments = []; start = idx + 1;
         if (!line) continue;
         try { this.receive(JSON.parse(line)); }
-        catch (e) { this.fail(new Error(`Invalid Pi RPC output: ${e.message}`)); child.kill('SIGTERM'); }
+        catch (e) { this.fail(new Error(`Invalid output from Pi: ${e.message}`)); child.kill('SIGTERM'); }
       }
       if (start < chunk.length) fragments.push(chunk.slice(start));
     });
@@ -41,7 +41,7 @@ export class RpcSession {
     child.stdin.on('error', e => this.fail(e));
     child.on('error', e => this.fail(e));
     this.exited = new Promise(done => child.once('close', (code, signal) => {
-      this.fail(new Error(`Pi RPC exited (${signal || code})${this.stderr ? `: ${this.stderr.trim()}` : ''}`));
+      this.fail(new Error(`Pi exited (${signal || code})${this.stderr ? `: ${this.stderr.trim()}` : '.'}`));
       onClose(this);
       for (const l of this.listeners) l({ type: 'process_exit', code, signal, error: this.failure.message });
       this.listeners.clear();
@@ -60,7 +60,7 @@ export class RpcSession {
       if ((this.initializing || !this.listeners.size) && ['select', 'confirm', 'input', 'editor'].includes(r.method)) {
         this.startupDialog = r;
         const title = String(r.title ?? r.method).replace(/\s+/g, ' ').trim();
-        this.startupError = new Error(`Pi RPC ${this.initializing ? 'startup' : 'probe'} asked for local input (${r.method}) in workspace ${JSON.stringify(this.cwd)}: ${JSON.stringify(title.length > 240 ? `${title.slice(0, 240)}…` : title)}. Open Pi in this workspace, answer it there and save the decision, then retry.`);
+        this.startupError = new Error(`Pi is waiting for input in ${JSON.stringify(this.cwd)}: ${JSON.stringify(title.length > 240 ? `${title.slice(0, 240)}…` : title)}. Open Pi in that workspace on the machine running Pi, answer and save your choice, then retry.`);
         this.send({ type: 'extension_ui_response', id: r.id, cancelled: true }).then(() => this.fail(this.startupError), e => this.fail(e));
         return;
       }
@@ -77,7 +77,7 @@ export class RpcSession {
         }
         p.resolve(r.data);
       } else {
-        p.reject(new Error(r.error || `Pi RPC ${r.command} failed`));
+        p.reject(new Error(r.error || `Pi could not run ${r.command}`));
         for (const l of this.listeners) l({ type: 'request_failed', command: r.command });
       }
       return;
@@ -107,13 +107,13 @@ export class RpcSession {
 
   send(record) {
     if (this.failure) return Promise.reject(this.failure);
-    if (this.closing) return Promise.reject(new Error('Pi RPC session is closing'));
+    if (this.closing) return Promise.reject(new Error('Pi for this session is shutting down. Try again once it has stopped.'));
     return new Promise((res, rej) => this.child.stdin.write(`${JSON.stringify(record)}\n`, e => e ? (this.fail(e), rej(e)) : res()));
   }
 
   async request(type, params = {}, { timeoutMs = this.requestTimeoutMs } = {}) {
     if (this.failure) throw this.failure;
-    if (this.closing) throw new Error('Pi RPC session is closing');
+    if (this.closing) throw new Error('Pi for this session is shutting down. Try again once it has stopped.');
     const id = params.id ?? `remote-${++this.nextId}`;
     const data = await new Promise((res, rej) => {
       const p = { type, resolve: res, reject: rej, timeoutMs, compacting: compactionAware.has(type) && this.compacting };
@@ -136,7 +136,7 @@ export class RpcSession {
 
   async stop() {
     if (this.child.exitCode !== null || this.child.signalCode !== null) return this.exited;
-    this.fail(new Error('Pi RPC session closed'));
+    this.fail(new Error('Pi for this session stopped.'));
     this.child.stdin.end();
     const term = setTimeout(() => this.child.kill('SIGTERM'), this.shutdownTimeoutMs);
     const kill = setTimeout(() => this.child.kill('SIGKILL'), this.shutdownTimeoutMs + 1000);

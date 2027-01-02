@@ -64,7 +64,7 @@ export default function codexRemote(pi: ExtensionAPI) {
         if ("error" in loaded) throw loaded.error;
         const status = await start({ auto: true });
         if (status?.version && status.version !== loaded.value) await control("retire", undefined, { version: loaded.value });
-      })().catch((e: Error) => { if (ctx.mode === "tui") ctx.ui.notify(`Codex Remote did not start: ${e.message}`, "warning"); });
+      })().catch((e: Error) => { if (ctx.mode === "tui") ctx.ui.notify((e as NodeJS.ErrnoException).code === "START_TIMEOUT" ? e.message : `Codex Remote did not start: ${e.message}`, "warning"); });
     }
   });
   pi.on("session_shutdown", (e, ctx) => {
@@ -134,7 +134,10 @@ export default function codexRemote(pi: ExtensionAPI) {
         ctx.ui.notify(`Codex Remote: ${s.status}${s.error ? ` · ${s.error}` : ""}\nLog: ${s.log}`, s.error ? "warning" : "info");
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        ctx.ui.notify(["ENOENT", "ECONNREFUSED"].includes((e as NodeJS.ErrnoException).code || "") ? "Codex Remote is stopped. Run /codex-remote start." : msg, "error");
+        // A daemon that is not running: news for stop and the status, a failure for pair.
+        if (!["ENOENT", "ECONNREFUSED"].includes((e as NodeJS.ErrnoException).code || "")) ctx.ui.notify(msg, "error");
+        else if (action === "stop") ctx.ui.notify("Codex Remote is already stopped.", "info");
+        else ctx.ui.notify("Codex Remote is stopped. Run /codex-remote start.", action === "status" ? "info" : "error");
       } finally { if (ctx.mode === "tui") ctx.ui.setWidget("codex-remote-progress", undefined); }
     },
   });

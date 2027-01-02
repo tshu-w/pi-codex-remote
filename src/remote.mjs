@@ -23,9 +23,10 @@ export const remotePaths = (env = process.env) => ({
 });
 
 export async function loadAuth(path) {
-  const { tokens } = JSON.parse(await readFile(path, 'utf8'));
-  if (!tokens?.access_token || !tokens.account_id) throw new Error('Sign in through official ChatGPT/Codex before enabling Codex Remote. Pi model credentials are not Codex Remote credentials.');
-  if (JSON.parse(Buffer.from(tokens.access_token.split('.')[1], 'base64url')).exp * 1000 <= Date.now()) throw new Error('Official Codex login expired. Refresh it through ChatGPT/Codex.');
+  // A new error, without the ENOENT code that elsewhere stands for a stopped daemon.
+  const { tokens } = JSON.parse(await readFile(path, 'utf8').catch(e => { throw e.code === 'ENOENT' ? new Error(`No Codex login found at ${path}. Sign in to Codex on this machine, then run /codex-remote start.`) : e; }));
+  if (!tokens?.access_token || !tokens.account_id) throw new Error('Sign in to Codex on this machine, then run /codex-remote start. Pi model credentials are not Codex Remote credentials.');
+  if (JSON.parse(Buffer.from(tokens.access_token.split('.')[1], 'base64url')).exp * 1000 <= Date.now()) throw new Error('Codex login expired. Sign in to Codex on this machine again, then run /codex-remote start.');
   return { accessToken: tokens.access_token, accountId: tokens.account_id };
 }
 
@@ -339,7 +340,7 @@ export class Remote {
     }
     if (duplicate) {
       if (!this.runtimeReceived.get(key)?.has(seq) && env.message.id != null) {
-        await client.emit({ id: env.message.id, error: { code: -32000, message: 'Codex Remote restarted before answering this request. It may have run; reload the thread before retrying.' } });
+        await client.emit({ id: env.message.id, error: { code: -32000, message: 'Codex Remote restarted before answering this request. It may have run; reopen the thread before retrying.' } });
       }
       return;
     }

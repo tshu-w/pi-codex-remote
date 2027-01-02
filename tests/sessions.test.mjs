@@ -36,7 +36,7 @@ test('RPC framing preserves chunked Unicode responses, events and invalid-output
 
   const failed = rpc.request('get_entries');
   child.stdout.write('invalid JSON\n');
-  await assert.rejects(failed, /Invalid Pi RPC output/);
+  await assert.rejects(failed, /Invalid output from Pi: /);
   assert.equal(signal, 'SIGTERM');
 });
 
@@ -121,4 +121,15 @@ test('prompt and compact outlast requestTimeoutMs only while Pi compacts', async
   assert.deepEqual(navigating.data, { isCompacting: true });
   const navPrompt = s.request('prompt', { message: 'a' });
   await after(30, navPrompt, 'rejected');
+});
+
+test('a Pi that exits is said with what it wrote to stderr, else as a sentence of its own', async t => {
+  for (const [stderr, expected] of [['', 'Pi exited (1).'], ['boom\n', 'Pi exited (SIGTERM): boom']]) {
+    const { child, rpc } = fakeRpc(t);
+    const pending = rpc.request('get_state');
+    if (stderr) child.stderr.write(stderr);
+    await new Promise(resolve => setImmediate(resolve));
+    child.emit('close', stderr ? null : 1, stderr ? 'SIGTERM' : null);
+    await assert.rejects(pending, { message: expected });
+  }
 });

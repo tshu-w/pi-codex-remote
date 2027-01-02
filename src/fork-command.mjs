@@ -73,7 +73,7 @@ export function writeCopy(sm, steps) {
  */
 export function registerForkCommand(pi, pkg) {
   pi.registerCommand(forkCommand, {
-    description: 'Start a Codex Remote Side Chat',
+    description: 'Internal step of Codex Remote Side Chats; not for direct use',
     handler: async (args, ctx) => {
       const { source, threadId, id } = JSON.parse(args);
       const { header, steps } = visibleContext(await readFile(source, 'utf8'), pkg);

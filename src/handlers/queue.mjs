@@ -122,7 +122,7 @@ export const queueMethods = {
   async dispatchQueue(threadId, queuedSubmissionId, emit) {
     const queue = await this.requireQueue(threadId, emit);
     if (queue.intent) throw uncertain();
-    if (!this.meta.owned?.[threadId]) throw invalid('Send a task to take over the thread before starting a queued submission.');
+    if (!this.meta.owned?.[threadId]) throw invalid('This session was created outside Codex Remote. Send a message to take it over before sending a queued message.');
     if (this.queueClosing) throw draining();
     const rpc = await this.rpc(threadId);
     if (this.queueClosing) throw draining();

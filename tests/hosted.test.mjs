@@ -4398,7 +4398,7 @@ test('Codex Remote registers one item command, which adds the items it gets, ima
   const commands = new Map(), sent = [];
   registerInjectCommand({ registerCommand: (name, options) => commands.set(name, options), sendMessage: (...args) => sent.push(args) });
   assert.deepEqual([...commands.keys()], ['codex-remote-add-items']);
-  assert.equal(commands.get('codex-remote-add-items').description, 'Add Codex Remote context items');
+  assert.equal(commands.get('codex-remote-add-items').description, 'Internal step of Codex Remote item additions; not for direct use');
   const content = [{ type: 'text', text: 'a' }, { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' }];
   await commands.get('codex-remote-add-items').handler(JSON.stringify({ operationId: 'op', threadId: 's', content }), { sessionManager: { getSessionId: () => 's' } });
   assert.deepEqual(sent, [[{ customType: 'codex-remote.injected', content, display: false, details: { operationId: 'op' } }, { triggerTurn: false }]]);

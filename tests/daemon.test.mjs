@@ -695,7 +695,7 @@ test('serve starts remote.run before listening so initial status is never stoppe
 
 test('control allows 180s for pair while keeping 35s for other commands', async t => {
   const dir = await temporary(t);
-  const statePaths = { socket: join(dir, 'control.sock') };
+  const statePaths = { socket: join(dir, 'control.sock'), log: '/state/daemon.log' };
   const sockets = [];
   const server = createServer(socket => { sockets.push(socket); });
   await new Promise(resolve => server.listen(statePaths.socket, resolve));
@@ -712,7 +712,7 @@ test('control allows 180s for pair while keeping 35s for other commands', async 
   pairReq.then(() => { pairSettled = true; }, () => { pairSettled = true; });
 
   t.mock.timers.tick(35000);
-  await assert.rejects(statusReq, /control request timed out/);
+  await assert.rejects(statusReq, { message: 'Codex Remote did not respond in time. See /state/daemon.log' });
   await drain();
   assert.equal(pairSettled, false, 'pair must not time out at 35s');
 
@@ -721,7 +721,7 @@ test('control allows 180s for pair while keeping 35s for other commands', async 
   assert.equal(pairSettled, false, 'pair must not time out before 180s');
 
   t.mock.timers.tick(1);
-  await assert.rejects(pairReq, /control request timed out/);
+  await assert.rejects(pairReq, { message: 'Codex Remote did not respond in time. See /state/daemon.log' });
 });
 
 test('a session says in its live-session record that it takes the App mark out, and stops saying so on reload', async t => {
@@ -773,4 +773,68 @@ test('the model sees the App\'s messages in their tag on the request as Pi sends
   assert.equal(seen[1].content, '<user-message via="codex-remote">\nfrom the App\n</user-message>');
   // With none of the App's, the messages Pi built.
   assert.equal(await wrap({ messages: [system, other] }, ctx), undefined);
+});
+
+test('a stopped daemon: stop and the status say so as news, pairing fails', async t => {
+  const dir = await temporary(t);
+  const enabled = join(dir, 'enabled');
+  const stopped = `async () => { throw Object.assign(new Error('connect ENOENT'), { code: 'ENOENT' }); }`;
+  const codexRemote = await loadExtension(t, {
+    extra: `import { rmSync, writeFileSync } from 'node:fs';`,
+    paths: `() => ({ enabled: ${JSON.stringify(enabled)} })`,
+    setEnabled: `async on => on ? writeFileSync(${JSON.stringify(enabled)}, '') : rmSync(${JSON.stringify(enabled)}, { force: true })`,
+    start: stopped, control: stopped,
+  });
+  const { command } = register(codexRemote);
+  const notices = [];
+  const ui = { notify: (...args) => notices.push(args), setWidget() {}, setStatus() {} };
+  for (const action of ['stop', '', 'pair']) await command().handler(action, { mode: 'tui', ui, hasUI: true });
+  assert.deepEqual(notices, [
+    ['Codex Remote is already stopped.', 'info'],
+    ['Codex Remote is stopped. Run /codex-remote start.', 'info'],
+    ['Codex Remote is stopped. Run /codex-remote start.', 'error'],
+  ]);
+});
+
+test('a daemon that did not start is said once, with its log', async t => {
+  const dir = await temporary(t);
+  const enabled = join(dir, 'enabled');
+  await writeFile(enabled, '');
+  const codexRemote = await loadExtension(t, {
+    codeVersion: `async () => 'loaded'`,
+    paths: `() => ({ enabled: ${JSON.stringify(enabled)} })`,
+    start: `async () => { throw Object.assign(new Error('Codex Remote did not start. See /log'), { code: 'START_TIMEOUT' }); }`,
+  });
+  await drain();
+  const { handlers } = register(codexRemote);
+  const notices = [];
+  const ctx = { mode: 'tui', ui: { notify: (...args) => notices.push(args) }, sessionManager: { getSessionFile: () => undefined, getSessionId: () => 'session' } };
+  for (const handler of handlers.get('session_start')) await handler({}, ctx);
+  await drain();
+  assert.deepEqual(notices, [['Codex Remote did not start. See /log', 'warning']]);
+});
+
+test('a daemon that closes control without answering says so, with its log', async t => {
+  const dir = await temporary(t);
+  const statePaths = { socket: join(dir, 'control.sock'), log: '/state/daemon.log' };
+  const server = createServer(socket => socket.once('data', () => socket.end()));
+  await new Promise(resolve => server.listen(statePaths.socket, resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const { control } = await import('../src/daemon.mjs');
+  await assert.rejects(control('status', statePaths), { message: 'Codex Remote closed without responding. See /state/daemon.log' });
+});
+
+test('a start by hand that times out says it once, as an error', async t => {
+  const dir = await temporary(t);
+  const enabled = join(dir, 'enabled');
+  const codexRemote = await loadExtension(t, {
+    extra: `import { writeFileSync } from 'node:fs';`,
+    paths: `() => ({ enabled: ${JSON.stringify(enabled)} })`,
+    setEnabled: `async () => writeFileSync(${JSON.stringify(enabled)}, '')`,
+    start: `async () => { throw Object.assign(new Error('Codex Remote did not start. See /log'), { code: 'START_TIMEOUT' }); }`,
+  });
+  const { command } = register(codexRemote);
+  const notices = [];
+  await command().handler('start', { mode: 'tui', ui: { notify: (...args) => notices.push(args), setWidget() {}, setStatus() {} } });
+  assert.deepEqual(notices, [['Codex Remote did not start. See /log', 'error']]);
 });

@@ -185,7 +185,7 @@ export function readLine(socket, onLine, limit = Infinity) {
 export function control(action, p = paths(), params = {}) {
   return new Promise((res, rej) => {
     const socket = createConnection(p.socket);
-    const timer = setTimeout(() => { socket.destroy(); rej(new Error('Codex Remote control request timed out')); }, action === 'pair' ? 180000 : 35000);
+    const timer = setTimeout(() => { socket.destroy(); rej(new Error(`Codex Remote did not respond in time. See ${p.log}`)); }, action === 'pair' ? 180000 : 35000);
     let answered = false;
     socket.on('connect', () => socket.write(`${JSON.stringify({ ...params, action })}\n`));
     readLine(socket, line => {
@@ -194,7 +194,7 @@ export function control(action, p = paths(), params = {}) {
       socket.end();
     });
     socket.on('error', rej);
-    socket.on('close', () => { clearTimeout(timer); if (!answered) rej(new Error('Codex Remote control closed without a response')); });
+    socket.on('close', () => { clearTimeout(timer); if (!answered) rej(new Error(`Codex Remote closed without responding. See ${p.log}`)); });
   });
 }
 
@@ -222,7 +222,7 @@ export async function start({ auto = false, shouldStart = () => true } = {}) {
     const status = await tryStatus();
     if (status) return status;
   }
-  throw new Error(`Codex Remote daemon did not start. See ${p.log}`);
+  throw Object.assign(new Error(`Codex Remote did not start. See ${p.log}`), { code: 'START_TIMEOUT' });
 }
 
 export async function serve({ auto = false } = {}) {

@@ -260,7 +260,7 @@ export const threadsHandlers = {
   },
 
   async 'thread/name/set'(p) {
-    if (!this.meta.owned?.[p.threadId]) throw invalid('Externally created Pi sessions are read-only in Codex Remote. Fork before renaming.');
+    if (!this.meta.owned?.[p.threadId]) throw invalid('This session was created outside Codex Remote. Send a message to take it over, or fork it, before renaming.');
     const rpc = await this.rpc(p.threadId);
     await rpc.request('set_session_name', { name: p.name }); await rpc.refresh();
     this.notify(rpc.id, 'thread/name/updated', { threadId: rpc.id, threadName: p.name });
@@ -292,7 +292,7 @@ export const threadsHandlers = {
   },
 
   async 'thread/compact/start'(p, emit) {
-    if (!this.meta.owned?.[p.threadId]) throw invalid('Externally created Pi sessions are read-only in Codex Remote. Fork before compacting.');
+    if (!this.meta.owned?.[p.threadId]) throw invalid('This session was created outside Codex Remote. Send a message to take it over, or fork it, before compacting.');
     if (this.active.has(p.threadId)) throw invalid('Cannot compact an active turn.');
     const rpc = await this.rpc(p.threadId), { entries } = await rpc.request('get_entries');
     this.subscribe(rpc.id, emit);
@@ -335,13 +335,13 @@ export const threadsHandlers = {
 
   async 'thread/revert'({ threadId, beforeTurnId }, emit) {
     reqStr(threadId, 'threadId'); reqStr(beforeTurnId, 'beforeTurnId');
-    if (!this.meta.owned?.[threadId]) throw invalid('External Pi histories are read-only for revert. Fork before editing, or use a session already explicitly taken over by Codex Remote.');
+    if (!this.meta.owned?.[threadId]) throw invalid('This session was created outside Codex Remote. Send a message to take it over, or fork it, before editing.');
     if (this.active.has(threadId)) throw invalid('Cannot revert an active turn. Stop it and wait for Pi to become idle.');
     if (this.isArchived(threadId)) throw invalid('Session is archived. Unarchive it before editing.');
     await this.discover();
     const record = this.catalog.get(threadId);
     if (!record?.path) throw invalid('Revert requires a persisted Pi session.');
-    if (!(await this.turns(threadId)).some(t => t.id === beforeTurnId)) throw invalid('beforeTurnId is not in the active thread history. Refresh the thread before retrying.');
+    if (!(await this.turns(threadId)).some(t => t.id === beforeTurnId)) throw invalid('beforeTurnId is not in the active thread history. Reopen the thread before retrying.');
     if (this.plain(threadId)) await this.trash.assertSessionNotOpen(record.path, ignorePidsOf(this.loaded.get(threadId)));
     const rpc = await this.rpc(threadId);
     if (rpc.state.isStreaming || rpc.state.isCompacting || rpc.state.pendingMessageCount > 0) throw invalid('Wait for Pi to finish active work, compaction, and queued messages before editing.');
@@ -349,7 +349,7 @@ export const threadsHandlers = {
     const { entries, leafId } = await rpc.request('get_entries');
     const targetTurn = this.history.projectTurns(entries, { leafId }).find(t => (this.meta.entries[t.id]?.turnId ?? t.id) === beforeTurnId);
     const target = entries.find(e => e.id === targetTurn?.id);
-    if (target?.type !== 'message' || target.message.role !== 'user') throw invalid('Revert boundary is not an active user turn. Refresh the thread before retrying.');
+    if (target?.type !== 'message' || target.message.role !== 'user') throw invalid('Revert boundary is not an active user turn. Reopen the thread before retrying.');
     if (!(await rpc.request('get_commands')).commands.some(c => c.name === revertCommand && c.source === 'extension')) throw await olderSide(this);
     const operationId = randomUUID(); let commandError;
     const unsub = rpc.onEvent(e => { if (e.type === 'extension_error' && e.extensionPath === `command:${revertCommand}`) commandError = e.error; });
@@ -381,7 +381,7 @@ export const threadsHandlers = {
       console.error(`${new Date().toISOString()} thread/inject_items refused: ${injectedShape(p.items)}`);
       throw invalid('Codex Remote adds only user message items with input_text content, and what a visualization sends.');
     }
-    if (!this.meta.owned?.[p.threadId]) throw invalid('Externally created Pi sessions are read-only in Codex Remote. Fork before adding items.');
+    if (!this.meta.owned?.[p.threadId]) throw invalid('This session was created outside Codex Remote. Send a message to take it over, or fork it, before adding to it.');
     // Pi writes a session file with its first message; items before it would not be kept.
     if (!this.catalog.has(p.threadId)) await this.discover();
     const record = this.catalog.get(p.threadId);

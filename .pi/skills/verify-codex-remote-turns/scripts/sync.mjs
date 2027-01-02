@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 // changes, verify.mjs (and so npm test) fails until the models are brought up to date and SYNC is set to what
 // `node verify.mjs --sync` prints. The hash marks that review; it cannot show the models match.
 export const SOURCES = ['src/codex.mjs', 'src/handlers/turns.mjs', 'src/handlers/threads.mjs', 'src/handlers/queue.mjs', 'src/handlers/history.mjs', 'src/protocol.mjs', 'src/history.mjs', 'src/pages.mjs', 'src/sessions.mjs'];
-export const SYNC = '196445f106303a35';
+export const SYNC = 'f99d15636cfc476a';
 
 const root = fileURLToPath(new URL('../../../../', import.meta.url));
 
