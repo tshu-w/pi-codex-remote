@@ -14,6 +14,10 @@ const replace = (item, next) => { for (const k of Object.keys(item)) delete item
 const validId = v => typeof v === 'string' && v.length >= 8 && !/\s/.test(v);
 const succeeded = s => s === 'succeeded' || s === 'completed';
 const bashOut = text => /\nOutput:\n\n([\s\S]*)\n<\/bash-result>$/.exec(text)?.[1] ?? text;
+// A background command Pi lost across a restart: no step the App has a status for, so what Pi says of it, in its words,
+// with the command; as any notice, should its text not read as pi-exec writes it.
+const lostCommand = (customType, details, text) => customType === 'bash-result' && details?.status === 'unknown' && typeof details.command === 'string'
+  && /^<bash-result[^\n]*>\nCommand: [^\n]*\n([\s\S]+)\n<\/bash-result>$/.exec(text)?.[1];
 
 export function toolItem(id, name, args, { cwd = '', namespace = null } = {}) {
   const fileQuery = ['read', 'grep', 'find', 'ls'].includes(name) && args && (name !== 'read' || typeof args.path === 'string');
@@ -129,7 +133,12 @@ const withoutNote = (customType, text, details) => {
 export function noticeText({ customType, content, details }) {
   const text = withoutNote(customType, typeof content === 'string' ? content : toolOutput({ content }), details);
   const fenced = (v, lang = '') => { const f = '`'.repeat(Math.max(3, ...[...v.matchAll(/`+/g)].map(([r]) => r.length + 1))); return `${f}${lang}\n${v}\n${f}`; };
-  if (customType === 'bash-result' && typeof details?.command === 'string') {
+  const lost = lostCommand(customType, details, text);
+  if (lost) {
+    const [said, ...rest] = lost.split('\n');
+    return [said, fenced(details.command, 'sh'), ...rest].join('\n\n');
+  }
+  if (customType === 'bash-result' && typeof details?.command === 'string' && details.status !== 'unknown') {
     const out = bashOut(text).replace(/\n+$/, '');
     return [`Background command ${details.status}${Number.isFinite(details.seconds) ? ` in ${details.seconds.toFixed(1)} s` : ''}`, fenced(details.command, 'sh'), ...(out ? [fenced(out)] : [])].join('\n\n');
   }
@@ -145,7 +154,7 @@ export function noticeText({ customType, content, details }) {
 
 export function noticeItems(id, message, { cwd = '', agents = [] } = {}) {
   const { customType, details } = message, text = withoutNote(customType, typeof message.content === 'string' ? message.content : toolOutput(message), details);
-  if (customType === 'bash-result' && typeof details?.command === 'string') {
+  if (customType === 'bash-result' && typeof details?.command === 'string' && details.status !== 'unknown') {
     const out = bashOut(text), code = succeeded(details.status) ? 0 : Number(/\n\nCommand exited with code (\d+)\n*$/.exec(out)?.[1]);
     return [cmdItem(id, details.command, cwd, { aggregatedOutput: out, durationMs: Number.isFinite(details.seconds) ? Math.round(details.seconds * 1000) : null, exitCode: Number.isInteger(code) ? code : null, status: succeeded(details.status) ? 'completed' : 'failed' })];
   }

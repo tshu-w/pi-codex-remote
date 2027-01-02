@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { projectHistory, projectTurns, runningAgents, searchableText } from '../src/history.mjs';
+import { noticeItems } from '../src/items.mjs';
 import { Protocol } from '../src/protocol.mjs';
 import { model, setup, waitFor } from './harness.mjs';
 
@@ -550,4 +551,23 @@ test("a turn that answered nothing completes without an answer in its summary, l
   assert.deepEqual(await run('bash true'), { live: ['notLoaded', []], read: [['userMessage', 'bash true']] });
   // What it said through message_user.
   assert.deepEqual(await run('message_user It is done.'), { live: ['summary', [['agentMessage', 'It is done.']]], read: [['userMessage', 'message_user It is done.'], ['agentMessage', 'It is done.']] });
+});
+
+test('a background command whose outcome Pi lost across a restart shows as what Pi says of it, not as failed', () => {
+  const lost = (id, kept) => notice(id, `<bash-result pgid="7" status="unknown">\nCommand: make\nOutcome unknown after restart; the command may still be running. Check before retrying.${kept ? '\nFull output: /tmp/7.log' : ''}\n</bash-result>`,
+    'bash-result', { id: 'j1', pgid: 7, command: 'make\ncheck', status: 'unknown', seconds: 0 });
+  const turns = projectTurns(chain([user('u1', 'go'), lost('n1', true), lost('n2', false)]), { cwd: '/work' });
+  assert.deepEqual(turns[0].items.slice(1).map(({ type, text, phase }) => ({ type, text, phase })), [
+    { type: 'agentMessage', phase: 'commentary', text: 'Outcome unknown after restart; the command may still be running. Check before retrying.\n\n```sh\nmake\ncheck\n```\n\nFull output: /tmp/7.log' },
+    { type: 'agentMessage', phase: 'commentary', text: 'Outcome unknown after restart; the command may still be running. Check before retrying.\n\n```sh\nmake\ncheck\n```' },
+  ]);
+  // Live, as in history.
+  const [live] = noticeItems('n1', lost('n1', true));
+  assert.deepEqual([live.type, live.phase, live.text], ['agentMessage', 'commentary', turns[0].items[1].text]);
+  // Text in another shape reads as any notice, whole; as does the notice of a pi-exec that gave no details.
+  const odd = { ...lost('n3', false), content: 'Outcome unknown; check before retrying.' };
+  assert.deepEqual(noticeItems('n3', odd).map(({ type, text }) => [type, text]), [['agentMessage', 'Outcome unknown; check before retrying.']]);
+  const bare = { ...lost('n4', false), details: undefined };
+  assert.deepEqual(noticeItems('n4', bare).map(({ type, text }) => [type, text]),
+    [['agentMessage', '**bash-result** unknown pgid=7\n\nCommand: make\nOutcome unknown after restart; the command may still be running. Check before retrying.']]);
 });
