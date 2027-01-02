@@ -191,9 +191,9 @@ export const threadsHandlers = {
     const viewed = this.catalog.get(p.threadId);
     if (!this.plain(p.threadId) && viewed && !viewed.isSubAgent && !this.loaded.has(p.threadId) && (await this.trash.sessionPids(viewed.path)).length) await this.rpc(p.threadId).catch(() => {});
     let record = this.catalog.get(p.threadId);
-    let readOnly = record?.isSubAgent || !this.meta.owned?.[p.threadId];
+    let readOnly = record?.isSubAgent || !this.meta.owned?.[p.threadId], openElsewhere;
     if (!readOnly && !this.loaded.has(p.threadId) && this.plain(p.threadId) && record && !this.meta.trashed?.[p.threadId]) {
-      readOnly = await this.trash.assertSessionNotOpen(record.path).then(() => false, () => true);
+      readOnly = await this.trash.assertSessionNotOpen(record.path).then(() => false, e => { openElsewhere = e; return true; });
     }
     let res;
     if (readOnly || !this.loaded.has(p.threadId)) {
@@ -210,7 +210,12 @@ export const threadsHandlers = {
       providerSettings(p, { state: { model: saved.model ?? probe.state.model } });
       const model = modelKey(saved.model ?? probe.state.model), thinkingLevel = saved.thinkingLevel ?? probe.state.thinkingLevel;
       const changed = (p.model && p.model !== model) || (effort != null && effort !== thinkingLevel);
-      if (changed && readOnly) throw invalid('External history resume is read-only. Keep its saved settings when opening, then send a task to take over after closing the desktop session.');
+      if (changed && readOnly) {
+        if (record.isSubAgent) throw invalid('Subagent sessions are read-only in Codex Remote. Manage this one from its parent session.');
+        if (!this.meta.owned?.[p.threadId]) throw invalid('This session was created outside Codex Remote. Send a message to take it over before changing its model or thinking effort.');
+        // Open in a Pi of its own, or Pi's processes could not be read.
+        throw Number.isSafeInteger(openElsewhere?.pid) ? invalid(`This session is open in Pi (PID ${openElsewhere.pid}). Quit it there before changing its model or thinking effort.`) : invalid(openElsewhere.message);
+      }
       if (!changed) { this.subscribe(p.threadId, emit); res = Object.assign(await this.threadResponse(probe, !p.excludeTurns, p.threadId), { model, reasoningEffort: thinkingLevel }); }
     }
     if (!res) {

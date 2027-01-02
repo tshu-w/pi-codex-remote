@@ -105,7 +105,7 @@ async function setup(t, { releaseDelayMs = 60_000, running, children = 0, meta }
     created: new Date(index * 1000), modified: new Date(index * 1000), firstMessage: '', name: `agent-${index}`, isSubAgent: true, agentOwnerId: id }));
   const trash = {
     open: false, moved: [],
-    async assertSessionNotOpen() { if (trash.open) throw new Error('Session is open in Pi'); },
+    async assertSessionNotOpen() { if (trash.open) throw Object.assign(new Error('Session is open in Pi (PID 1). Quit it there, then retry.'), { pid: 1 }); },
     async sessionPids() { return trash.open ? [1] : []; },
     async trashSession(file) { trash.moved.push(file); return join(root, 'Trash.jsonl'); },
   };
@@ -4402,4 +4402,29 @@ test('Codex Remote registers one item command, which adds the items it gets, ima
   const content = [{ type: 'text', text: 'a' }, { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' }];
   await commands.get('codex-remote-add-items').handler(JSON.stringify({ operationId: 'op', threadId: 's', content }), { sessionManager: { getSessionId: () => 's' } });
   assert.deepEqual(sent, [[{ customType: 'codex-remote.injected', content, display: false, details: { operationId: 'op' } }, { triggerTurn: false }]]);
+});
+
+test('a thread that cannot take another model or thinking effort says why', async t => {
+  const { protocol, rpc, trash, client, id, agents } = await setup(t, { children: 1 });
+  const change = async (threadId, params = { model: `${rpc.state.model?.provider ?? 'p'}/other` }) => {
+    const { error } = await client.raw('thread/resume', { threadId, ...params });
+    assert.equal(error?.code, -32602);
+    return error.message;
+  };
+  protocol.sessions.hosted = undefined;
+  protocol.loaded.delete(id);
+  // Open in a Pi on its own.
+  trash.open = true;
+  assert.equal(await change(id), 'This session is open in Pi (PID 1). Quit it there before changing its model or thinking effort.');
+  // A thinking effort alone, alike.
+  assert.equal(await change(id, { effort: 'high' }), 'This session is open in Pi (PID 1). Quit it there before changing its model or thinking effort.');
+  // Pi's processes could not be read: that says it.
+  const check = trash.assertSessionNotOpen;
+  trash.assertSessionNotOpen = async () => { throw new Error('Cannot check whether Pi has this session open. Try again shortly.'); };
+  assert.equal(await change(id), 'Cannot check whether Pi has this session open. Try again shortly.');
+  trash.assertSessionNotOpen = check;
+  trash.open = false;
+  protocol.meta.owned = {};
+  assert.equal(await change(id), 'This session was created outside Codex Remote. Send a message to take it over before changing its model or thinking effort.');
+  assert.equal(await change(agents[0].id), 'Subagent sessions are read-only in Codex Remote. Manage this one from its parent session.');
 });

@@ -34,7 +34,7 @@ export async function restoreSession(trashPath, originalPath) {
 
 export async function assertSessionNotOpen(path, options) {
   const [pid] = await sessionPids(path, options);
-  if (pid) throw new Error(`Session is open in Pi (PID ${pid}). Quit it there, then retry.`);
+  if (pid) throw Object.assign(new Error(`Session is open in Pi (PID ${pid}). Quit it there, then retry.`), { pid });
 }
 
 export async function sessionPids(path, { ignorePids = [] } = {}) {
