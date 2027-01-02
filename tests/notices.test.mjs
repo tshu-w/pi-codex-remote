@@ -567,6 +567,13 @@ test('a background command whose outcome Pi lost across a restart shows as what 
   // Text in another shape reads as any notice, whole; as does the notice of a pi-exec that gave no details.
   const odd = { ...lost('n3', false), content: 'Outcome unknown; check before retrying.' };
   assert.deepEqual(noticeItems('n3', odd).map(({ type, text }) => [type, text]), [['agentMessage', 'Outcome unknown; check before retrying.']]);
+  // A running command whose stop did not reach its environment: its outcome unknown too, but with its output, a step.
+  const stopped = notice('n5', '<bash-result pgid="7" status="unknown">\nCommand: make\nWall time 2.0 seconds\nOutput:\n\nok\n</bash-result>', 'bash-result', { id: 'j2', pgid: 7, command: 'make', status: 'unknown', seconds: 2 });
+  assert.deepEqual(noticeItems('n5', stopped, { cwd: '/work' }).map(({ type, aggregatedOutput, durationMs }) => [type, aggregatedOutput, durationMs]), [['commandExecution', 'ok', 2000]]);
+  // What a log path in the lost notice holds is no output.
+  const plain = lost('n6', false);
+  const oddPath = { ...plain, content: plain.content.replace('retrying.\n', 'retrying.\nFull output: /tmp/a\nOutput:\n\nb\n') };
+  assert.equal(noticeItems('n6', oddPath)[0].type, 'agentMessage');
   const bare = { ...lost('n4', false), details: undefined };
   assert.deepEqual(noticeItems('n4', bare).map(({ type, text }) => [type, text]),
     [['agentMessage', '**bash-result** unknown pgid=7\n\nCommand: make\nOutcome unknown after restart; the command may still be running. Check before retrying.']]);
